@@ -958,13 +958,14 @@ div:has(> [id="home"])
 
   .first_section--mobile .first_section__mobile-actions {
     display: flex;
+    flex-direction: column;
 
     width: 100%;
 
-    align-items: center;
+    align-items: stretch;
     justify-content: center;
 
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
 
     gap: 10px;
 
@@ -972,9 +973,10 @@ div:has(> [id="home"])
   }
 
   .first_section--mobile .first_section__mobile-actions .first_section__btn {
-    flex: 1 1 140px;
+      flex: 0 0 auto;
+      width: 100%;
 
-    min-height: 44px;
+      min-height: 44px;
 
     padding: 11px 12px;
 

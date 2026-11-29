@@ -375,7 +375,6 @@ export default function AndroidBasic({
   const [isservicesAccordion, setIsservicesAccordion] = useState(false);
   const [isservicesSlider, setIsservicesSlider] = useState(false);
   const [openPlan, setOpenPlan] = useState<number | null>(0);
-  const [openProcessStep, setOpenProcessStep] = useState<number | null>(0);
 
   const maxPlanIndex = Math.max(0, servicesPlans.length - 1);
   const displayedActivePlan = Math.min(activePlan, maxPlanIndex);
@@ -1949,6 +1948,18 @@ export default function AndroidBasic({
   const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
   const t = scrollT;
 
+  // AUTOMATIC PROCESS ACCORDION CONTROL
+  const processStepCount = processSteps.length;
+  const processProgress = clamp01(t - 1);
+
+  const activeProcessStep =
+    t >= 1 && t < 2 && processStepCount > 0
+      ? Math.min(
+          processStepCount - 1,
+          Math.floor(processProgress * processStepCount)
+        )
+      : -1;
+
   const FADE = 0.25;
   const SECTION_LENGTH = 1;
 
@@ -2364,48 +2375,51 @@ export default function AndroidBasic({
             ) : (
             <div className="w-full max-w-[520px] mx-auto space-y-3">
               {processSteps.map((s, i) => {
-                const open = openProcessStep === i;
+                const open = activeProcessStep === i;
 
                 return (
                   <div
                     key={s.n}
-                    className="rounded-2xl border border-white/10 bg-white/5 backdrop-blur-md transition duration-200 hover:scale-[1.01] hover:border-white/25 hover:bg-white/10"
+                    className="rounded-2xl border border-white/10 bg-white/5 backdrop-blur-md transition duration-200 hover:border-white/25 hover:bg-white/10"
                   >
-                    <button
-                      type="button"
-                      onClick={() => setOpenProcessStep(open ? null : i)}
-                      className="w-full flex items-start justify-between gap-4 p-4 text-left"
-                    >
+                    <div className="w-full flex items-start justify-between gap-4 p-4 text-left">
                       <div className="flex gap-3 items-start min-w-0">
                         <div className="shrink-0 w-9 h-9 rounded-full border border-white/15 bg-white/5 grid place-items-center text-[#19191A] font-semibold">
                           {s.n}
                         </div>
 
-                        <div className="min-w-0">
-                          <div className="text-[#19191A] font-semibold text-lg">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[#19191A] font-semibold text-base">
                             {s.title}
                           </div>
 
                           <div
                             className={[
-                              "text-[#19191A]/75 mt-2 text-lg leading-relaxed overflow-hidden transition-all duration-200",
-                              open ? "max-h-[180px]" : "max-h-[42px]",
+                              "grid transition-[grid-template-rows,opacity] duration-300 ease-in-out",
+                              open
+                                ? "grid-rows-[1fr] opacity-100"
+                                : "grid-rows-[0fr] opacity-0",
                             ].join(" ")}
+                            aria-hidden={!open}
                           >
-                            {s.text}
+                            <div className="min-h-0 overflow-hidden">
+                              <div className="text-[#19191A]/75 pt-2 text-sm leading-relaxed">
+                                {s.text}
+                              </div>
+                            </div>
                           </div>
                         </div>
                       </div>
 
                       <span
                         className={[
-                          "shrink-0 pt-1 text-[#19191A]/70 transition-transform",
+                          "shrink-0 pt-1 text-[#19191A]/70 transition-transform duration-300",
                           open ? "rotate-180" : "",
                         ].join(" ")}
                       >
                         ▾
                       </span>
-                    </button>
+                    </div>
                   </div>
                 );
               })}
@@ -2439,7 +2453,7 @@ export default function AndroidBasic({
 
                   return (
                     <div>
-                      <div className="mb-5 text-center">
+                      <div className="mb-8 text-center">
                         <h2 className="text-[#F4F4F4] text-3xl md:text-5xl tracking-[0.12em] uppercase opacity-95">
                           {copy.services.title}
                         </h2>
@@ -2907,7 +2921,7 @@ export default function AndroidBasic({
 
         <section
           data-layer="reviews"
-          className="absolute inset-0 z-[3] grid place-items-center px-[clamp(20px,6vw,80px)] py-[clamp(20px,6vw,80px)]"
+          className="absolute inset-0 z-[3] grid place-items-center px-[clamp(20px,6vw,80px)] py-[clamp(20px,6vw,80px)] max-[900px]:flex max-[900px]:flex-col max-[900px]:items-center max-[900px]:justify-center max-[900px]:gap-4"
           style={{
             opacity: reviewsOpacity,
             pointerEvents: reviewsOpacity > 0.05 ? "auto" : "none",
