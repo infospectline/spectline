@@ -507,7 +507,7 @@ body {
 /* 1. SPECTLINE - upper inner position */
 
 .first_section__item--left-brand {
-  left: 71%;
+  left: 63.75%;
   top: 15%;
 }
 
@@ -528,7 +528,7 @@ body {
 /* 4. BUTTON - lower inner position */
 
 .first_section__item--left-cta {
-  left: 71%;
+  left: 63.75%;
   top: 84%;
 }
 
@@ -540,7 +540,7 @@ body {
 /* 1. NEURAL TRADING - upper inner position */
 
 .first_section__item--right-title {
-  left: 29%;
+  left: 36.25%;
   top: 15%;
 }
 
@@ -561,7 +561,7 @@ body {
 /* 4. BUTTON - lower inner position */
 
 .first_section__item--right-cta {
-  left: 29%;
+  left: 36.25%;
   top: 84%;
 }
 
@@ -610,7 +610,7 @@ body {
 
 .first_section__brand,
 .first_section__heading {
-  font-size: clamp(29px, 2.25vw, 38px);
+  font-size: 48px;
   line-height: 1.2;
   letter-spacing: 0.10em;
   text-transform: uppercase;

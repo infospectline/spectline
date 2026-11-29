@@ -187,7 +187,7 @@ function MobilePlanDescription({
     .filter(Boolean);
 
   return (
-    <div className="space-y-2 text-[#F4F4F4]/80 leading-relaxed">
+    <div className="space-y-2 text-[#F4F4F4]/80 text-lg leading-relaxed">
       {sentences.map((sentence, index) => (
         <p
           key={index}
@@ -2346,9 +2346,9 @@ export default function AndroidBasic({
                         <div className="w-10 h-10 rounded-full border border-white/15 bg-white/5 grid place-items-center text-[#19191A] font-semibold">
                           {s.n}
                         </div>
-                        <div className="text-[#19191A] font-semibold">{s.title}</div>
+                        <div className="text-[#19191A] text-lg font-semibold">{s.title}</div>
                       </div>
-                      <div className="text-[#19191A]/75 mt-3 leading-relaxed text-sm">
+                      <div className="text-[#19191A]/75 mt-3 leading-relaxed text-lg">
                         {s.text}
                       </div>
                     </div>
@@ -2382,13 +2382,13 @@ export default function AndroidBasic({
                         </div>
 
                         <div className="min-w-0">
-                          <div className="text-[#19191A] font-semibold text-base">
+                          <div className="text-[#19191A] font-semibold text-lg">
                             {s.title}
                           </div>
 
                           <div
                             className={[
-                              "text-[#19191A]/75 mt-2 text-sm leading-relaxed overflow-hidden transition-all duration-200",
+                              "text-[#19191A]/75 mt-2 text-lg leading-relaxed overflow-hidden transition-all duration-200",
                               open ? "max-h-[180px]" : "max-h-[42px]",
                             ].join(" ")}
                           >
@@ -2547,15 +2547,15 @@ export default function AndroidBasic({
               )
             ) : (
               
-            <div className="relative w-full max-w-[1640px] h-[min(80vh,740px)] min-h-[560px] mx-auto grid grid-cols-[minmax(360px,1.25fr)_minmax(180px,0.5fr)_minmax(360px,1.25fr)] grid-rows-[auto_auto_auto_auto] items-center content-between gap-x-4">
+            <div className="relative w-full max-w-[1640px] h-[min(80vh,740px)] min-h-[560px] mx-auto grid grid-cols-[minmax(360px,1.25fr)_minmax(180px,0.5fr)_minmax(360px,1.25fr)] grid-rows-[auto_auto_auto] items-center content-between gap-x-4">
 
               {/* CORE */}
-              <h2 className="col-start-1 row-start-1 justify-self-end mr-8 w-[220px] text-right text-[#F4F4F4] text-2xl xl:text-3xl tracking-[0.14em] uppercase font-normal opacity-95">
+              <h2 className="col-start-1 row-start-1 justify-self-end mr-8 w-[220px] text-right text-[#F4F4F4] text-3xl md:text-5xl tracking-[0.14em] uppercase font-normal opacity-95">
                 {copy.services.core}
               </h2>
 
               {/* ENGINE */}
-              <h2 className="col-start-3 row-start-1 justify-self-start ml-8 w-[220px] text-left text-[#F4F4F4] text-2xl xl:text-3xl tracking-[0.14em] uppercase font-normal opacity-95">
+              <h2 className="col-start-3 row-start-1 justify-self-start ml-8 w-[220px] text-left text-[#F4F4F4] text-3xl md:text-5xl tracking-[0.14em] uppercase font-normal opacity-95">
                 {copy.services.engine}
               </h2>
 
@@ -2594,11 +2594,11 @@ export default function AndroidBasic({
                         : "col-start-1 row-start-2 justify-self-start",
                     ].join(" ")}
                   >
-                    <div className="text-[#F4F4F4] font-semibold text-sm xl:text-base tracking-[0.06em] uppercase">
+                    <div className="text-[#F4F4F4] font-semibold text-lg tracking-[0.06em] uppercase">
                       {plan.name}
                     </div>
 
-                    <div className="text-[#F4F4F4]/80 mt-1 text-xs xl:text-sm leading-snug">
+                    <div className="text-[#F4F4F4]/80 mt-1 text-lg leading-snug">
                       {plan.desc}
                     </div>
                   </div>
@@ -2644,7 +2644,7 @@ export default function AndroidBasic({
                       {plan.name}
                     </div>
 
-                    <div className="text-[#F4F4F4]/80 mt-1 text-xs xl:text-sm leading-snug">
+                    <div className="text-[#F4F4F4]/80 mt-1 text-lg leading-snug">
                       {plan.desc}
                     </div>
                   </div>
@@ -2656,34 +2656,6 @@ export default function AndroidBasic({
                 aria-hidden
                 className="col-start-2 row-start-1 row-span-4 pointer-events-none"
               />
-
-              {/* PORTFOLIO BUTTON */}
-              <button
-                type="button"
-                onClick={() => scrollToSection("portfolio")}
-                className={[
-                  "services-contact-btn col-start-1 row-start-4 justify-self-end mr-8 w-[220px]",
-                  "inline-flex h-[54px] items-center justify-center rounded-xl border px-5 py-0 text-sm font-semibold tracking-[0.1em] uppercase transition cursor-pointer",
-                  "border-[#F4F4F4]/20 bg-[#19191A]/75 backdrop-blur-md text-[#F4F4F4]",
-                  "hover:border-[#F4F4F4]/35 hover:bg-[#19191A]/55",
-                ].join(" ")}
-              >
-                {copy.services.portfolioButton}
-              </button>
-
-              {/* CONTACT BUTTON */}
-              <button
-                type="button"
-                onClick={() => scrollToSection("contact")}
-                className={[
-                  "services-contact-btn col-start-3 row-start-4 justify-self-start ml-8 w-[220px]",
-                  "inline-flex h-[54px] items-center justify-center rounded-xl border px-5 py-0 text-sm font-semibold tracking-[0.1em] uppercase transition cursor-pointer",
-                  "border-[#F4F4F4]/20 bg-[#19191A]/75 backdrop-blur-md text-[#F4F4F4]",
-                  "hover:border-[#F4F4F4]/35 hover:bg-[#19191A]/55",
-                ].join(" ")}
-              >
-                {copy.services.askButton}
-              </button>
 
             </div>
 
