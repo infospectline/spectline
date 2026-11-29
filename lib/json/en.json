@@ -125,12 +125,13 @@
       },
       {
         "n": 4,
-        "title": "EXPORTING",
+        "title": "EXPORT",
         "text": "After testing, the model is exported and subsequently implemented into MetaTrader 5."
       }
     ]
   },
   "services": {
+    "title": "Core Engine",
     "core": "CORE",
     "engine": "ENGINE",
     "portfolioButton": "GALLERY",
@@ -186,33 +187,33 @@
     ]
   },
   "reviews": {
-    "title": "What Traders Say",
-    "subtitle": "Experiences from traders using the Spectline.",
+    "title": "Trader Experiences",
+    "subtitle": "Feedback from traders using Spectline.",
     "items": [
       {
         "name": "Anonymous",
         "role": "Prop Trader",
-        "text": "Training the bot on my own trade history was a game-changer. It eliminated emotional decisions and strictly executes based on my proven patterns."
+        "text": "Dataset creation is fast and everything is in one place."
       },
       {
         "name": "Anonymous",
         "role": "Algorithmic Trader",
-        "text": "The pattern analysis uncovered flaws in my past trades I never noticed. The AI learned my edge and refined it significantly."
+        "text": "Intuitive controls and a clear workflow without unnecessary complications."
       },
       {
         "name": "Anonymous",
         "role": "FX Trader",
-        "text": "Connecting Spectline to MetaTrader 4 took just a few minutes. Execution is flawless and my workflow is completely automated."
+        "text": "Everything together from data prep to testing and export."
       },
       {
         "name": "Anonymous",
         "role": "Systematic Trader",
-        "text": "Having full support for MetaTrader 5 while leveraging custom trade data gives me a massive competitive advantage."
+        "text": "Fast technical support whenever I need to fine-tune or check something."
       },
       {
         "name": "Anonymous",
         "role": "Portfolio Manager",
-        "text": "The flexibility and potential for future platform integrations make Spectline an essential tool for scaling any strategy."
+        "text": "Simple controls and a clear workflow that save me time."
       }
     ]
   },

@@ -176,6 +176,31 @@ function RadialMenu({
   );
 }
 
+function MobilePlanDescription({
+  description,
+}: {
+  description: string;
+}) {
+  const sentences = description
+    .split(/(?<=[.!?])\s+/)
+    .map((sentence) => sentence.trim())
+    .filter(Boolean);
+
+  return (
+    <div className="space-y-2 text-[#F4F4F4]/80 leading-relaxed">
+      {sentences.map((sentence, index) => (
+        <p
+          key={index}
+          className="flex items-start gap-2 text-left"
+        >
+          <span className="shrink-0">–</span>
+          <span>{sentence}</span>
+        </p>
+      ))}
+    </div>
+  );
+}
+
 export default function AndroidBasic({
   glbUrl = "/android.glb",
   background = 0x0b0b0c,
@@ -2414,6 +2439,11 @@ export default function AndroidBasic({
 
                   return (
                     <div>
+                      <div className="mb-5 text-center">
+                        <h2 className="text-[#F4F4F4] text-3xl md:text-5xl tracking-[0.12em] uppercase opacity-95">
+                          {copy.services.title}
+                        </h2>
+                      </div>
                       <div
                         key={servicesSliderIdx}
                         className={[
@@ -2453,7 +2483,11 @@ export default function AndroidBasic({
                           <div className="w-full text-center text-[#F4F4F4] font-semibold text-lg">
                             {servicesSliderPlan.name}
                           </div>
-                          <div className="text-[#F4F4F4]/80 leading-relaxed mt-3">{servicesSliderPlan.desc}</div>
+                          <div className="mt-3">
+                            <MobilePlanDescription
+                              description={servicesSliderPlan.desc}
+                            />
+                          </div>
 
                         </div>
                       </div>
@@ -2500,7 +2534,9 @@ export default function AndroidBasic({
 
                         {open ? (
                           <div className="px-4 pb-4">
-                            <div className="text-[#F4F4F4]/80 leading-relaxed">{p.desc}</div>
+                            <MobilePlanDescription
+                              description={p.desc}
+                            />
 
                           </div>
                         ) : null}

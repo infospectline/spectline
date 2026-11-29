@@ -125,12 +125,13 @@
       },
       {
         "n": 4,
-        "title": "EXPORTOVANIE",
+        "title": "EXPORT",
         "text": "Po testovaní prichádza na rad export modelu a následná implementácia do MetaTrader 5."
       }
     ]
   },
   "services": {
+    "title": "Core Engine",
     "core": "CORE",
     "engine": "ENGINE",
     "portfolioButton": "GALÉRIA",
@@ -150,8 +151,8 @@
         "desc": "Testovanie je proces, pri ktorom sa natrénovaný model overuje na historických dátach mimo tréningovej vzorky. Detailne sa vyhodnocuje jeho úspešnosť, stabilita a správanie v rôznych trhových fázach. Táto fáza zabezpečuje overenie spoľahlivosti modelu ešte pred jeho nasadením do reálnej prevádzky."
       },
       {
-        "name": "EXPORTOVANIE",
-        "desc": "Po ukončení testovania nasleduje exportovanie finálneho modelu do kompatibilného formátu (.pth). Model je následne pripravený na priamu implementáciu do platformy MetaTrader 4/5 ako plnohodnotný obchodný nástroj. V reálnom čase potom dokáže sledovať vývoj trhu a vyhodnocovať obchodné príležitosti podľa naučených pravidiel."
+        "name": "EXPORT",
+        "desc": "Po ukončení testovania nasleduje export finálneho modelu do kompatibilného formátu (.pth). Model je následne pripravený na priamu implementáciu do platformy MetaTrader 4/5 ako plnohodnotný obchodný nástroj. V reálnom čase potom dokáže sledovať vývoj trhu a vyhodnocovať obchodné príležitosti podľa naučených pravidiel."
       }
     ]
   },
@@ -192,27 +193,27 @@
       {
         "name": "Anonym",
         "role": "Prop Trader",
-        "text": "Tréning bota na mojej vlastnej histórii obchodov kompletne zmenil moju stratégiu. Eliminoval emócie a presne dodržiava moje overené vzorce."
+        "text": "Tvorba datasetu prebieha rýchlo a všetko mám na jednom mieste."
       },
       {
         "name": "Anonym",
-        "role": "Algoritrický trader",
-        "text": "Analýza obchodných vzorov odhalila chyby v mojich minulých obchodoch, ktoré som si nikdy nevšimol. AI prevzala moju výhodu a výrazne ju zdokonalila."
+        "role": "Algoritmický trader",
+        "text": "Intuitívne ovládanie a prehľadný postup bez zbytočných komplikácií."
       },
       {
         "name": "Anonym",
         "role": "FX Trader",
-        "text": "Prepojenie Spectline s MetaTrader 4 trvalo len pár minút. Exekúcia je bezchybná a môj obchodný proces je plne automatizovaný."
+        "text": "Všetko pokope od prípravy dát až po testovanie a export."
       },
       {
         "name": "Anonym",
         "role": "Systematický trader",
-        "text": "Plná podpora MetaTrader 5 v kombinácii s využitím vlastných dát mi dáva obrovskú konkurenčnú výhodu."
+        "text": "Rýchla technická podpora, keď potrebujem niečo doladiť alebo overiť."
       },
       {
         "name": "Anonym",
         "role": "Portfólio manažér",
-        "text": "Flexibilita a plánované integrácie ďalších platforiem robia zo Spectline kľúčový nástroj pre škálovanie akejkoľvek stratégie."
+        "text": "Jednoduché ovládanie a jasný workflow, vďaka ktorému ušetrím čas."
       }
     ]
   },
