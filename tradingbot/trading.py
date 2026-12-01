@@ -17,12 +17,12 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 try:
     from .chart import TIMEFRAME_SECONDS
     from .runtime import RuntimeContext, TradingSessionState
-    from .setups import save_learning_setup
+    from .setups import save_ai_setup
     from .strategy import evaluate_strategy
 except ImportError:
     from chart import TIMEFRAME_SECONDS
     from runtime import RuntimeContext, TradingSessionState
-    from setups import save_learning_setup
+    from setups import save_ai_setup
     from strategy import evaluate_strategy
 
 
@@ -40,6 +40,7 @@ DEFAULT_MODEL_TESTING_COOLDOWN = 0
 LOWER_TIMEFRAME_PRIORITY = ("M5", "M1")
 
 _PATTERN_ID_RE = re.compile(r"^\d{4}$")
+_MODEL_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,123}\.pth$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -212,6 +213,41 @@ def _pattern_ids(setup: Mapping[str, Any]) -> List[str]:
     return result
 
 
+# ============================================================================
+# ACTIVE MODEL IDENTIFICATION
+# ============================================================================
+
+def _normalize_model_filename(value: Any) -> Optional[str]:
+    """Extract and validate one .pth filename from model metadata."""
+    if value is None or isinstance(value, bool):
+        return None
+
+    raw_value = str(value).strip()
+    if not raw_value:
+        return None
+
+    filename = raw_value.replace("\\", "/").rsplit("/", 1)[-1]
+    if not _MODEL_FILENAME_RE.fullmatch(filename):
+        return None
+
+    return filename
+
+
+def _active_model_filename(runtime: RuntimeContext) -> Optional[str]:
+    """Return the exact .pth filename associated with the loaded runtime model."""
+    checkpoint = runtime.ai_checkpoint
+    if not isinstance(checkpoint, Mapping):
+        return None
+
+    # The resolved model_path is authoritative; fallback fields support older metadata.
+    for field_name in ("model_path", "loaded_from", "model_filename"):
+        filename = _normalize_model_filename(checkpoint.get(field_name))
+        if filename is not None:
+            return filename
+
+    return None
+
+
 def _timeframe_candles(runtime: RuntimeContext, timeframe: str) -> List[Any]:
     """Return one timeframe's candles from the shared AI market archive."""
     archive = runtime.ai_market_candles
@@ -371,10 +407,24 @@ def open_trade_position(
         else {}
     )
     checkpoint = runtime.ai_checkpoint if isinstance(runtime.ai_checkpoint, Mapping) else {}
-    model_version = checkpoint.get(
-        "model_version",
-        checkpoint.get("version", checkpoint.get("trained_at")),
+    model_filename = _active_model_filename(runtime)
+    if model_filename is None:
+        LOGGER.error(
+            "Cannot open AI trade: the active runtime metadata does not identify a valid .pth model."
+        )
+        return None
+
+    model_version_id = checkpoint.get("model_version_id")
+    model_version = (
+        checkpoint.get("model_version")
+        or model_version_id
+        or checkpoint.get("version")
+        or checkpoint.get("trained_at")
     )
+    setup_snapshot = copy.deepcopy(setup)
+    setup_snapshot["model_filename"] = model_filename
+    if model_version_id is not None:
+        setup_snapshot["model_version_id"] = str(model_version_id)
 
     trade = {
         "id": setup.get("id"),
@@ -417,7 +467,7 @@ def open_trade_position(
         "breakout_index": setup.get("breakout_index"),
         "breakout_candle": copy.deepcopy(setup.get("breakout_candle")),
         "setup_swings": setup_swings,
-        "setup_snapshot": copy.deepcopy(setup),
+        "setup_snapshot": setup_snapshot,
         "model_probabilities": copy.deepcopy(setup.get("model_probabilities", {})),
         "setup_quality_probability": setup_quality_probability,
         "predicted_probability_at_entry": predicted_probability,
@@ -428,7 +478,9 @@ def open_trade_position(
         "training_eligible": False,
         "model_symbol": runtime.market,
         "model_timeframe": runtime.active_timeframe,
+        "model_filename": model_filename,
         "model_version": str(model_version) if model_version is not None else None,
+        "model_version_id": str(model_version_id) if model_version_id is not None else None,
         "identity": identity_data,
         "storage_status": "pending",
     }
@@ -510,6 +562,9 @@ def _build_setup_archive_record(trade: Dict[str, Any]) -> Dict[str, Any]:
         "tp": safe_float(trade.get("tp")),
         "end_time": _safe_timestamp(trade.get("end_time")),
         "actual_outcome": actual_outcome,
+        "model_filename": trade.get("model_filename"),
+        "model_version_id": trade.get("model_version_id"),
+        "model_symbol": trade.get("model_symbol"),
     })
 
     return record
@@ -522,16 +577,23 @@ def _persist_trade_to_setup_archive(
     record = _build_setup_archive_record(trade)
 
     try:
-        saved_record = save_learning_setup(runtime.identity, record)
+        model_filename = _normalize_model_filename(trade.get("model_filename"))
+        if model_filename is None:
+            raise ValueError(
+                "The AI trade has no valid .pth filename; refusing to write it to another archive."
+            )
+
+        record["model_filename"] = model_filename
+        saved_record = save_ai_setup(runtime.identity, model_filename, record)
 
         if not isinstance(saved_record, dict) or saved_record.get("id") is None:
-            raise ValueError("The setup archive did not return a valid trade ID.")
+            raise ValueError("The AI setup archive did not return a valid trade ID.")
 
         return saved_record
 
     except Exception:
         LOGGER.exception(
-            "Could not save trade to setups.json."
+            "Could not save AI trade to its model-specific AI SETUP archive."
         )
         return None
 

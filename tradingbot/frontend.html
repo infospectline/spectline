@@ -61,6 +61,46 @@
 
                 </div>
 
+                <!-- TRADE DISPLAY SOURCE -->
+                <div
+                    id="tradeSourceControl"
+                    class="trade-source-control"
+                    role="group"
+                    aria-label="Trade display source"
+                    data-source="ai"
+                >
+                    <span
+                        id="manualTradesLabel"
+                        class="trade-source-label"
+                        data-trade-source-label="manual"
+                    >
+                        MANUAL TRADES
+                    </span>
+
+                    <button
+                        id="tradeSourceToggle"
+                        class="trade-source-toggle"
+                        type="button"
+                        role="switch"
+                        aria-checked="true"
+                        aria-label="Switch between manual trades and AI trades"
+                        data-trade-source="ai"
+                        title="Switch between MANUAL TRADES and AI TRADES"
+                    >
+                        <span class="trade-source-toggle-track" aria-hidden="true">
+                            <span class="trade-source-toggle-thumb"></span>
+                        </span>
+                    </button>
+
+                    <span
+                        id="aiTradesLabel"
+                        class="trade-source-label active"
+                        data-trade-source-label="ai"
+                    >
+                        AI TRADES
+                    </span>
+                </div>
+
                 <!-- RESULTS VIEW -->
                 <div id="resultsView">
 

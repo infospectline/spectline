@@ -258,18 +258,36 @@ class ManualAnalysisState:
     startup_progress: int = 0
     startup_message: str = ""
 
-    def reset(self) -> None:
-        """Clear manual-analysis state."""
+    
+    def reset(self, *, preserve_results: bool = False) -> None:
+        """Reset manual-analysis state while optionally preserving the last results."""
+
+        # Preserve the last completed result snapshot when requested.
+        preserved_results = (
+            copy.deepcopy(self.results)
+            if preserve_results
+            else {}
+        )
+
+        preserved_results_source = (
+            self.results_source
+            if preserve_results and preserved_results
+            else "testing"
+        )
+
         self.analysis_status = DEFAULT_RUNTIME_STATUS
         self.analysis_started = False
         self.analysis_completed = False
         self.analysis_phase = DEFAULT_RUNTIME_STATUS
         self.progress = 0
-        self.results_source = "testing"
-        self.results = {}
+
+        self.results_source = preserved_results_source
+        self.results = preserved_results
+
         self.startup_stage = "Waiting for analysis"
         self.startup_progress = 0
         self.startup_message = ""
+
 
     def update_progress(
         self,

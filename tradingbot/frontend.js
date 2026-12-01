@@ -95,6 +95,14 @@ function cacheElements() {
         "showWinningTrades",
         "showLosingTrades",
         "showManualSetups",
+
+        // Trade source switch
+        "tradeSourceControl",
+        "tradeSourceToggle",
+        "manualTradesLabel",
+        "aiTradesLabel",
+        "resultsContext",
+
         "resultsView",
         "learningView",
         "learningMainView",
@@ -398,6 +406,272 @@ function renderManualSetupsOverlay() {
     });
 }
 
+
+// ============================================================================
+// TRADE DISPLAY SOURCE
+// ============================================================================
+
+function normalizeTradeForOverlay(trade, index) {
+    if (!trade || typeof trade !== "object") {
+        return null;
+    }
+
+    const entryGeometry =
+        trade.trade_geometry?.entry ||
+        trade.setup_snapshot?.trade_geometry?.entry ||
+        null;
+
+    const openedAt =
+        trade.opened_at ??
+        trade.entry_time ??
+        trade.entry_candle_time ??
+        trade.setup_snapshot?.entry_time ??
+        trade.setup_snapshot?.entry_candle_time ??
+        entryGeometry?.time ??
+        entryGeometry?.timestamp ??
+        trade.breakout_time ??
+        trade.setup_snapshot?.breakout_time ??
+        null;
+
+    const outcome = String(
+        trade.result ?? trade.actual_outcome ?? ""
+    ).trim().toUpperCase();
+
+    let result = trade.result;
+
+    if (
+        result === undefined ||
+        result === null ||
+        result === "" ||
+        String(result).toUpperCase() === "OPEN"
+    ) {
+        if (outcome === "TP") {
+            result = "WIN";
+        } else if (outcome === "SL") {
+            result = "LOSS";
+        } else if (outcome === "AMBIGUOUS") {
+            result = "AMBIGUOUS";
+        } else {
+            result = null;
+        }
+    }
+
+    return {
+        ...trade,
+        trade_id: trade.trade_id ?? trade.id ?? index + 1,
+        opened_at: openedAt,
+        closed_at: trade.closed_at ?? trade.end_time ?? trade.exit_time ?? null,
+        result
+    };
+}
+
+
+function getTradesForCurrentSource(data) {
+    const source = state.tradeDisplay?.source === "manual"
+        ? "manual"
+        : "ai";
+
+    // MANUAL TRADES
+    if (source === "manual") {
+        const manualResults = data?.manual_analysis_results;
+
+        if (!Array.isArray(manualResults?.trades)) {
+            return [];
+        }
+
+        const resultSymbol = String(
+            manualResults.symbol || ""
+        ).toUpperCase();
+
+        const resultTimeframe = String(
+            manualResults.timeframe || ""
+        ).toUpperCase();
+
+        const currentSymbol = String(
+            data?.symbol || ""
+        ).toUpperCase();
+
+        const currentTimeframe = String(
+            data?.timeframe || ""
+        ).toUpperCase();
+
+        if (
+            resultSymbol &&
+            currentSymbol &&
+            resultSymbol !== currentSymbol
+        ) {
+            return [];
+        }
+
+        if (
+            resultTimeframe &&
+            currentTimeframe &&
+            resultTimeframe !== currentTimeframe
+        ) {
+            return [];
+        }
+
+        return manualResults.trades
+            .map(normalizeTradeForOverlay)
+            .filter(Boolean);
+    }
+
+    // AI TRADES
+    const hasModelField = Object.prototype.hasOwnProperty.call(
+        data || {},
+        "active_model_filename"
+    );
+
+    const rawModelFilename = hasModelField
+        ? data.active_model_filename
+        : state.tradeDisplay?.activeModelFilename;
+
+    const activeModelFilename = String(rawModelFilename || "")
+        .replace(/\\/g, "/")
+        .split("/")
+        .pop()
+        .trim()
+        .toLowerCase();
+
+    if (!activeModelFilename) {
+        return [];
+    }
+
+    let aiTrades = [];
+
+    if (Array.isArray(data?.ai_trades)) {
+        aiTrades = data.ai_trades;
+    } else if (
+        data?.session_id &&
+        state.tradeDisplay?.dataSessionId === data.session_id &&
+        Array.isArray(state.tradeDisplay?.aiTrades)
+    ) {
+        aiTrades = state.tradeDisplay.aiTrades;
+    }
+
+    return aiTrades
+        .filter(trade => {
+            const tradeModel = String(
+                trade?.model_filename ??
+                trade?.setup_snapshot?.model_filename ??
+                ""
+            )
+                .replace(/\\/g, "/")
+                .split("/")
+                .pop()
+                .trim()
+                .toLowerCase();
+
+            return (
+                !tradeModel ||
+                tradeModel === activeModelFilename
+            );
+        })
+        .map(normalizeTradeForOverlay)
+        .filter(Boolean);
+}
+
+
+// ============================================================================
+// TRADE SOURCE SWITCH UI
+// ============================================================================
+
+function syncTradeSourceControl() {
+    if (!state.tradeDisplay) {
+        return;
+    }
+
+    const source = state.tradeDisplay.source === "manual"
+        ? "manual"
+        : "ai";
+
+    state.tradeDisplay.source = source;
+  
+    // Disable manual setup display while AI mode is active.
+    if (elements.showManualSetups) {
+        elements.showManualSetups.disabled = source === "ai";
+
+        if (source === "ai") {
+            elements.showManualSetups.classList.remove("active");
+        }
+    }
+
+    if (elements.tradeSourceControl) {
+        elements.tradeSourceControl.dataset.source = source;
+    }
+
+    if (elements.tradeSourceToggle) {
+        elements.tradeSourceToggle.dataset.tradeSource = source;
+
+        elements.tradeSourceToggle.setAttribute(
+            "aria-checked",
+            String(source === "ai")
+        );
+    }
+
+    elements.manualTradesLabel?.classList.toggle(
+        "active",
+        source === "manual"
+    );
+
+    elements.aiTradesLabel?.classList.toggle(
+        "active",
+        source === "ai"
+    );
+}
+
+
+// ============================================================================
+// TRADE SOURCE CONTEXT
+// ============================================================================
+
+function syncTradeSourceContext(data = state.chart.lastData) {
+    if (!elements.resultsContext) {
+        return;
+    }
+
+    const symbol = String(
+        data?.symbol || elements.marketSelect?.value || ""
+    ).toUpperCase();
+
+    const timeframe = String(
+        data?.timeframe || elements.timeframeSelect?.value || ""
+    ).toUpperCase();
+
+    const resultType = state.tradeDisplay?.source === "manual"
+        ? "MANUAL"
+        : "TESTING";
+
+    elements.resultsContext.textContent =
+        `${symbol}, ${timeframe}, ${resultType}`;
+}
+
+
+// ============================================================================
+// TRADE SOURCE SWITCH ACTION
+// ============================================================================
+
+function handleTradeSourceToggle() {
+    if (!state.tradeDisplay) {
+        return;
+    }
+
+    state.tradeDisplay.source =
+        state.tradeDisplay.source === "manual"
+            ? "ai"
+            : "manual";
+
+    syncTradeSourceControl();
+    syncTradeSourceContext();
+
+    // Clear trade details belonging to the previous source.
+    closeTradeDetail();
+
+    // Redraw trade overlays only.
+    requestOverlayRender();
+}
+
+
 function renderOverlay() {
     const data = state.chart.lastData;
 
@@ -405,18 +679,36 @@ function renderOverlay() {
         return false;
     }
 
-    if (elements.showManualSetups?.classList.contains("active")) {
+    // Manual setup overlays are available only in MANUAL mode.
+    const isManualSource =
+        state.tradeDisplay?.source === "manual";
+
+    const showManualSetups =
+        elements.showManualSetups?.classList.contains("active");
+
+    if (isManualSource && showManualSetups) {
         renderManualSetupsOverlay();
         return true;
     }
 
+    // Always remove manual setup geometry before rendering trade results.
     clearManualSetupOverlays();
 
-    renderResultsOverlay(data, {
+    clearManualSetupOverlays();
+
+    // Select the trades belonging to the active display source.
+    const displayData = {
+        ...data,
+        trades: getTradesForCurrentSource(data),
+        trade: null
+    };
+
+    renderResultsOverlay(displayData, {
         showLevels: Boolean(elements.showLevels?.classList.contains("active")),
         showWinningTrades: Boolean(elements.showWinningTrades?.classList.contains("active")),
         showLosingTrades: Boolean(elements.showLosingTrades?.classList.contains("active"))
     });
+
 
     const detailVisible =
         state.learning.mode &&
@@ -574,6 +866,10 @@ function processBackendData(data) {
 
     syncSelectorsFromBackend(data);
     updateResultsContext(data);
+
+    // Keep the result label synchronized with the selected trade source.
+    syncTradeSourceControl();
+    syncTradeSourceContext(data);
 
     if (
         !data.ready ||
@@ -1008,6 +1304,11 @@ function initializeUIEvents() {
     uiController = new AbortController();
 
     bindEvent(elements.trainingButton, "click", handleTraining);
+    bindEvent(
+        elements.tradeSourceToggle,
+        "click",
+        handleTradeSourceToggle
+    );
     bindEvent(elements.testingButton, "click", handleTesting);
     bindEvent(elements.marketSelect, "change", handleMarketChange);
     bindEvent(elements.timeframeSelect, "change", handleTimeframeChange);
@@ -1032,6 +1333,9 @@ function initializeUIEvents() {
             "https://www.spectline.com/dashboard";
         window.location.href = dashboardUrl;
     });
+
+    syncTradeSourceControl();
+    syncTradeSourceContext(state.chart.lastData);
 }
 
 

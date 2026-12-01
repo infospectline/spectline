@@ -61,6 +61,170 @@ html, body {
         box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.2);
     }
 
+    
+    /* =========================================================
+    TRADE DISPLAY SOURCE
+    ========================================================= */
+
+    #tradeSourceControl {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 44px minmax(0, 1fr);
+        align-items: center;
+        gap: 7px;
+
+        width: 100%;
+        min-height: 46px;
+        margin: -8px 0 18px;
+        padding: 7px 9px;
+
+        box-sizing: border-box;
+
+        background: rgba(255, 255, 255, 0.025);
+        border: 1px solid #303030;
+        border-radius: 8px;
+    }
+
+    .trade-source-label {
+        min-width: 0;
+
+        color: #777;
+        font-size: 9px;
+        font-weight: 700;
+        letter-spacing: 0.3px;
+        text-align: center;
+        white-space: nowrap;
+
+        user-select: none;
+
+        transition:
+            color 0.2s ease,
+            text-shadow 0.2s ease;
+    }
+
+    .trade-source-label.active {
+        color: #fff;
+    }
+
+    /* MANUAL ACTIVE STATE */
+    #tradeSourceControl[data-source="manual"] #manualTradesLabel {
+        color: #eaffef;
+        text-shadow: 0 0 10px rgba(67, 212, 111, 0.3);
+    }
+
+    /* AI ACTIVE STATE */
+    #tradeSourceControl[data-source="ai"] #aiTradesLabel {
+        color: #ffe5e9;
+        text-shadow: 0 0 10px rgba(255, 82, 104, 0.3);
+    }
+
+    /* TOGGLE BUTTON */
+    .trade-source-toggle {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+
+        width: 44px;
+        height: 28px;
+        padding: 0;
+
+        border: 0;
+        background: transparent;
+
+        cursor: pointer;
+        outline: none;
+    }
+
+    .trade-source-toggle-track {
+        display: flex;
+        align-items: center;
+
+        width: 40px;
+        height: 22px;
+        padding: 2px;
+
+        box-sizing: border-box;
+
+        border: 1px solid #505050;
+        border-radius: 20px;
+
+        background: #303030;
+
+        transition:
+            background 0.2s ease,
+            border-color 0.2s ease,
+            box-shadow 0.2s ease;
+    }
+
+    .trade-source-toggle-thumb {
+        display: block;
+
+        width: 16px;
+        height: 16px;
+
+        flex: 0 0 16px;
+
+        border-radius: 50%;
+        background: #ffffff;
+
+        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+
+        transition:
+            transform 0.2s ease;
+    }
+
+    /* MANUAL: GREEN */
+    #tradeSourceControl[data-source="manual"] .trade-source-toggle-track {
+        justify-content: flex-start;
+
+        background: rgba(30, 148, 66, 0.35);
+        border-color: rgba(67, 212, 111, 0.85);
+
+        box-shadow: 0 0 10px rgba(30, 148, 66, 0.15);
+    }
+
+    /* AI: RED */
+    #tradeSourceControl[data-source="ai"] .trade-source-toggle-track {
+        justify-content: flex-end;
+
+        background: rgba(221, 21, 48, 0.35);
+        border-color: rgba(255, 82, 104, 0.85);
+
+        box-shadow: 0 0 10px rgba(221, 21, 48, 0.15);
+    }
+
+    .trade-source-toggle:hover .trade-source-toggle-track {
+        filter: brightness(1.25);
+    }
+
+    .trade-source-toggle:focus-visible {
+        outline: 2px solid #6228e9;
+        outline-offset: 3px;
+        border-radius: 20px;
+    }
+
+    /* COLLAPSED SIDEBAR */
+    #sidebar.collapsed #tradeSourceControl {
+        display: none;
+    }
+
+    /* RESPONSIVE */
+    @media (max-width: 420px) {
+        #tradeSourceControl {
+            gap: 5px;
+            padding: 7px;
+        }
+
+        .trade-source-label {
+            font-size: 8px;
+            letter-spacing: 0.2px;
+        }
+
+        .trade-source-toggle {
+            width: 40px;
+        }
+    }
+
+
     #mt5-offline-popup {
         position: fixed;
         top: 24px;

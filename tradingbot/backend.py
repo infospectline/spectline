@@ -208,8 +208,19 @@ def _cleanup_runtime_directory(
 
     models_root = raw_models_root.resolve()
     runtime_dir = raw_runtime_root.resolve()
-    if runtime_dir.name != "RUNTIME" or runtime_dir.parent != models_root:
-        return {"success": False, "skipped": True, "reason": "Resolved RUNTIME path is not the expected MODELS/<MARKET>/RUNTIME directory."}
+    expected_runtime_parent = (
+        models_root / runtime.identity.market
+    ).resolve()
+
+    if (
+        runtime_dir.name != "RUNTIME"
+        or runtime_dir.parent != expected_runtime_parent
+    ):
+        return {
+            "success": False,
+            "skipped": True,
+            "reason": "Resolved RUNTIME path is not the expected MODELS/<MARKET>/RUNTIME directory.",
+        }
 
     try:
         loaded_model = _verify_approved_model_metadata(
@@ -332,6 +343,31 @@ def _learning_archive_lock(
 
     return lock
 
+def _active_model_filename(runtime: RuntimeContext) -> Optional[str]:
+    """Return the .pth filename associated with the currently loaded model."""
+    checkpoint = runtime.ai_checkpoint
+
+    if not isinstance(checkpoint, dict):
+        return None
+
+    for field_name in ("model_path", "loaded_from", "model_filename"):
+        raw_value = checkpoint.get(field_name)
+
+        if raw_value is None:
+            continue
+
+        filename = (
+            str(raw_value)
+            .strip()
+            .replace("\\", "/")
+            .rsplit("/", 1)[-1]
+        )
+
+        if filename and Path(filename).suffix.lower() == ".pth":
+            return filename
+
+    return None
+
 
 # ============================================================================
 # AI INTEGRATION BOUNDARY
@@ -446,7 +482,9 @@ def _verify_approved_model_metadata(
     model_path = raw_path.resolve()
 
     if model_path.parent != models_root or model_path.suffix.lower() != ".pth":
-        raise RuntimeError("The approved model must be a .pth file directly inside MODELS/<MARKET>.")
+        raise RuntimeError(
+            "The approved model must be a .pth file directly inside MODELS."
+        )
     if not model_path.is_file():
         raise FileNotFoundError(f"Approved model file is missing: {model_path}")
 
@@ -815,21 +853,100 @@ def snapshot(runtime: RuntimeContext) -> Dict[str, Any]:
     candles = runtime.get_chart_data()
     visible = candles[:session.current_index + 1]
     manual = runtime.manual_analysis
-
+ 
+    # Separate operation status from the last completed manual results.
     use_manual_state = manual.analysis_phase != "idle"
-    analysis_status = manual.analysis_status if use_manual_state else session.analysis_status
-    analysis_started = manual.analysis_started if use_manual_state else session.analysis_started
-    analysis_completed = manual.analysis_completed if use_manual_state else session.analysis_completed
-    analysis_phase = manual.analysis_phase if use_manual_state else session.analysis_phase
-    manual_progress = manual.progress if use_manual_state else 0
-    results_source = manual.results_source if use_manual_state else runtime.results_source
-    manual_results = manual.results if use_manual_state else {}
 
+    has_saved_manual_results = (
+        manual.results_source == "manual"
+        and isinstance(manual.results, dict)
+        and bool(manual.results)
+    )
+
+    preserve_manual_results = (
+        has_saved_manual_results
+        and runtime.results_source in {
+            "model_training",
+            "model_evaluation",
+        }
+    )
+
+    # Active operation status.
+    analysis_status = (
+        manual.analysis_status
+        if use_manual_state
+        else session.analysis_status
+    )
+
+    analysis_started = (
+        manual.analysis_started
+        if use_manual_state
+        else session.analysis_started
+    )
+
+    analysis_completed = (
+        manual.analysis_completed
+        if use_manual_state
+        else session.analysis_completed
+    )
+
+    analysis_phase = (
+        manual.analysis_phase
+        if use_manual_state
+        else session.analysis_phase
+    )
+
+    manual_progress = manual.progress if use_manual_state else 0
+
+    # Preserve manual result summaries during training and evaluation.
+    results_source = (
+        "manual"
+        if preserve_manual_results
+        else (
+            manual.results_source
+            if use_manual_state
+            else runtime.results_source
+        )
+    )
+
+    manual_results = (
+        copy.deepcopy(manual.results)
+        if use_manual_state or preserve_manual_results
+        else {}
+    )
+
+
+    # Load MANUAL SETUP trades
     learning_trades: List[Dict[str, Any]] = []
+
     try:
-        learning_trades = setup_storage.get_trading_setups(runtime.identity)
+        learning_trades = setup_storage.get_trading_setups(
+            runtime.identity
+        )
     except Exception as error:
-        LOGGER.warning("Could not load Learning setups for %s: %s", runtime.key, error)
+        LOGGER.warning(
+            "Could not load manual setups for %s: %s",
+            runtime.key,
+            error,
+        )
+
+    # Load AI SETUP trades for the currently loaded model
+    active_model_filename = _active_model_filename(runtime)
+    ai_trades: List[Dict[str, Any]] = []
+
+    if active_model_filename is not None:
+        try:
+            ai_trades = setup_storage.load_ai_setups(
+                runtime.identity,
+                active_model_filename,
+            )
+        except Exception as error:
+            LOGGER.warning(
+                "Could not load AI setups for %s / %s: %s",
+                runtime.key,
+                active_model_filename,
+                error,
+            )
 
     decision = {
         "action": "WAIT",
@@ -869,7 +986,13 @@ def snapshot(runtime: RuntimeContext) -> Dict[str, Any]:
         "active_model_version": runtime.ai_model_version,
         "model_status": runtime.ai_status,
         "pending_setup": runtime.get_pending_setup(),
+
         "learning_trades": learning_trades,
+        "manual_trades": learning_trades,
+
+        "ai_trades": ai_trades,
+        "active_model_filename": active_model_filename,
+
         "results_source": results_source,
         "manual_analysis_results": manual_results,
         "startup_stage": manual.startup_stage if use_manual_state else runtime.startup_stage,
@@ -1433,14 +1556,20 @@ def _resolve_model_version_for_runtime(
 
 async def training_loop(runtime: RuntimeContext) -> None:
     """Create a new DRAFT candidate without replacing the active approved model."""
+    
     session = runtime.current_session
+
     session.running = True
     session.analysis_status = "training"
     session.analysis_phase = "training"
     session.analysis_started = True
     session.analysis_completed = False
+
     runtime.results_source = "model_training"
-    runtime.manual_analysis.reset()
+
+    # Preserve previous manual results when resetting the analysis state.
+    runtime.manual_analysis.reset(preserve_results=True)
+
     runtime.set_training_progress(
         0,
         stage="Preparing dataset",
@@ -1527,7 +1656,7 @@ async def training_loop(runtime: RuntimeContext) -> None:
         if str(model_section.get("status", "")).upper() != "DRAFT":
             raise RuntimeError("A newly trained model must remain in DRAFT state.")
 
-        # Final candidates must be standalone .pth files directly in the market folder.
+        # Final candidates must be standalone .pth files directly inside MODELS.
         candidate_identity = model_section.get("identity")
         if candidate_identity != runtime.identity.as_dict():
             raise RuntimeError("The trained candidate belongs to a different TradingBot identity.")
@@ -1538,7 +1667,9 @@ async def training_loop(runtime: RuntimeContext) -> None:
         candidate_path = Path(str(candidate_path_value)).expanduser().resolve()
         expected_models_root = Path(model_paths.models_root).expanduser().resolve()
         if candidate_path.parent != expected_models_root or candidate_path.suffix.lower() != ".pth":
-            raise RuntimeError("The final candidate must be a .pth file directly inside MODELS/<MARKET>.")
+            raise RuntimeError(
+                "The final candidate must be a .pth file directly inside MODELS."
+            )
         if not candidate_path.is_file():
             raise FileNotFoundError(f"The final candidate .pth does not exist: {candidate_path}")
 

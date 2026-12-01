@@ -105,6 +105,133 @@ function formatNumber(value, digits = 5) {
         : number.toFixed(digits);
 }
 
+
+// ============================================================================
+// TRADE DATA NORMALIZATION
+// ============================================================================
+
+function firstFiniteValue(...values) {
+    for (const value of values) {
+        const number = toFiniteNumber(value);
+
+        if (number !== null) {
+            return number;
+        }
+    }
+
+    return null;
+}
+
+function normalizeOverlayTrade(trade, index = 0) {
+    if (!trade || typeof trade !== "object") {
+        return null;
+    }
+
+    const snapshot = trade.setup_snapshot || {};
+
+    const geometry =
+        trade.trade_geometry ||
+        snapshot.trade_geometry ||
+        {};
+
+    const entryPoint = geometry.entry || {};
+
+    // Normalize trade direction.
+    const rawDirection = String(
+        trade.direction || snapshot.direction || ""
+    ).toUpperCase();
+
+    const direction =
+        rawDirection === "LONG" ? "BUY" :
+        rawDirection === "SHORT" ? "SELL" :
+        rawDirection;
+
+    // Normalize trade prices.
+    const entry = firstFiniteValue(
+        trade.entry,
+        trade.entry_price,
+        snapshot.entry,
+        snapshot.entry_price,
+        entryPoint.price
+    );
+
+    const sl = firstFiniteValue(
+        trade.sl,
+        trade.initial_sl,
+        trade.stop_loss,
+        snapshot.sl,
+        snapshot.initial_sl
+    );
+
+    const tp = firstFiniteValue(
+        trade.tp,
+        trade.take_profit,
+        snapshot.tp
+    );
+
+    // Normalize trade timestamps.
+    const openedAt = firstFiniteValue(
+        trade.opened_at,
+        trade.entry_time,
+        trade.entry_candle_time,
+        trade.entry_candle,
+        snapshot.opened_at,
+        snapshot.entry_time,
+        snapshot.entry_candle_time,
+        entryPoint.time,
+        entryPoint.timestamp,
+        entryPoint.candle_time,
+        trade.breakout_time,
+        snapshot.breakout_time
+    );
+
+    const closedAt = firstFiniteValue(
+        trade.closed_at,
+        trade.end_time,
+        trade.exit_time,
+        snapshot.closed_at,
+        snapshot.end_time
+    );
+
+    // Normalize trade result.
+    const rawResult = String(
+        trade.result || ""
+    ).trim().toUpperCase();
+
+    const rawOutcome = String(
+        trade.actual_outcome || ""
+    ).trim().toUpperCase();
+
+    let result = null;
+
+    if (["WIN", "LOSS", "AMBIGUOUS"].includes(rawResult)) {
+        result = rawResult;
+    } else if (rawOutcome === "TP") {
+        result = "WIN";
+    } else if (rawOutcome === "SL") {
+        result = "LOSS";
+    } else if (rawOutcome === "AMBIGUOUS") {
+        result = "AMBIGUOUS";
+    }
+
+    return {
+        ...trade,
+
+        trade_id: trade.trade_id ?? trade.id ?? index + 1,
+
+        direction,
+        entry,
+        sl,
+        tp,
+
+        opened_at: openedAt,
+        closed_at: closedAt,
+
+        result
+    };
+}
+
+
 function escapeHtml(value) {
     return String(value ?? "").replace(/[&<>"']/g, character => {
         const entities = {
@@ -295,6 +422,7 @@ export function updateTradeStats(trades = []) {
     };
 }
 
+
 export function updateResultsContext(data = {}) {
     if (!elements.resultsContext) {
         elements.resultsContext = getElement("resultsContext");
@@ -307,9 +435,18 @@ export function updateResultsContext(data = {}) {
     const symbol = String(data?.symbol || "").toUpperCase();
     const timeframe = String(data?.timeframe || "").toUpperCase();
 
+    // The selected chart source takes priority over backend results_source.
+    const displaySource = String(
+        state.tradeDisplay?.source || ""
+    ).toLowerCase();
+
     let resultType = "TESTING";
 
-    if (data?.results_source === "manual") {
+    if (displaySource === "manual") {
+        resultType = "MANUAL";
+    } else if (displaySource === "ai") {
+        resultType = "TESTING";
+    } else if (data?.results_source === "manual") {
         resultType = "MANUAL";
     } else if (data?.results_source === "testing") {
         resultType = "TESTING";
@@ -318,6 +455,7 @@ export function updateResultsContext(data = {}) {
     elements.resultsContext.textContent =
         `${symbol}, ${timeframe}, ${resultType}`;
 }
+
 
 export function updateResultSummary(data = {}) {
     const isManualResults = data?.results_source === "manual";
@@ -836,6 +974,7 @@ function addTrade(trade, index, currentTime) {
     return true;
 }
 
+
 export function renderResultsOverlay(data = state.chart.lastData, {
     showLevels = false,
     showWinningTrades = false,
@@ -856,6 +995,7 @@ export function renderResultsOverlay(data = state.chart.lastData, {
         return false;
     }
 
+    // Preserve existing market level rendering.
     if (showLevels && Array.isArray(data.levels)) {
         data.levels.forEach(addMarketLevel);
     }
@@ -866,11 +1006,18 @@ export function renderResultsOverlay(data = state.chart.lastData, {
     if (visibleRange) {
         const fromTime = Number(visibleRange.from);
         const toTime = Number(visibleRange.to);
-        const trades = Array.isArray(data.trades) ? data.trades : [];
+
+        // Normalize the trades supplied by the active display source.
+        const trades = Array.isArray(data.trades)
+            ? data.trades
+                .map((trade, index) =>
+                    normalizeOverlayTrade(trade, index)
+                )
+                .filter(Boolean)
+            : [];
 
         trades.forEach((trade, index) => {
             if (
-                !trade ||
                 trade.opened_at === null ||
                 trade.opened_at === undefined
             ) {
@@ -880,7 +1027,9 @@ export function renderResultsOverlay(data = state.chart.lastData, {
             const opened = toFiniteNumber(trade.opened_at);
 
             const closed = toFiniteNumber(
-                trade.closed_at ?? data.current_time ?? trade.opened_at
+                trade.closed_at ??
+                data.current_time ??
+                trade.opened_at
             );
 
             if (opened === null || closed === null) {
@@ -896,29 +1045,49 @@ export function renderResultsOverlay(data = state.chart.lastData, {
                 showWinningTrades
             ) {
                 addTrade(trade, index, data.current_time);
-            }
-
-            if (
+            } else if (
                 trade.result === "LOSS" &&
                 showLosingTrades
             ) {
                 addTrade(trade, index, data.current_time);
-            }
-
-            if (!trade.result) {
+            } else if (
+                trade.result === "AMBIGUOUS"
+            ) {
+                addTrade(trade, index, data.current_time);
+            } else if (!trade.result) {
                 addTrade(trade, index, data.current_time);
             }
         });
 
+        // Include the currently open trade without duplicating history.
         if (data.trade) {
-            const alreadyClosed = trades.some(trade =>
-                trade &&
-                trade.opened_at === data.trade.opened_at &&
-                trade.entry === data.trade.entry
+            const activeTrade = normalizeOverlayTrade(
+                data.trade,
+                trades.length
             );
 
-            if (!alreadyClosed) {
-                addTrade(data.trade, trades.length, data.current_time);
+            if (
+                activeTrade &&
+                activeTrade.opened_at !== null
+            ) {
+                const alreadyExists = trades.some(trade =>
+                    (
+                        Number(trade.trade_id) ===
+                        Number(activeTrade.trade_id)
+                    ) ||
+                    (
+                        trade.opened_at === activeTrade.opened_at &&
+                        trade.entry === activeTrade.entry
+                    )
+                );
+
+                if (!alreadyExists) {
+                    addTrade(
+                        activeTrade,
+                        trades.length,
+                        data.current_time
+                    );
+                }
             }
         }
     }

@@ -115,7 +115,12 @@ Thumbs.db
 
 # Local model data and trading setup files
 /tradingbot/**/MODELS/
-/tradingbot/**/TRADING SET UP/
+
+# Manual trading data
+/tradingbot/**/MANUAL SETUP/
+
+# AI trading data
+/tradingbot/**/AI SETUP/
 
 # Ignore only M1 and M5 chart data
 /tradingbot/CHARTS/*/M1/

@@ -201,6 +201,52 @@ function isLearningTradesMessage(data) {
     );
 }
 
+
+// ============================================================================
+// TRADE DISPLAY DATA
+// ============================================================================
+
+function syncTradeDisplayState(data) {
+    const tradeDisplay = state.tradeDisplay;
+
+    if (!tradeDisplay || !data || typeof data !== "object") {
+        return;
+    }
+
+    // MANUAL SETUP trades
+    if (Array.isArray(data.manual_trades)) {
+        tradeDisplay.manualTrades = data.manual_trades;
+    } else if (Array.isArray(data.learning_trades)) {
+        tradeDisplay.manualTrades = data.learning_trades;
+    }
+
+    // AI SETUP trades
+    if (Array.isArray(data.ai_trades)) {
+        tradeDisplay.aiTrades = data.ai_trades;
+    }
+
+    // Active AI model
+    if (
+        Object.prototype.hasOwnProperty.call(
+            data,
+            "active_model_filename"
+        )
+    ) {
+        tradeDisplay.activeModelFilename =
+            typeof data.active_model_filename === "string"
+                ? data.active_model_filename
+                : null;
+    }
+
+    // Current chart data session
+    if (
+        Object.prototype.hasOwnProperty.call(data, "session_id")
+    ) {
+        tradeDisplay.dataSessionId = data.session_id;
+    }
+}
+
+
 function handleTradeDetailMessage(data) {
     if (!data.success) {
         const error = data.error || "The backend could not load trade details.";
@@ -249,8 +295,12 @@ function handleIncomingMessage(event) {
         return;
     }
 
+    // Synchronize manual and AI trade data before frontend callbacks.
+    syncTradeDisplayState(data);
+
     invokeCallback("onMessage", data, event);
     invokeCallback("onManualAnalysisUpdate", data);
+
 
     if (isAnalysisFinished(data)) {
         invokeCallback("onAnalysisFinished", data);

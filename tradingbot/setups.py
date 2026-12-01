@@ -19,12 +19,14 @@ from typing import Any, Dict, List, Optional, Union
 try:
     from .client import (
         ClientIdentity,
+        get_ai_setup_path,
         get_learning_setups_path,
         resolve_identity,
     )
 except ImportError:
     from client import (
         ClientIdentity,
+        get_ai_setup_path,
         get_learning_setups_path,
         resolve_identity,
     )
@@ -130,9 +132,34 @@ def setup_file_path(
     identity: ClientIdentity,
     create_parent: bool = False,
 ) -> Path:
-    """Return the Learning setup JSON path for one exact TradingBot identity."""
+    """Return the MANUAL SETUP JSON path for one exact TradingBot identity."""
     identity_to_dict(identity)
     path = Path(get_learning_setups_path(identity)).expanduser().resolve()
+
+    if create_parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+    return path
+
+
+def ai_setup_file_path(
+    identity: ClientIdentity,
+    model_filename: str,
+    create_parent: bool = False,
+) -> Path:
+    """Return the AI SETUP JSON path paired with one exact .pth model."""
+    identity_to_dict(identity)
+
+    if not isinstance(model_filename, str) or not model_filename.strip():
+        raise SetupValidationError("model_filename must be a non-empty .pth filename.")
+
+    try:
+        path = Path(get_ai_setup_path(identity, model_filename)).expanduser().resolve()
+    except (TypeError, ValueError) as error:
+        raise SetupValidationError(f"Invalid AI model filename: {error}") from error
+
+    if path.suffix.lower() != ".json":
+        raise SetupValidationError("AI setup storage must use a .json file.")
 
     if create_parent:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -298,23 +325,103 @@ def _write_setup_file(
         ) from error
 
 
+def _load_setup_archive(path: Path) -> List[Dict[str, Any]]:
+    """Load one independently locked setup archive."""
+    with _get_file_lock(path):
+        return copy.deepcopy(_read_setup_file(path))
+
+
+def _replace_setup_archive(path: Path, setups: List[Dict[str, Any]]) -> None:
+    """Replace one setup archive atomically."""
+    normalized_setups = _validate_setup_list(setups)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    with _get_file_lock(path):
+        _write_setup_file(path, normalized_setups)
+
+
+def _save_setup_record(path: Path, setup: Dict[str, Any]) -> Dict[str, Any]:
+    """Create or update one record in the selected setup archive."""
+    if not isinstance(setup, dict):
+        raise TypeError("setup must be a dictionary.")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    incoming = copy.deepcopy(setup)
+
+    obsolete_fields = (
+        "setup_id",
+        "trade_id",
+        "trade_record_id",
+        "runtime_trade_id",
+        "exit_time",
+        "outcome_known_at",
+        "outcome_source",
+    )
+
+    for field_name in obsolete_fields:
+        incoming.pop(field_name, None)
+
+    requested_id = _parse_setup_id(incoming.get("id"))
+
+    with _get_file_lock(path):
+        setups = _read_setup_file(path)
+        existing_index = (
+            _find_setup_index(setups, requested_id)
+            if requested_id is not None
+            else None
+        )
+
+        if existing_index is None:
+            incoming["id"] = _next_trading_setup_id(setups)
+            merged = incoming
+            setups.append(merged)
+        else:
+            incoming["id"] = requested_id
+            merged = copy.deepcopy(setups[existing_index])
+            merged.update(incoming)
+            merged["id"] = requested_id
+            setups[existing_index] = merged
+
+        rr_mode = merged.get("rr_mode", "OFF")
+        if rr_mode not in VALID_RR_MODES:
+            merged["rr_mode"] = "OFF"
+
+        _write_setup_file(path, setups)
+
+    return copy.deepcopy(merged)
+
+
+def _delete_setup_record(path: Path, setup_id: int) -> bool:
+    """Delete one record from the selected setup archive."""
+    parsed_setup_id = _parse_setup_id(setup_id)
+    if parsed_setup_id is None:
+        return False
+
+    with _get_file_lock(path):
+        setups = _read_setup_file(path)
+        existing_index = _find_setup_index(setups, parsed_setup_id)
+        if existing_index is None:
+            return False
+        del setups[existing_index]
+        _write_setup_file(path, setups)
+
+    return True
+
+
 def _load_trading_setups(
     symbol: IdentityInput,
     user_id: Optional[str] = None,
     strategy_id: Optional[str] = None,
     tradingbot_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Load Learning setups for one customer, market, strategy and bot."""
+    """Load MANUAL SETUP records for one customer, market, strategy and bot."""
     identity = _resolve_setup_identity(
         symbol,
         user_id=user_id,
         strategy_id=strategy_id,
         tradingbot_id=tradingbot_id,
     )
-    path = setup_file_path(identity)
-
-    with _get_file_lock(path):
-        return copy.deepcopy(_read_setup_file(path))
+    return _load_setup_archive(setup_file_path(identity))
 
 
 def _save_trading_setups(
@@ -324,18 +431,14 @@ def _save_trading_setups(
     strategy_id: Optional[str] = None,
     tradingbot_id: Optional[str] = None,
 ) -> None:
-    """Replace the complete setup archive for one exact TradingBot."""
+    """Replace the complete MANUAL SETUP archive for one TradingBot."""
     identity = _resolve_setup_identity(
         symbol,
         user_id=user_id,
         strategy_id=strategy_id,
         tradingbot_id=tradingbot_id,
     )
-    normalized_setups = _validate_setup_list(setups)
-    path = setup_file_path(identity, create_parent=True)
-
-    with _get_file_lock(path):
-        _write_setup_file(path, normalized_setups)
+    _replace_setup_archive(setup_file_path(identity), setups)
 
 
 # ============================================================================
@@ -387,10 +490,10 @@ def _find_setup_index(setups: List[Dict[str, Any]], setup_id: int) -> Optional[i
 # ============================================================================
 
 def load_learning_setups(identity: ClientIdentity) -> List[Dict[str, Any]]:
-    """Load the Learning trades belonging to one exact TradingBot identity."""
+    """Load MANUAL SETUP trades for one exact TradingBot identity."""
     if not isinstance(identity, ClientIdentity):
         raise TypeError("identity must be a ClientIdentity instance.")
-    return _load_trading_setups(identity)
+    return _load_setup_archive(setup_file_path(identity))
 
 
 def get_trading_setups(
@@ -399,7 +502,7 @@ def get_trading_setups(
     strategy_id: Optional[str] = None,
     tradingbot_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Return all saved Learning setups using the legacy backend call signature."""
+    """Return saved MANUAL SETUP records using the legacy backend call signature."""
     return _load_trading_setups(
         symbol,
         user_id=user_id,
@@ -412,7 +515,7 @@ def save_learning_setup(
     identity: ClientIdentity,
     setup: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Create or update one Learning setup for an exact TradingBot identity."""
+    """Create or update one MANUAL SETUP trade."""
     if not isinstance(identity, ClientIdentity):
         raise TypeError("identity must be a ClientIdentity instance.")
     return save_trading_setup(identity, setup)
@@ -425,65 +528,18 @@ def save_trading_setup(
     strategy_id: Optional[str] = None,
     tradingbot_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Create or update one setup while preserving fields omitted by partial updates."""
-    if not isinstance(setup, dict):
-        raise TypeError("setup must be a dictionary.")
-
+    """Create or update one MANUAL SETUP trade without losing partial-update fields."""
     identity = _resolve_setup_identity(
         symbol,
         user_id=user_id,
         strategy_id=strategy_id,
         tradingbot_id=tradingbot_id,
     )
-    path = setup_file_path(identity, create_parent=True)
-    incoming = copy.deepcopy(setup)
-
-    obsolete_fields = (
-        "setup_id",
-        "trade_id",
-        "trade_record_id",
-        "runtime_trade_id",
-        "exit_time",
-        "outcome_known_at",
-        "outcome_source",
-    )
-
-    for field_name in obsolete_fields:
-        incoming.pop(field_name, None)
-
-    requested_id = _parse_setup_id(incoming.get("id"))
-
-    with _get_file_lock(path):
-        setups = _read_setup_file(path)
-
-        existing_index = (
-            _find_setup_index(setups, requested_id)
-            if requested_id is not None
-            else None
-        )
-
-        if existing_index is None:
-            incoming["id"] = _next_trading_setup_id(setups)
-            merged = incoming
-            setups.append(merged)
-        else:
-            incoming["id"] = requested_id
-            merged = copy.deepcopy(setups[existing_index])
-            merged.update(incoming)
-            merged["id"] = requested_id
-            setups[existing_index] = merged
-
-        rr_mode = merged.get("rr_mode", "OFF")
-        if rr_mode not in VALID_RR_MODES:
-            merged["rr_mode"] = "OFF"
-
-        _write_setup_file(path, setups)
-
-    return copy.deepcopy(merged)
+    return _save_setup_record(setup_file_path(identity), setup)
 
 
 def delete_learning_setup(identity: ClientIdentity, setup_id: int) -> bool:
-    """Delete one Learning setup without affecting other TradingBot archives."""
+    """Delete one MANUAL SETUP trade without affecting other archives."""
     if not isinstance(identity, ClientIdentity):
         raise TypeError("identity must be a ClientIdentity instance.")
     return delete_trading_setup(identity, setup_id)
@@ -496,26 +552,69 @@ def delete_trading_setup(
     strategy_id: Optional[str] = None,
     tradingbot_id: Optional[str] = None,
 ) -> bool:
-    """Delete one setup from the archive belonging to the resolved identity."""
+    """Delete one MANUAL SETUP trade for the resolved identity."""
     identity = _resolve_setup_identity(
         symbol,
         user_id=user_id,
         strategy_id=strategy_id,
         tradingbot_id=tradingbot_id,
     )
-    parsed_setup_id = _parse_setup_id(setup_id)
-    if parsed_setup_id is None:
-        return False
+    return _delete_setup_record(setup_file_path(identity), setup_id)
 
-    path = setup_file_path(identity)
-    with _get_file_lock(path):
-        setups = _read_setup_file(path)
-        existing_index = _find_setup_index(setups, parsed_setup_id)
-        if existing_index is None:
-            return False
-        del setups[existing_index]
-        _write_setup_file(path, setups)
-    return True
+
+# ============================================================================
+# AI SETUP OPERATIONS
+# ============================================================================
+
+def load_ai_setups(
+    identity: ClientIdentity,
+    model_filename: str,
+) -> List[Dict[str, Any]]:
+    """Load saved AI trades paired with one exact .pth model filename."""
+    if not isinstance(identity, ClientIdentity):
+        raise TypeError("identity must be a ClientIdentity instance.")
+
+    path = ai_setup_file_path(identity, model_filename)
+    return _load_setup_archive(path)
+
+
+def save_ai_setup(
+    identity: ClientIdentity,
+    model_filename: str,
+    setup: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Create or update one AI trade in the JSON archive paired with a .pth model."""
+    if not isinstance(identity, ClientIdentity):
+        raise TypeError("identity must be a ClientIdentity instance.")
+
+    path = ai_setup_file_path(identity, model_filename, create_parent=True)
+    return _save_setup_record(path, setup)
+
+
+def save_ai_setups(
+    identity: ClientIdentity,
+    model_filename: str,
+    setups: List[Dict[str, Any]],
+) -> None:
+    """Replace all AI trade records for one exact .pth model."""
+    if not isinstance(identity, ClientIdentity):
+        raise TypeError("identity must be a ClientIdentity instance.")
+
+    path = ai_setup_file_path(identity, model_filename, create_parent=True)
+    _replace_setup_archive(path, setups)
+
+
+def delete_ai_setup(
+    identity: ClientIdentity,
+    model_filename: str,
+    setup_id: int,
+) -> bool:
+    """Delete one AI trade without changing another model's JSON archive."""
+    if not isinstance(identity, ClientIdentity):
+        raise TypeError("identity must be a ClientIdentity instance.")
+
+    path = ai_setup_file_path(identity, model_filename)
+    return _delete_setup_record(path, setup_id)
 
 
 # ============================================================================
@@ -795,12 +894,17 @@ __all__ = [
     "SetupValidationError",
     "identity_to_dict",
     "setup_file_path",
+    "ai_setup_file_path",
     "load_learning_setups",
     "get_trading_setups",
     "save_learning_setup",
     "save_trading_setup",
     "delete_learning_setup",
     "delete_trading_setup",
+    "load_ai_setups",
+    "save_ai_setup",
+    "save_ai_setups",
+    "delete_ai_setup",
     "setup_to_timeline_record",
     "setups_to_timeline_records",
     "_trading_setup_path",

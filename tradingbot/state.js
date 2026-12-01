@@ -53,6 +53,16 @@ export const state = {
         pendingSessionId: null
     },
 
+    tradeDisplay: {
+        source: "ai",
+
+        manualTrades: [],
+        aiTrades: [],
+
+        activeModelFilename: null,
+        dataSessionId: null
+    },
+
     results: {
         selectedTradeId: null,
         selectedTradeDetail: null
