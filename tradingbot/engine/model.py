@@ -1,4 +1,4 @@
-"""Binary TP-before-SL model training and inference for Spectline."""
+"""Autonomous multi-output trading model for Spectline."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 import uuid
@@ -80,16 +81,30 @@ except ImportError:
 # MODEL CONFIGURATION
 # ============================================================================
 
-MODEL_FORMAT_VERSION = 4
-MODEL_TARGET_SCHEMA = "TP_BEFORE_SL_BINARY"
-DATASET_TARGET_NAME = "TP_BEFORE_SL"
+MODEL_FORMAT_VERSION = 5
+MODEL_TARGET_SCHEMA = "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1"
+DATASET_TARGET_NAME = MODEL_TARGET_SCHEMA
+
+ACTION_CLASSES = ("WAIT", "BUY", "SELL")
+ACTION_TO_INDEX = {name: index for index, name in enumerate(ACTION_CLASSES)}
+INDEX_TO_ACTION = {index: name for name, index in ACTION_TO_INDEX.items()}
+PRICE_TARGET_FIELDS = ("entry", "stop_loss", "take_profit")
+PRICE_TARGET_UNITS = "ATR_OFFSETS_FROM_LAST_CLOSED_CLOSE"
+PRICE_PARAMETERIZATION = "ENTRY_OFFSET_AND_POSITIVE_SL_TP_DISTANCES_ATR"
+OUTCOME_TARGET_NAME = "TP_BEFORE_SL_AUXILIARY"
+
 DEFAULT_HIDDEN_SIZES = (256, 128, 64)
 DEFAULT_DROPOUT_1 = 0.10
 DEFAULT_DROPOUT_2 = 0.08
-DEFAULT_CLASSIFICATION_THRESHOLD = 0.50
+DEFAULT_ACTION_CONFIDENCE_THRESHOLD = 0.50
+DEFAULT_CLASSIFICATION_THRESHOLD = DEFAULT_ACTION_CONFIDENCE_THRESHOLD
 DEFAULT_EARLY_STOPPING_PATIENCE = 12
 DEFAULT_MIN_DELTA = 1e-4
 DEFAULT_SCALING_METHOD = "standard"
+DEFAULT_ACTION_LOSS_WEIGHT = 1.0
+DEFAULT_PRICE_LOSS_WEIGHT = 1.0
+DEFAULT_OUTCOME_LOSS_WEIGHT = 0.15
+MIN_PRICE_DISTANCE_ATR = 1e-4
 MAX_GRADIENT_NORM = 1.0
 
 if settings_engine is not None:
@@ -113,7 +128,7 @@ else:
 # ============================================================================
 
 class ModelError(RuntimeError):
-    """Base exception for binary model operations."""
+    """Base exception for autonomous model operations."""
 
 
 class ModelValidationError(ModelError, ValueError):
@@ -169,20 +184,6 @@ def _finite_matrix(values: Any, name: str) -> np.ndarray:
     return matrix
 
 
-def _finite_targets(values: Any, sample_count: int) -> np.ndarray:
-    try:
-        raw = np.asarray(values, dtype=np.float64).reshape(-1)
-    except (TypeError, ValueError, OverflowError) as error:
-        raise ModelValidationError("Dataset targets must be a one-dimensional binary array.") from error
-    if raw.shape[0] != sample_count:
-        raise ModelValidationError("Feature and target row counts do not match.")
-    if not np.all(np.isfinite(raw)) or not np.all(raw == np.floor(raw)):
-        raise ModelValidationError("Targets must contain finite integer labels only.")
-    if not np.all(np.isin(raw, (0.0, 1.0))):
-        raise ModelValidationError("Targets must use 0=SL_FIRST and 1=TP_FIRST.")
-    return raw.astype(np.int64, copy=False)
-
-
 def _safe_index_list(values: Any, name: str, sample_count: int) -> list[int]:
     if not isinstance(values, Sequence) or isinstance(values, (str, bytes)):
         raise ModelValidationError(f"Dataset split '{name}' must be a sequence of indices.")
@@ -205,12 +206,47 @@ def _safe_index_list(values: Any, name: str, sample_count: int) -> list[int]:
     return result
 
 
+def _feature_schema_hash(feature_names: Sequence[str]) -> str:
+    return hashlib.sha256("\n".join(str(item) for item in feature_names).encode("utf-8")).hexdigest()
+
+
+def _identity_dict(identity: Any) -> Dict[str, str]:
+    if identity is None:
+        raise ModelValidationError("A complete TradingBot identity is required.")
+    if callable(getattr(identity, "as_dict", None)):
+        value = identity.as_dict()
+    elif isinstance(identity, Mapping):
+        value = dict(identity)
+    else:
+        value = {
+            name: getattr(identity, name, None)
+            for name in ("user_id", "market", "strategy_id", "tradingbot_id")
+        }
+    required = ("user_id", "market", "strategy_id", "tradingbot_id")
+    result: Dict[str, str] = {}
+    for name in required:
+        raw = value.get(name)
+        if raw is None or not str(raw).strip():
+            raise ModelValidationError(f"Identity is missing required field '{name}'.")
+        resolved = str(raw).strip()
+        if name == "market":
+            resolved = normalize_market(resolved)
+        result[name] = resolved
+    return result
+
+
 # ============================================================================
 # MODEL ARCHITECTURE
 # ============================================================================
 
 class TradingMicroModel(nn.Module):
-    """Numerical neural network with one binary TP-before-SL output."""
+    """Multi-head model predicting WAIT/BUY/SELL and ATR-relative trade levels."""
+
+    architecture_version = MODEL_FORMAT_VERSION
+    action_classes = ACTION_CLASSES
+    price_target_fields = PRICE_TARGET_FIELDS
+    price_target_units = PRICE_TARGET_UNITS
+    price_parameterization = PRICE_PARAMETERIZATION
 
     def __init__(
         self,
@@ -239,158 +275,224 @@ class TradingMicroModel(nn.Module):
             nn.LayerNorm(self.hidden_sizes[2]),
             nn.GELU(),
         )
-        self.tp_before_sl_head = nn.Linear(self.hidden_sizes[2], 1)
+        self.action_head = nn.Linear(self.hidden_sizes[2], len(ACTION_CLASSES))
+        self.price_head = nn.Linear(self.hidden_sizes[2], len(PRICE_TARGET_FIELDS))
+        self.outcome_head = nn.Linear(self.hidden_sizes[2], 1)
         self.model_target_schema = MODEL_TARGET_SCHEMA
 
     def forward(self, features: Tensor) -> Dict[str, Tensor]:
-        """Return the raw TP-before-SL logit and its sigmoid probability."""
-        if features.ndim != 2:
+        """Return action probabilities, positive risk distances and outcome score."""
+        if not isinstance(features, Tensor) or features.ndim != 2:
             raise ModelValidationError("Model input must be a two-dimensional tensor.")
         if features.shape[1] != self.input_size:
             raise ModelValidationError(
                 f"Model expects {self.input_size} input features, received {features.shape[1]}."
             )
+        if not torch.is_floating_point(features):
+            features = features.float()
+        if not torch.isfinite(features).all():
+            raise ModelValidationError("Model input contains NaN or infinite values.")
+
         latent = self.backbone(features)
-        logits = self.tp_before_sl_head(latent)
+        action_logits = self.action_head(latent)
+        action_probabilities = torch.softmax(action_logits, dim=1)
+        raw_price_parameters = self.price_head(latent)
+        entry_offset = raw_price_parameters[:, 0:1]
+        stop_loss_distance = nn.functional.softplus(raw_price_parameters[:, 1:2]) + MIN_PRICE_DISTANCE_ATR
+        take_profit_distance = nn.functional.softplus(raw_price_parameters[:, 2:3]) + MIN_PRICE_DISTANCE_ATR
+        price_parameters = torch.cat(
+            (entry_offset, stop_loss_distance, take_profit_distance),
+            dim=1,
+        )
+        outcome_logit = self.outcome_head(latent)
+        outcome_probability = torch.sigmoid(outcome_logit)
+        confidence, predicted_action_index = torch.max(action_probabilities, dim=1)
+
         return {
-            "tp_before_sl_logit": logits,
-            "tp_before_sl_probability": torch.sigmoid(logits),
+            "action_logits": action_logits,
+            "action_probabilities": action_probabilities,
+            "predicted_action_index": predicted_action_index,
+            "confidence": confidence.reshape(-1, 1),
+            "price_parameters": price_parameters,
+            "entry_offset": entry_offset,
+            "stop_loss_distance": stop_loss_distance,
+            "take_profit_distance": take_profit_distance,
+            "tp_before_sl_logit": outcome_logit,
+            "tp_before_sl_probability": outcome_probability,
+            "outcome_logit": outcome_logit,
+            "outcome_probability": outcome_probability,
         }
 
 
 # ============================================================================
-# LOSS AND METRICS
+# TARGET CONVERSION AND LOSS
 # ============================================================================
 
-def _extract_logits(outputs: Any) -> Tensor:
-    if isinstance(outputs, Tensor):
-        logits = outputs
-    elif isinstance(outputs, Mapping):
-        logits = outputs.get("tp_before_sl_logit", outputs.get("logits"))
-    else:
-        logits = None
-    if not isinstance(logits, Tensor):
-        raise ModelValidationError("Model outputs do not contain TP-before-SL logits.")
-    if logits.ndim == 1:
-        logits = logits.reshape(-1, 1)
-    if logits.ndim != 2 or logits.shape[1] != 1:
-        raise ModelValidationError("Binary model logits must have shape (samples, 1).")
-    return logits
-
-
-def compute_loss(
-    outputs: Any,
-    targets: Any = None,
-    *legacy_args: Any,
-    **legacy_kwargs: Any,
-) -> Tuple[Tensor, Dict[str, float]]:
-    """Calculate binary cross-entropy loss for TP-before-SL labels only."""
-    if legacy_args or legacy_kwargs:
-        raise ModelSchemaError(
-            "The former multi-task loss is no longer supported. Supply only binary TP-before-SL targets."
-        )
-    if targets is None:
-        raise ModelValidationError("Binary targets are required.")
-    logits = _extract_logits(outputs)
-    target_tensor = torch.as_tensor(targets, dtype=logits.dtype, device=logits.device)
-    if target_tensor.ndim == 1:
-        target_tensor = target_tensor.reshape(-1, 1)
-    if target_tensor.shape != logits.shape:
-        raise ModelValidationError("Binary target shape must match model logits.")
-    if not torch.isfinite(target_tensor).all():
-        raise ModelValidationError("Binary targets contain non-finite values.")
-    if not torch.all((target_tensor == 0) | (target_tensor == 1)):
-        raise ModelValidationError("Binary targets must contain only 0 or 1.")
-    loss = nn.functional.binary_cross_entropy_with_logits(logits, target_tensor)
-    probability = torch.sigmoid(logits)
-    metrics = {
-        "loss": float(loss.detach().cpu().item()),
-        "brier_score": float(torch.mean((probability - target_tensor) ** 2).detach().cpu().item()),
-        "positive_rate": float(target_tensor.mean().detach().cpu().item()),
-    }
-    return loss, metrics
+def _targets_to_price_parameters(
+    action_targets: Tensor,
+    price_targets: Tensor,
+) -> Tensor:
+    """Convert absolute-order ATR offsets into entry and positive risk distances."""
+    if price_targets.ndim != 2 or price_targets.shape[1] != 3:
+        raise ModelValidationError("price_targets must have shape (samples, 3).")
+    if action_targets.ndim != 1 or action_targets.shape[0] != price_targets.shape[0]:
+        raise ModelValidationError("Action and price target row counts do not match.")
+    entry = price_targets[:, 0]
+    stop = price_targets[:, 1]
+    target = price_targets[:, 2]
+    is_buy = action_targets == ACTION_TO_INDEX["BUY"]
+    is_sell = action_targets == ACTION_TO_INDEX["SELL"]
+    stop_distance = torch.where(is_buy, entry - stop, stop - entry)
+    take_distance = torch.where(is_buy, target - entry, entry - target)
+    directional = is_buy | is_sell
+    stop_distance = torch.where(directional, stop_distance, torch.zeros_like(stop_distance))
+    take_distance = torch.where(directional, take_distance, torch.zeros_like(take_distance))
+    return torch.stack((entry, stop_distance, take_distance), dim=1)
 
 
 def masked_smooth_l1(
     prediction: Tensor,
     target: Tensor,
     mask: Tensor,
+    sample_weights: Optional[Tensor] = None,
 ) -> Tensor:
-    """Retain the former generic masked regression utility for API compatibility."""
+    """Calculate a masked smooth-L1 loss without including unavailable targets."""
     if prediction.shape != target.shape or target.shape != mask.shape:
         raise ValueError("Prediction, target and mask shapes must match.")
-    safe_mask = torch.nan_to_num(mask, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+    safe_mask = torch.nan_to_num(mask.to(dtype=prediction.dtype), nan=0.0, posinf=0.0, neginf=0.0)
+    safe_mask = safe_mask.clamp_min(0.0)
+    if sample_weights is not None:
+        weights = sample_weights.reshape(-1, 1).to(dtype=prediction.dtype, device=prediction.device)
+        if weights.shape[0] != prediction.shape[0]:
+            raise ValueError("sample_weights row count does not match price targets.")
+        safe_mask = safe_mask * weights
     raw_loss = nn.functional.smooth_l1_loss(prediction, target, reduction="none")
     return (raw_loss * safe_mask).sum() / safe_mask.sum().clamp_min(1.0)
 
 
-def _binary_auc(targets: np.ndarray, probabilities: np.ndarray) -> Optional[float]:
-    positives = int(np.sum(targets == 1))
-    negatives = int(np.sum(targets == 0))
-    if positives == 0 or negatives == 0:
-        return None
-    order = np.argsort(probabilities, kind="mergesort")
-    sorted_values = probabilities[order]
-    ranks = np.empty(len(targets), dtype=np.float64)
-    start = 0
-    while start < len(order):
-        end = start + 1
-        while end < len(order) and sorted_values[end] == sorted_values[start]:
-            end += 1
-        average_rank = ((start + 1) + end) / 2.0
-        ranks[order[start:end]] = average_rank
-        start = end
-    positive_rank_sum = float(np.sum(ranks[targets == 1]))
-    return (positive_rank_sum - positives * (positives + 1) / 2.0) / (positives * negatives)
+def compute_loss(
+    outputs: Mapping[str, Tensor],
+    targets: Any,
+    *,
+    action_loss_weight: float = DEFAULT_ACTION_LOSS_WEIGHT,
+    price_loss_weight: float = DEFAULT_PRICE_LOSS_WEIGHT,
+    outcome_loss_weight: float = DEFAULT_OUTCOME_LOSS_WEIGHT,
+) -> Tuple[Tensor, Dict[str, float]]:
+    """Calculate weighted action, masked price and optional outcome losses."""
+    if not isinstance(outputs, Mapping):
+        raise ModelValidationError("Model outputs must be a mapping of named tensors.")
 
-
-def _binary_metrics(targets: np.ndarray, probabilities: np.ndarray) -> Dict[str, Any]:
-    y = np.asarray(targets, dtype=np.int64).reshape(-1)
-    p = np.asarray(probabilities, dtype=np.float64).reshape(-1)
-    if y.size != p.size:
-        raise ModelValidationError("Metric target and probability lengths do not match.")
-    if y.size == 0:
-        return {
-            "sample_count": 0,
-            "log_loss": None,
-            "brier_score": None,
-            "accuracy": None,
-            "balanced_accuracy": None,
-            "roc_auc": None,
-            "positive_rate": None,
-            "mean_probability": None,
+    action_logits = outputs.get("action_logits")
+    if not isinstance(action_logits, Tensor) or action_logits.ndim != 2 or action_logits.shape[1] != 3:
+        raise ModelValidationError("Model outputs do not contain three-class action logits.")
+    if not isinstance(targets, Mapping):
+        action_targets = torch.as_tensor(targets, dtype=torch.long, device=action_logits.device).reshape(-1)
+        if action_targets.shape[0] != action_logits.shape[0]:
+            raise ModelValidationError("Action target count does not match model output rows.")
+        action_loss = nn.functional.cross_entropy(action_logits, action_targets)
+        zero = action_loss.new_zeros(())
+        total = float(action_loss_weight) * action_loss
+        return total, {
+            "loss": float(total.detach().cpu().item()),
+            "action_loss": float(action_loss.detach().cpu().item()),
+            "price_loss": 0.0,
+            "outcome_loss": 0.0,
         }
-    if not np.all(np.isfinite(p)):
-        raise ModelValidationError("Predicted probabilities contain non-finite values.")
-    p = np.clip(p, 1e-7, 1.0 - 1e-7)
-    predicted = (p >= DEFAULT_CLASSIFICATION_THRESHOLD).astype(np.int64)
-    accuracy = float(np.mean(predicted == y))
-    class_recalls = []
-    for label in (0, 1):
-        selected = y == label
-        if np.any(selected):
-            class_recalls.append(float(np.mean(predicted[selected] == label)))
-    balanced_accuracy = float(np.mean(class_recalls)) if len(class_recalls) == 2 else None
-    return {
-        "sample_count": int(y.size),
-        "log_loss": float(-np.mean(y * np.log(p) + (1 - y) * np.log(1.0 - p))),
-        "brier_score": float(np.mean((p - y) ** 2)),
-        "accuracy": accuracy,
-        "balanced_accuracy": balanced_accuracy,
-        "roc_auc": _binary_auc(y, p),
-        "positive_rate": float(np.mean(y)),
-        "mean_probability": float(np.mean(p)),
+
+    action_targets = torch.as_tensor(
+        targets.get("action_targets"), dtype=torch.long, device=action_logits.device
+    ).reshape(-1)
+    if action_targets.shape[0] != action_logits.shape[0]:
+        raise ModelValidationError("Action target count does not match model output rows.")
+    if not torch.all((action_targets >= 0) & (action_targets < len(ACTION_CLASSES))):
+        raise ModelValidationError("Action targets must use WAIT=0, BUY=1 or SELL=2.")
+
+    sample_weights = torch.as_tensor(
+        targets.get("sample_weights", torch.ones_like(action_targets, dtype=torch.float32)),
+        dtype=action_logits.dtype,
+        device=action_logits.device,
+    ).reshape(-1)
+    if sample_weights.shape[0] != action_targets.shape[0] or not torch.isfinite(sample_weights).all():
+        raise ModelValidationError("Sample weights are invalid or do not align with action targets.")
+    if torch.any(sample_weights <= 0.0):
+        raise ModelValidationError("Sample weights must be positive.")
+
+    action_rows = nn.functional.cross_entropy(action_logits, action_targets, reduction="none")
+    action_loss = (action_rows * sample_weights).sum() / sample_weights.sum().clamp_min(1e-8)
+
+    price_target = torch.as_tensor(
+        targets.get("price_targets"), dtype=action_logits.dtype, device=action_logits.device
+    )
+    price_masks = torch.as_tensor(
+        targets.get("price_target_masks"), dtype=torch.bool, device=action_logits.device
+    )
+    if price_target.shape != (action_targets.shape[0], 3):
+        raise ModelValidationError("price_targets must have shape (samples, 3).")
+    if price_masks.shape != price_target.shape:
+        raise ModelValidationError("price_target_masks must have the same shape as price_targets.")
+    if not torch.isfinite(price_target).all():
+        raise ModelValidationError("Price targets contain NaN or infinite values.")
+
+    parameter_targets = _targets_to_price_parameters(action_targets, price_target)
+    entry_mask = price_masks[:, 0]
+    stop_mask = price_masks[:, 0] & price_masks[:, 1]
+    take_mask = price_masks[:, 0] & price_masks[:, 2]
+    parameter_masks = torch.stack((entry_mask, stop_mask, take_mask), dim=1)
+    price_prediction = outputs.get("price_parameters")
+    if not isinstance(price_prediction, Tensor) or price_prediction.shape != parameter_targets.shape:
+        raise ModelValidationError("Model price output does not match the three price target parameters.")
+    price_loss = masked_smooth_l1(
+        price_prediction,
+        parameter_targets,
+        parameter_masks,
+        sample_weights,
+    )
+
+    outcome_loss = action_loss.new_zeros(())
+    outcome_targets = targets.get("outcome_targets")
+    outcome_mask = targets.get("outcome_mask")
+    outcome_logits = outputs.get("outcome_logit")
+    if outcome_targets is not None and outcome_mask is not None and isinstance(outcome_logits, Tensor):
+        outcome_target_tensor = torch.as_tensor(
+            outcome_targets, dtype=outcome_logits.dtype, device=outcome_logits.device
+        ).reshape(-1, 1)
+        outcome_mask_tensor = torch.as_tensor(
+            outcome_mask, dtype=torch.bool, device=outcome_logits.device
+        ).reshape(-1, 1)
+        if outcome_target_tensor.shape != outcome_logits.shape or outcome_mask_tensor.shape != outcome_logits.shape:
+            raise ModelValidationError("Outcome targets and masks must have shape (samples, 1).")
+        if outcome_mask_tensor.any():
+            known_targets = outcome_target_tensor[outcome_mask_tensor]
+            if not torch.isfinite(known_targets).all() or not torch.all((known_targets == 0) | (known_targets == 1)):
+                raise ModelValidationError("Known outcome targets must use 0=SL_FIRST and 1=TP_FIRST.")
+            outcome_weights = sample_weights.reshape(-1, 1) * outcome_mask_tensor.to(sample_weights.dtype)
+            safe_outcome_targets = torch.where(
+                outcome_mask_tensor,
+                outcome_target_tensor,
+                torch.zeros_like(outcome_target_tensor),
+            )
+            raw_outcome = nn.functional.binary_cross_entropy_with_logits(
+                outcome_logits,
+                safe_outcome_targets,
+                reduction="none",
+            )
+            outcome_loss = (raw_outcome * outcome_weights).sum() / outcome_weights.sum().clamp_min(1e-8)
+
+    weights = (
+        _finite_float(action_loss_weight, "action_loss_weight", minimum=0.0),
+        _finite_float(price_loss_weight, "price_loss_weight", minimum=0.0),
+        _finite_float(outcome_loss_weight, "outcome_loss_weight", minimum=0.0),
+    )
+    total_loss = weights[0] * action_loss + weights[1] * price_loss + weights[2] * outcome_loss
+    if not torch.isfinite(total_loss):
+        raise FloatingPointError("The combined multi-output training loss is not finite.")
+
+    return total_loss, {
+        "loss": float(total_loss.detach().cpu().item()),
+        "action_loss": float(action_loss.detach().cpu().item()),
+        "price_loss": float(price_loss.detach().cpu().item()),
+        "outcome_loss": float(outcome_loss.detach().cpu().item()),
     }
-
-
-def _predict_probabilities(model: TradingMicroModel, features: np.ndarray) -> np.ndarray:
-    if features.shape[0] == 0:
-        return np.empty((0,), dtype=np.float32)
-    model.eval()
-    with torch.no_grad():
-        output = model(torch.from_numpy(np.asarray(features, dtype=np.float32)))
-        probabilities = output["tp_before_sl_probability"].reshape(-1).cpu().numpy()
-    return probabilities.astype(np.float32, copy=False)
 
 
 # ============================================================================
@@ -398,35 +500,16 @@ def _predict_probabilities(model: TradingMicroModel, features: np.ndarray) -> np
 # ============================================================================
 
 def _normalize_training_dataset(dataset: Mapping[str, Any]) -> Dict[str, Any]:
-    """Validate the TP-before-SL dataset and its chronological split indices."""
+    """Validate the autonomous multi-output dataset and chronological splits."""
     if not isinstance(dataset, Mapping):
         raise ModelValidationError("Training dataset must be a mapping.")
     if dataset.get("target") != DATASET_TARGET_NAME:
-        raise ModelSchemaError("Training dataset target must be TP_BEFORE_SL.")
-    declared_schema = str(dataset.get("model_target_schema", MODEL_TARGET_SCHEMA)).strip().upper()
-    if declared_schema not in {MODEL_TARGET_SCHEMA, "TP_BEFORE_SL"}:
-        raise ModelSchemaError("Dataset model_target_schema is incompatible with TP-before-SL training.")
+        raise ModelSchemaError("Training dataset target does not match the autonomous target schema.")
+    declared_schema = str(dataset.get("model_target_schema", "")).strip().upper()
+    if declared_schema != MODEL_TARGET_SCHEMA:
+        raise ModelSchemaError("Dataset model_target_schema is incompatible with autonomous training.")
     if dataset_engine is None:
         raise ModelDependencyError("engine.dataset is unavailable.")
-
-    raw_features = np.asarray(
-        dataset.get("features", []),
-        dtype=np.float32,
-    )
-
-    if raw_features.ndim != 2 or raw_features.shape[0] == 0:
-        stats = dataset.get("stats", {})
-        stats = stats if isinstance(stats, Mapping) else {}
-
-        raise ModelValidationError(
-            "No labelled training rows are available. "
-            f"Setups={stats.get('setup_count', 0)}, "
-            f"feature_ready={stats.get('feature_ready_setup_count', 0)}, "
-            f"labelled={stats.get('labelled_example_count', 0)}, "
-            f"unlabelled={stats.get('unlabelled_candidate_count', 0)}, "
-            f"excluded={stats.get('excluded_setup_count', 0)}. "
-            "Check the dataset label_report and excluded_setups."
-        )
 
     report = dataset_engine.validate_training_dataset(dataset)
     if not isinstance(report, Mapping) or report.get("valid") is not True:
@@ -434,192 +517,196 @@ def _normalize_training_dataset(dataset: Mapping[str, Any]) -> Dict[str, Any]:
         raise ModelValidationError("Training dataset is invalid: " + "; ".join(str(item) for item in errors))
 
     features = _finite_matrix(dataset.get("features"), "features")
-    targets = _finite_targets(dataset.get("targets", dataset.get("labels")), features.shape[0])
-    feature_names = tuple(str(item) for item in dataset.get("feature_names", ()))
-    if len(feature_names) != features.shape[1] or any(not name for name in feature_names):
+    sample_count = int(features.shape[0])
+    actions = np.asarray(dataset.get("action_targets", dataset.get("targets", [])), dtype=np.int64).reshape(-1)
+    prices = np.asarray(dataset.get("price_targets", []), dtype=np.float32)
+    price_masks = np.asarray(dataset.get("price_target_masks", []), dtype=bool)
+    sample_weights = np.asarray(dataset.get("sample_weights", []), dtype=np.float32).reshape(-1)
+    outcomes = np.asarray(dataset.get("outcome_targets", np.full(sample_count, -1)), dtype=np.int64).reshape(-1)
+    outcome_mask = np.asarray(dataset.get("outcome_mask", np.zeros(sample_count)), dtype=bool).reshape(-1)
+
+    if actions.shape != (sample_count,) or not np.all(np.isin(actions, (0, 1, 2))):
+        raise ModelValidationError("action_targets must contain one WAIT/BUY/SELL index per sample.")
+    if prices.shape != (sample_count, 3) or price_masks.shape != (sample_count, 3):
+        raise ModelValidationError("Price target and mask arrays must have shape (samples, 3).")
+    if sample_weights.shape != (sample_count,) or not np.all(np.isfinite(sample_weights)) or np.any(sample_weights <= 0.0):
+        raise ModelValidationError("sample_weights must contain finite positive weights for every sample.")
+    if outcomes.shape != (sample_count,) or outcome_mask.shape != (sample_count,):
+        raise ModelValidationError("Outcome targets and masks must align with action targets.")
+    if not np.all(np.isfinite(prices)):
+        raise ModelValidationError("price_targets contain NaN or infinite values.")
+    if np.any(~np.isin(outcomes[outcome_mask], (0, 1))):
+        raise ModelValidationError("Known outcome_targets must use 0=SL_FIRST and 1=TP_FIRST.")
+    if np.any(outcome_mask & (outcomes < 0)):
+        raise ModelValidationError("Known outcome masks cannot point to an unknown outcome target.")
+
+    buy_rows = actions == ACTION_TO_INDEX["BUY"]
+    sell_rows = actions == ACTION_TO_INDEX["SELL"]
+    wait_rows = actions == ACTION_TO_INDEX["WAIT"]
+    directional_rows = buy_rows | sell_rows
+    if np.any(directional_rows & ~np.all(price_masks, axis=1)):
+        raise ModelValidationError("Every BUY/SELL sample must provide ENTRY, SL and TP targets.")
+    if np.any(wait_rows & np.any(price_masks, axis=1)):
+        raise ModelValidationError("WAIT samples must not contain price target masks.")
+    if np.any(wait_rows & (np.max(np.abs(prices), axis=1) > 1e-7)):
+        raise ModelValidationError("WAIT samples must have zero price targets.")
+    if np.any(buy_rows & ~((prices[:, 1] < prices[:, 0]) & (prices[:, 0] < prices[:, 2]))):
+        raise ModelValidationError("BUY targets must satisfy SL < ENTRY < TP in ATR-offset space.")
+    if np.any(sell_rows & ~((prices[:, 2] < prices[:, 0]) & (prices[:, 0] < prices[:, 1]))):
+        raise ModelValidationError("SELL targets must satisfy TP < ENTRY < SL in ATR-offset space.")
+
+    feature_names = tuple(str(item).strip() for item in dataset.get("feature_names", ()))
+    if len(feature_names) != features.shape[1] or any(not item for item in feature_names):
         raise ModelSchemaError("feature_names do not match the feature matrix width.")
     if len(set(feature_names)) != len(feature_names):
         raise ModelSchemaError("feature_names must be unique.")
+    feature_schema = dataset.get("feature_schema", {})
+    if not isinstance(feature_schema, Mapping):
+        raise ModelSchemaError("feature_schema must be a mapping.")
+    if int(feature_schema.get("feature_count", -1)) != features.shape[1]:
+        raise ModelSchemaError("feature_schema feature_count does not match the feature matrix.")
+    schema_names = tuple(str(item) for item in feature_schema.get("feature_names", feature_names))
+    if schema_names != feature_names:
+        raise ModelSchemaError("feature_schema feature order does not match feature_names.")
+    schema_hash = str(feature_schema.get("sha256") or dataset.get("feature_schema_hash") or "").strip().lower()
+    expected_hash = _feature_schema_hash(feature_names)
+    if schema_hash != expected_hash:
+        raise ModelSchemaError("feature_schema hash does not match the ordered feature names.")
 
-    label_metadata = dataset.get("label_metadata", [])
     sample_metadata = dataset.get("sample_metadata", [])
-    if len(label_metadata) != len(targets) or len(sample_metadata) != len(targets):
-        raise ModelValidationError("Sample and label metadata must align with target rows.")
+    label_metadata = dataset.get("label_metadata", [])
+    if not isinstance(sample_metadata, Sequence) or isinstance(sample_metadata, (str, bytes)) or len(sample_metadata) != sample_count:
+        raise ModelValidationError("sample_metadata must align one-to-one with target rows.")
+    if not isinstance(label_metadata, Sequence) or isinstance(label_metadata, (str, bytes)) or len(label_metadata) != sample_count:
+        raise ModelValidationError("label_metadata must align one-to-one with target rows.")
+
+    decision_times: list[int] = []
+    available_times: list[int] = []
+    for index, (sample, label) in enumerate(zip(sample_metadata, label_metadata)):
+        if not isinstance(sample, Mapping) or not isinstance(label, Mapping):
+            raise ModelValidationError(f"Sample and label metadata row {index} must be mappings.")
+        try:
+            decision_time = int(sample.get("decision_time"))
+            cutoff_time = int(sample.get("feature_cutoff_time"))
+            available_time = int(sample.get("label_available_at"))
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ModelValidationError(f"Sample metadata row {index} has invalid time fields.") from error
+        if cutoff_time != decision_time or available_time < decision_time:
+            raise ModelSchemaError(f"Sample metadata row {index} violates point-in-time timing rules.")
+        close_map = sample.get("latest_closed_candle_close_time_by_timeframe", {})
+        if isinstance(close_map, Mapping):
+            for timeframe, close_time in close_map.items():
+                if close_time is not None and int(close_time) > decision_time:
+                    raise ModelSchemaError(
+                        f"Sample metadata row {index} contains a future {timeframe} feature candle."
+                    )
+        decision_times.append(decision_time)
+        available_times.append(available_time)
+        if int(label.get("action_index", -1)) != int(actions[index]):
+            raise ModelValidationError(f"Label metadata row {index} does not match its action target.")
 
     splits = dataset.get("splits")
     if not isinstance(splits, Mapping):
         raise ModelValidationError("Dataset must contain chronological train/validation/test splits.")
-    train_indices = _safe_index_list(splits.get("train_indices", []), "train_indices", len(targets))
-    validation_indices = _safe_index_list(splits.get("validation_indices", []), "validation_indices", len(targets))
-    test_indices = _safe_index_list(splits.get("test_indices", []), "test_indices", len(targets))
+    train_indices = _safe_index_list(splits.get("train_indices", []), "train_indices", sample_count)
+    validation_indices = _safe_index_list(splits.get("validation_indices", []), "validation_indices", sample_count)
+    test_indices = _safe_index_list(splits.get("test_indices", []), "test_indices", sample_count)
     all_indices = train_indices + validation_indices + test_indices
     if len(all_indices) != len(set(all_indices)):
         raise ModelValidationError("Chronological dataset splits overlap.")
     if not train_indices:
         raise ModelValidationError("Chronological train split is empty after purging.")
 
-    def _decision_time(index: int) -> int:
-        try:
-            return int(sample_metadata[index]["decision_time"])
-        except (KeyError, TypeError, ValueError, OverflowError) as error:
-            raise ModelValidationError(f"Sample metadata row {index} has no valid decision_time.") from error
-
-    def _known_time(index: int) -> int:
-        try:
-            return int(label_metadata[index]["outcome_known_at"])
-        except (KeyError, TypeError, ValueError, OverflowError) as error:
-            raise ModelValidationError(f"Label metadata row {index} has no valid outcome_known_at.") from error
-
+    for split_name, indices in (
+        ("train", train_indices),
+        ("validation", validation_indices),
+        ("test", test_indices),
+    ):
+        split_times = [decision_times[index] for index in indices]
+        if split_times != sorted(split_times):
+            raise ModelValidationError(f"The {split_name} split is not chronological.")
     if validation_indices:
-        validation_start = min(_decision_time(index) for index in validation_indices)
-        if max(_decision_time(index) for index in train_indices) >= validation_start:
+        validation_start = min(decision_times[index] for index in validation_indices)
+        if max(decision_times[index] for index in train_indices) >= validation_start:
             raise ModelValidationError("Train and validation decisions are not chronologically separated.")
-        if any(_known_time(index) >= validation_start for index in train_indices):
-            raise ModelValidationError("A training outcome became known after validation had started.")
+        if any(available_times[index] >= validation_start for index in train_indices):
+            raise ModelValidationError("A training label crosses the validation boundary.")
     if validation_indices and test_indices:
-        test_start = min(_decision_time(index) for index in test_indices)
-        if max(_decision_time(index) for index in validation_indices) >= test_start:
+        test_start = min(decision_times[index] for index in test_indices)
+        if max(decision_times[index] for index in validation_indices) >= test_start:
             raise ModelValidationError("Validation and test decisions are not chronologically separated.")
-        if any(_known_time(index) >= test_start for index in validation_indices):
-            raise ModelValidationError("A validation outcome became known after the test period had started.")
+        if any(available_times[index] >= test_start for index in validation_indices):
+            raise ModelValidationError("A validation label crosses the test boundary.")
 
-    train_classes = set(int(value) for value in targets[train_indices].tolist())
-    if train_classes != {0, 1}:
-        raise ModelValidationError(
-            "Training split must contain both SL_FIRST=0 and TP_FIRST=1 examples."
+    action_counts = {name: int(np.sum(actions == index)) for name, index in ACTION_TO_INDEX.items()}
+    train_action_counts = {name: int(np.sum(actions[train_indices] == index)) for name, index in ACTION_TO_INDEX.items()}
+    warnings = [str(item) for item in dataset.get("warnings", [])]
+    missing_classes = [name for name, count in train_action_counts.items() if count == 0]
+    if missing_classes:
+        warnings.append(
+            "The training split has no examples for action class(es): " + ", ".join(missing_classes)
+            + ". The corresponding action outputs cannot be learned reliably."
         )
+    if not validation_indices:
+        warnings.append("No chronological validation rows are available after purging.")
+    if not test_indices:
+        warnings.append("No independent chronological test rows are available after purging.")
 
-    for index, label in enumerate(label_metadata):
-        if not isinstance(label, Mapping):
-            raise ModelValidationError(f"Label metadata row {index} is not a mapping.")
-        if int(label.get("actual_outcome", -1)) != int(targets[index]):
-            raise ModelValidationError(f"Label metadata row {index} does not match its binary target.")
-
-    feature_schema = dataset.get("feature_schema", {})
-    schema_hash = feature_schema.get("sha256") if isinstance(feature_schema, Mapping) else None
-    if not schema_hash:
-        schema_hash = dataset.get("feature_schema_hash")
     return {
         "features": features,
-        "targets": targets,
+        "action_targets": actions,
+        "price_targets": prices,
+        "price_target_masks": price_masks,
+        "sample_weights": sample_weights,
+        "outcome_targets": outcomes,
+        "outcome_mask": outcome_mask,
         "feature_names": feature_names,
-        "feature_schema_hash": str(schema_hash) if schema_hash else None,
+        "feature_schema_hash": schema_hash,
+        "feature_schema": dict(feature_schema),
         "train_indices": np.asarray(train_indices, dtype=np.int64),
         "validation_indices": np.asarray(validation_indices, dtype=np.int64),
         "test_indices": np.asarray(test_indices, dtype=np.int64),
-        "stats": dict(dataset.get("stats", {})) if isinstance(dataset.get("stats"), Mapping) else {},
+        "sample_metadata": list(sample_metadata),
+        "label_metadata": list(label_metadata),
         "dataset_id": str(dataset.get("dataset_id", "")),
         "identity": dataset.get("identity"),
-        "warnings": list(dataset.get("warnings", [])) + list(report.get("warnings", [])),
+        "market": str(dataset.get("market", "")).upper(),
+        "action_counts": action_counts,
+        "train_action_counts": train_action_counts,
+        "warnings": warnings,
+        "stats": dict(dataset.get("stats", {})) if isinstance(dataset.get("stats"), Mapping) else {},
     }
 
-def _validate_training_scaler(
-    scaler: Any,
-    normalized: Mapping[str, Any],
-) -> None:
-    """
-    Validate that the fitted scaler belongs to the exact training dataset
-    and uses the identical feature schema.
-    """
 
-    feature_names = tuple(
-        str(item)
-        for item in normalized.get("feature_names", ())
-    )
-
+def _validate_training_scaler(scaler: Any, normalized: Mapping[str, Any]) -> None:
+    """Verify the fitted scaler belongs to this dataset and its exact feature order."""
+    feature_names = tuple(normalized.get("feature_names", ()))
     if not feature_names:
-        raise ModelSchemaError(
-            "Training dataset has no explicit feature order."
-        )
-
-    scaler_feature_names = tuple(
-        str(item)
-        for item in (getattr(scaler, "feature_names", ()) or ())
-    )
-
-    if scaler_feature_names != feature_names:
-        raise ModelSchemaError(
-            "Fitted scaler feature order does not match the training dataset."
-        )
-
-    mean = np.asarray(
-        getattr(scaler, "mean", []),
-        dtype=np.float64,
-    ).reshape(-1)
-
-    std = np.asarray(
-        getattr(scaler, "std", []),
-        dtype=np.float64,
-    ).reshape(-1)
-
-    if (
-        mean.size != len(feature_names)
-        or std.size != len(feature_names)
-        or not np.all(np.isfinite(mean))
-        or not np.all(np.isfinite(std))
-        or np.any(std <= 0.0)
-    ):
-        raise ModelSchemaError(
-            "Fitted scaler statistics do not match the training feature count."
-        )
-
-    expected_hash = normalized.get("feature_schema_hash")
-    scaler_hash = getattr(
-        scaler,
-        "feature_schema_hash",
-        None,
-    )
-
-    if not scaler_hash:
-        raise ModelSchemaError(
-            "Fitted scaler has no feature schema hash."
-        )
-
-    if expected_hash and str(scaler_hash) != str(expected_hash):
-        raise ModelSchemaError(
-            "Fitted scaler feature schema hash does not match the dataset."
-        )
-
-    expected_fit_count = len(
-        normalized.get("train_indices", ())
-    )
-
-    actual_fit_count = int(
-        getattr(scaler, "fit_sample_count", 0)
-    )
-
-    if actual_fit_count != expected_fit_count:
-        raise ModelSchemaError(
-            "Scaler was not fitted on exactly the dataset training split."
-        )
-
-    if getattr(scaler, "fit_scope", None) != "TRAIN_SPLIT_ONLY":
-        raise ModelSchemaError(
-            "Scaler must be fitted exclusively on the training split."
-        )
-
-    dataset_id = str(
-        normalized.get("dataset_id") or ""
-    ).strip()
-
-    scaler_dataset_id = str(
-        getattr(scaler, "fit_dataset_id", None) or ""
-    ).strip()
-
-    if (
-        dataset_id
-        and scaler_dataset_id
-        and dataset_id != scaler_dataset_id
-    ):
-        raise ModelSchemaError(
-            "Scaler was fitted against a different training dataset."
-        )
+        raise ModelSchemaError("Training dataset has no explicit feature order.")
+    scaler_names = tuple(getattr(scaler, "feature_names", ()) or ())
+    if scaler_names != feature_names:
+        raise ModelSchemaError("Fitted scaler feature order does not match the training dataset.")
+    mean = np.asarray(getattr(scaler, "mean", []), dtype=np.float64).reshape(-1)
+    std = np.asarray(getattr(scaler, "std", []), dtype=np.float64).reshape(-1)
+    if mean.size != len(feature_names) or std.size != len(feature_names):
+        raise ModelSchemaError("Fitted scaler dimensions do not match the training feature count.")
+    if not np.all(np.isfinite(mean)) or not np.all(np.isfinite(std)) or np.any(std <= 0.0):
+        raise ModelSchemaError("Fitted scaler statistics are invalid.")
+    if str(getattr(scaler, "fit_scope", "")).upper() != "TRAIN_SPLIT_ONLY":
+        raise ModelSchemaError("Scaler must be fitted exclusively on training rows.")
+    if int(getattr(scaler, "fit_sample_count", -1)) != len(normalized["train_indices"]):
+        raise ModelSchemaError("Scaler was not fitted on exactly the dataset training split.")
+    if str(getattr(scaler, "feature_schema_hash", "")) != str(normalized.get("feature_schema_hash", "")):
+        raise ModelSchemaError("Scaler feature schema hash does not match the dataset.")
+    expected_id = str(normalized.get("dataset_id") or "")
+    actual_id = str(getattr(scaler, "fit_dataset_id", None) or "")
+    if expected_id and actual_id and expected_id != actual_id:
+        raise ModelSchemaError("Scaler was fitted against a different training dataset.")
 
 
 # ============================================================================
-# MODEL TRAINING
+# METRICS AND TRAINING
 # ============================================================================
-
 
 def _emit_training_progress(
     callback: Optional[Callable[[int, str, str], None]],
@@ -630,18 +717,118 @@ def _emit_training_progress(
     """Report training progress without interrupting model training."""
     if callback is None:
         return
-
     try:
-        callback(
-            max(0, min(99, int(progress))),
-            str(stage),
-            str(message),
-        )
+        callback(max(0, min(99, int(progress))), str(stage), str(message))
     except Exception as error:
-        print(
-            f"[TRAIN][WARNING] Progress callback failed: {error}",
-            flush=True,
-        )
+        print(f"[TRAIN][WARNING] Progress callback failed: {error}", flush=True)
+
+
+def _batch_targets_to_mapping(batch: Sequence[Tensor]) -> Dict[str, Tensor]:
+    features, actions, prices, masks, weights, outcomes, outcome_mask = batch
+    return {
+        "action_targets": actions,
+        "price_targets": prices,
+        "price_target_masks": masks,
+        "sample_weights": weights,
+        "outcome_targets": outcomes,
+        "outcome_mask": outcome_mask,
+    }
+
+
+def _evaluate_split(
+    model: TradingMicroModel,
+    features: np.ndarray,
+    actions: np.ndarray,
+    prices: np.ndarray,
+    price_masks: np.ndarray,
+    weights: np.ndarray,
+    outcomes: np.ndarray,
+    outcome_mask: np.ndarray,
+    *,
+    batch_size: int = 1024,
+) -> Dict[str, Any]:
+    """Evaluate one chronological split without updating model parameters."""
+    if len(actions) == 0:
+        return {
+            "sample_count": 0,
+            "loss": None,
+            "action_accuracy": None,
+            "macro_recall": None,
+            "mean_confidence": None,
+            "price_mae_atr": None,
+            "outcome_accuracy": None,
+        }
+    model.eval()
+    tensor_set = TensorDataset(
+        torch.from_numpy(np.asarray(features, dtype=np.float32)),
+        torch.from_numpy(np.asarray(actions, dtype=np.int64)),
+        torch.from_numpy(np.asarray(prices, dtype=np.float32)),
+        torch.from_numpy(np.asarray(price_masks, dtype=np.bool_)),
+        torch.from_numpy(np.asarray(weights, dtype=np.float32)),
+        torch.from_numpy(np.asarray(outcomes, dtype=np.float32)),
+        torch.from_numpy(np.asarray(outcome_mask, dtype=np.bool_)),
+    )
+    loader = DataLoader(tensor_set, batch_size=max(1, int(batch_size)), shuffle=False)
+    loss_total = 0.0
+    rows_total = 0
+    action_true: list[np.ndarray] = []
+    action_pred: list[np.ndarray] = []
+    confidences: list[np.ndarray] = []
+    price_errors: list[np.ndarray] = []
+    outcome_true: list[np.ndarray] = []
+    outcome_pred: list[np.ndarray] = []
+    with torch.no_grad():
+        for batch in loader:
+            batch_x = batch[0]
+            batch_targets = _batch_targets_to_mapping(batch)
+            output = model(batch_x)
+            loss, _ = compute_loss(output, batch_targets)
+            count = int(batch_x.shape[0])
+            loss_total += float(loss.cpu().item()) * count
+            rows_total += count
+            probabilities = output["action_probabilities"]
+            predicted = torch.argmax(probabilities, dim=1)
+            action_true.append(batch[1].cpu().numpy())
+            action_pred.append(predicted.cpu().numpy())
+            confidences.append(torch.max(probabilities, dim=1).values.cpu().numpy())
+            parameter_targets = _targets_to_price_parameters(batch[1], batch[2])
+            parameter_masks = torch.stack(
+                (batch[3][:, 0], batch[3][:, 0] & batch[3][:, 1], batch[3][:, 0] & batch[3][:, 2]),
+                dim=1,
+            )
+            parameter_prediction = output["price_parameters"]
+            selected = parameter_masks
+            if selected.any():
+                price_errors.append(
+                    torch.abs(parameter_prediction - parameter_targets)[selected].cpu().numpy()
+                )
+            known = batch[6]
+            if known.any():
+                outcome_true.append(batch[5][known].cpu().numpy().astype(np.int64))
+                outcome_pred.append((output["outcome_probability"][known] >= 0.5).long().cpu().numpy().reshape(-1))
+
+    truth = np.concatenate(action_true) if action_true else np.empty((0,), dtype=np.int64)
+    prediction = np.concatenate(action_pred) if action_pred else np.empty((0,), dtype=np.int64)
+    class_recalls = []
+    for class_index in range(3):
+        selected = truth == class_index
+        if np.any(selected):
+            class_recalls.append(float(np.mean(prediction[selected] == class_index)))
+    errors = np.concatenate(price_errors) if price_errors else np.empty((0,), dtype=np.float64)
+    known_outcomes = np.concatenate(outcome_true) if outcome_true else np.empty((0,), dtype=np.int64)
+    predicted_outcomes = np.concatenate(outcome_pred) if outcome_pred else np.empty((0,), dtype=np.int64)
+    return {
+        "sample_count": int(rows_total),
+        "loss": float(loss_total / max(1, rows_total)),
+        "action_accuracy": float(np.mean(truth == prediction)) if truth.size else None,
+        "macro_recall": float(np.mean(class_recalls)) if class_recalls else None,
+        "action_counts": {name: int(np.sum(truth == index)) for name, index in ACTION_TO_INDEX.items()},
+        "mean_confidence": float(np.mean(np.concatenate(confidences))) if confidences else None,
+        "price_mae_atr": float(np.mean(errors)) if errors.size else None,
+        "price_parameter_mae_atr": errors.tolist() if errors.size else [],
+        "outcome_accuracy": float(np.mean(known_outcomes == predicted_outcomes)) if known_outcomes.size else None,
+        "outcome_sample_count": int(known_outcomes.size),
+    }
 
 
 def train_model(
@@ -655,10 +842,12 @@ def train_model(
     min_delta: float = DEFAULT_MIN_DELTA,
     hidden_sizes: Sequence[int] = DEFAULT_HIDDEN_SIZES,
     scaling_method: str = DEFAULT_SCALING_METHOD,
+    action_loss_weight: float = DEFAULT_ACTION_LOSS_WEIGHT,
+    price_loss_weight: float = DEFAULT_PRICE_LOSS_WEIGHT,
+    outcome_loss_weight: float = DEFAULT_OUTCOME_LOSS_WEIGHT,
     progress_callback: Optional[Callable[[int, str, str], None]] = None,
 ) -> Tuple[TradingMicroModel, Any, Dict[str, Any]]:
-
-    """Train the binary model with a train-only scaler and chronological validation."""
+    """Train the autonomous action and trade-level model using train-only scaling."""
     normalized = _normalize_training_dataset(dataset)
     if isinstance(epochs, bool) or int(epochs) <= 0:
         raise ModelValidationError("epochs must be a positive integer.")
@@ -672,6 +861,13 @@ def train_model(
     hidden = tuple(int(value) for value in hidden_sizes)
     if len(hidden) != 3 or any(value <= 0 for value in hidden):
         raise ModelValidationError("hidden_sizes must contain three positive integers.")
+    loss_weights = (
+        _finite_float(action_loss_weight, "action_loss_weight", minimum=0.0),
+        _finite_float(price_loss_weight, "price_loss_weight", minimum=0.0),
+        _finite_float(outcome_loss_weight, "outcome_loss_weight", minimum=0.0),
+    )
+    if loss_weights[0] <= 0.0:
+        raise ModelValidationError("action_loss_weight must be greater than zero.")
     if scaling_engine is None:
         raise ModelDependencyError("engine.scaling is unavailable.")
 
@@ -680,34 +876,35 @@ def train_model(
     scaler_report = scaling_engine.validate_scaler(scaler)
     if not scaler_report.get("valid") or scaler.fit_scope != "TRAIN_SPLIT_ONLY":
         raise ModelSchemaError("Scaler is invalid or was not fitted exclusively on training rows.")
-    
-    _validate_training_scaler(
-        scaler,
-        normalized,
-    )
-
+    _validate_training_scaler(scaler, normalized)
     scaled = scaling_engine.apply_scaler(
         normalized["features"],
         scaler,
         feature_names=normalized["feature_names"],
+        feature_schema=normalized["feature_schema"],
     )
+
     train_indices = normalized["train_indices"]
     validation_indices = normalized["validation_indices"]
-    train_x = scaled[train_indices]
-    train_y = normalized["targets"][train_indices].astype(np.float32).reshape(-1, 1)
-    validation_x = scaled[validation_indices]
-    validation_y = normalized["targets"][validation_indices].astype(np.float32).reshape(-1, 1)
-
-    tensor_dataset = TensorDataset(torch.from_numpy(train_x), torch.from_numpy(train_y))
-    effective_batch_size = min(int(batch_size), len(tensor_dataset))
-    loader_generator = torch.Generator()
-    loader_generator.manual_seed(SEED)
+    test_indices = normalized["test_indices"]
+    train_tensors = TensorDataset(
+        torch.from_numpy(scaled[train_indices]),
+        torch.from_numpy(normalized["action_targets"][train_indices].astype(np.int64)),
+        torch.from_numpy(normalized["price_targets"][train_indices].astype(np.float32)),
+        torch.from_numpy(normalized["price_target_masks"][train_indices].astype(np.bool_)),
+        torch.from_numpy(normalized["sample_weights"][train_indices].astype(np.float32)),
+        torch.from_numpy(normalized["outcome_targets"][train_indices].astype(np.float32)),
+        torch.from_numpy(normalized["outcome_mask"][train_indices].astype(np.bool_)),
+    )
+    effective_batch_size = min(int(batch_size), len(train_tensors))
+    generator = torch.Generator()
+    generator.manual_seed(SEED)
     loader = DataLoader(
-        tensor_dataset,
+        train_tensors,
         batch_size=max(1, effective_batch_size),
         shuffle=True,
         drop_last=False,
-        generator=loader_generator,
+        generator=generator,
     )
 
     model = TradingMicroModel(
@@ -716,15 +913,8 @@ def train_model(
         hidden_2=hidden[1],
         hidden_3=hidden[2],
     )
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=learning_rate,
-        weight_decay=weight_decay,
-    )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer,
-        T_max=max(1, int(epochs)),
-    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, int(epochs)))
     best_state = copy.deepcopy(model.state_dict())
     best_monitor = math.inf
     best_epoch = 0
@@ -732,39 +922,47 @@ def train_model(
     history: list[Dict[str, Any]] = []
     has_validation = len(validation_indices) > 0
 
-    _emit_training_progress(
-        progress_callback,
-        0,
-        "Neural network training",
-        "Starting neural network training...",
-    )
-
+    _emit_training_progress(progress_callback, 0, "Autonomous model training", "Starting multi-output model training...")
     for epoch in range(1, int(epochs) + 1):
         model.train()
         running_loss = 0.0
         seen_rows = 0
-        for batch_features, batch_targets in loader:
+        for batch in loader:
             optimizer.zero_grad(set_to_none=True)
-            outputs = model(batch_features)
-            loss, _ = compute_loss(outputs, batch_targets)
+            outputs = model(batch[0])
+            targets = _batch_targets_to_mapping(batch)
+            loss, components = compute_loss(
+                outputs,
+                targets,
+                action_loss_weight=loss_weights[0],
+                price_loss_weight=loss_weights[1],
+                outcome_loss_weight=loss_weights[2],
+            )
             if not torch.isfinite(loss):
-                raise FloatingPointError(f"Non-finite binary loss detected at epoch {epoch}.")
+                raise FloatingPointError(f"Non-finite multi-output loss detected at epoch {epoch}.")
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), MAX_GRADIENT_NORM)
             optimizer.step()
-            row_count = int(batch_features.shape[0])
+            row_count = int(batch[0].shape[0])
             running_loss += float(loss.detach().cpu().item()) * row_count
             seen_rows += row_count
 
         scheduler.step()
         train_loss = running_loss / max(1, seen_rows)
         if has_validation:
-            validation_probabilities = _predict_probabilities(model, validation_x)
-            clipped = np.clip(validation_probabilities, 1e-7, 1.0 - 1e-7)
-            monitor_loss = float(
-                -np.mean(validation_y.reshape(-1) * np.log(clipped) + (1.0 - validation_y.reshape(-1)) * np.log(1.0 - clipped))
+            validation_metrics = _evaluate_split(
+                model,
+                scaled[validation_indices],
+                normalized["action_targets"][validation_indices],
+                normalized["price_targets"][validation_indices],
+                normalized["price_target_masks"][validation_indices],
+                normalized["sample_weights"][validation_indices],
+                normalized["outcome_targets"][validation_indices],
+                normalized["outcome_mask"][validation_indices],
             )
+            monitor_loss = float(validation_metrics["loss"])
         else:
+            validation_metrics = None
             monitor_loss = train_loss
 
         improved = monitor_loss < (best_monitor - min_delta)
@@ -776,64 +974,102 @@ def train_model(
         else:
             stale_epochs += 1
 
-        history.append(
-            {
-                "epoch": epoch,
-                "train_loss": float(train_loss),
-                "validation_loss": float(monitor_loss) if has_validation else None,
-                "learning_rate": float(optimizer.param_groups[0]["lr"]),
-            }
-        )
+        history.append({
+            "epoch": epoch,
+            "train_loss": float(train_loss),
+            "validation_loss": float(monitor_loss) if has_validation else None,
+            "learning_rate": float(optimizer.param_groups[0]["lr"]),
+        })
         if epoch == 1 or epoch % 10 == 0 or epoch == int(epochs):
             validation_text = f" validation_loss={monitor_loss:.6f}" if has_validation else " validation_loss=unavailable"
-            print(f"[TRAIN] epoch={epoch:04d} train_loss={train_loss:.6f}{validation_text}")
-
-        epoch_progress = int(round(epoch / int(epochs) * 90))
-
+            print(f"[TRAIN] epoch={epoch:04d} train_loss={train_loss:.6f}{validation_text}", flush=True)
         _emit_training_progress(
             progress_callback,
-            epoch_progress,
-            "Neural network training",
+            int(round(epoch / int(epochs) * 90)),
+            "Autonomous model training",
             f"Epoch {epoch}/{int(epochs)}",
         )
-
         if has_validation and int(patience) > 0 and stale_epochs >= int(patience):
             break
 
     model.load_state_dict(best_state, strict=True)
     model.eval()
-    train_probabilities = _predict_probabilities(model, train_x)
-    train_metrics = _binary_metrics(normalized["targets"][train_indices], train_probabilities)
-    validation_probabilities = _predict_probabilities(model, validation_x)
-    validation_metrics = _binary_metrics(normalized["targets"][validation_indices], validation_probabilities)
+    train_metrics = _evaluate_split(
+        model,
+        scaled[train_indices],
+        normalized["action_targets"][train_indices],
+        normalized["price_targets"][train_indices],
+        normalized["price_target_masks"][train_indices],
+        normalized["sample_weights"][train_indices],
+        normalized["outcome_targets"][train_indices],
+        normalized["outcome_mask"][train_indices],
+    )
+    validation_metrics = _evaluate_split(
+        model,
+        scaled[validation_indices],
+        normalized["action_targets"][validation_indices],
+        normalized["price_targets"][validation_indices],
+        normalized["price_target_masks"][validation_indices],
+        normalized["sample_weights"][validation_indices],
+        normalized["outcome_targets"][validation_indices],
+        normalized["outcome_mask"][validation_indices],
+    )
+    test_metrics = _evaluate_split(
+        model,
+        scaled[test_indices],
+        normalized["action_targets"][test_indices],
+        normalized["price_targets"][test_indices],
+        normalized["price_target_masks"][test_indices],
+        normalized["sample_weights"][test_indices],
+        normalized["outcome_targets"][test_indices],
+        normalized["outcome_mask"][test_indices],
+    )
+
+    train_counts = normalized["train_action_counts"]
+    missing_classes = [name for name in ACTION_CLASSES if train_counts.get(name, 0) == 0]
+    warnings = list(dict.fromkeys(normalized["warnings"]))
+    if missing_classes:
+        warnings.append(
+            "Training completed without examples for: " + ", ".join(missing_classes)
+            + ". This checkpoint must not be used for autonomous execution until the missing classes are represented and the model is evaluated."
+        )
+    if not has_validation:
+        warnings.append(
+            "No chronological validation rows survived purging; early stopping used training loss. The model must remain DRAFT."
+        )
 
     summary: Dict[str, Any] = {
         **normalized["stats"],
+        "model_format_version": MODEL_FORMAT_VERSION,
         "model_target_schema": MODEL_TARGET_SCHEMA,
         "dataset_target": DATASET_TARGET_NAME,
+        "action_classes": list(ACTION_CLASSES),
+        "action_to_index": dict(ACTION_TO_INDEX),
+        "price_target_fields": list(PRICE_TARGET_FIELDS),
+        "price_target_units": PRICE_TARGET_UNITS,
+        "price_parameterization": PRICE_PARAMETERIZATION,
+        "outcome_target": OUTCOME_TARGET_NAME,
         "dataset_id": normalized["dataset_id"],
+        "market": normalized["market"],
         "input_features": int(scaled.shape[1]),
         "input_size": int(scaled.shape[1]),
-
         "feature_names": list(normalized["feature_names"]),
         "feature_order": list(normalized["feature_names"]),
-
         "feature_schema_hash": normalized["feature_schema_hash"],
-
-        "feature_schema": {
-            "feature_count": int(scaled.shape[1]),
-            "feature_names": list(normalized["feature_names"]),
-            "sha256": normalized["feature_schema_hash"],
-        },
-
+        "feature_schema": dict(normalized["feature_schema"]),
         "model_architecture": {
             "model_class_module": type(model).__module__,
             "model_class_name": type(model).__name__,
+            "architecture_version": MODEL_FORMAT_VERSION,
             "input_size": int(scaled.shape[1]),
             "hidden_sizes": list(hidden),
+            "heads": {
+                "action": list(ACTION_CLASSES),
+                "price": list(PRICE_TARGET_FIELDS),
+                "outcome": OUTCOME_TARGET_NAME,
+            },
         },
-
-        "inference_contract_version": 1,
+        "inference_contract_version": 2,
         "hidden_sizes": list(hidden),
         "epochs_requested": int(epochs),
         "epochs_completed": len(history),
@@ -842,25 +1078,28 @@ def train_model(
         "learning_rate": float(learning_rate),
         "weight_decay": float(weight_decay),
         "early_stopping_patience": int(patience),
-        "selection_metric": "VALIDATION_LOG_LOSS" if has_validation else "TRAIN_LOG_LOSS_FALLBACK",
+        "selection_metric": "VALIDATION_COMBINED_LOSS" if has_validation else "TRAIN_COMBINED_LOSS_FALLBACK",
         "train_metrics": train_metrics,
         "validation_metrics": validation_metrics,
+        "test_metrics": test_metrics,
         "validation_available": bool(has_validation),
-        "test_sample_count": int(len(normalized["test_indices"])),
-        "test_metrics": None,
+        "test_sample_count": int(len(test_indices)),
         "scaling_method": str(scaling_method).strip().lower(),
         "scaler_fit_scope": str(scaler.fit_scope),
         "scaler_fit_sample_count": int(scaler.fit_sample_count),
+        "loss_weights": {
+            "action": loss_weights[0],
+            "price": loss_weights[1],
+            "outcome": loss_weights[2],
+        },
+        "missing_action_classes_in_train": missing_classes,
+        "confidence_source": "MAX_SOFTMAX_ACTION_PROBABILITY",
         "calibration_status": "NOT_CALIBRATED",
-        "classification_threshold": DEFAULT_CLASSIFICATION_THRESHOLD,
-        "training_warnings": list(normalized["warnings"]),
+        "training_warnings": warnings,
         "epoch_history": history,
         "trained_at": _utc_now(),
+        "production_ready": False,
     }
-    if not has_validation:
-        summary["training_warnings"].append(
-            "No validation rows survived chronological purging; early stopping used training loss. The model must not be approved without a separate evaluation."
-        )
     return model, scaler, summary
 
 
@@ -889,8 +1128,8 @@ def _resolve_model_identity(
             tradingbot_id=tradingbot_id,
         )
     if identity is not None:
-        values = identity.as_dict() if callable(getattr(identity, "as_dict", None)) else dict(identity)
-        if str(values.get("market", "")).upper() != normalized_market:
+        values = _identity_dict(identity)
+        if values["market"] != normalized_market:
             raise ModelValidationError("Identity market does not match the requested market.")
         return identity
     return resolve_identity(
@@ -925,34 +1164,58 @@ def _dataset_timeframes(bundle: Mapping[str, Any]) -> list[str]:
     return [value for value in SUPPORTED_TIMEFRAMES if value in selected]
 
 
-def _load_data_bundle(
-    market: str,
-    identity: Any,
-) -> Tuple[Dict[str, Any], Path]:
-    """
-    Build and persist the complete Training Data Bundle
-    inside the exact TradingBot RUNTIME directory.
-    """
+def _load_data_bundle(market: str, identity: Any) -> Tuple[Dict[str, Any], Path]:
+    """Load a reusable, validated Training Data Bundle or prepare a fresh one."""
 
     if memory_engine is None:
         raise ModelDependencyError("engine.memory is unavailable.")
 
-    prepare_and_store = getattr(
+    # First try to load an existing bundle whose source data is still current.
+    reuse_bundle = getattr(
         memory_engine,
-        "prepare_and_store_training_data",
+        "load_reusable_training_data_bundle",
         None,
     )
 
-    if not callable(prepare_and_store):
-        raise ModelDependencyError(
-            "engine.memory.prepare_and_store_training_data is unavailable."
+    result = None
+
+    if callable(reuse_bundle):
+        result = reuse_bundle(
+            market,
+            identity=identity,
         )
 
-    result = prepare_and_store(
-        market,
-        identity=identity,
-    )
+        if result is not None:
+            print(
+                "[TRAIN] Reusing existing Training Data Bundle.",
+                flush=True,
+            )
 
+    # No reusable bundle exists, so prepare and store fresh training data.
+    if result is None:
+        prepare_and_store = getattr(
+            memory_engine,
+            "prepare_and_store_training_data",
+            None,
+        )
+
+        if not callable(prepare_and_store):
+            raise ModelDependencyError(
+                "engine.memory.prepare_and_store_training_data is unavailable."
+            )
+
+        print(
+            "[TRAIN] No reusable Training Data Bundle found. "
+            "Preparing fresh training data.",
+            flush=True,
+        )
+
+        result = prepare_and_store(
+            market,
+            identity=identity,
+        )
+
+    # Validate the returned bundle.
     if not isinstance(result, tuple) or len(result) != 2:
         raise ModelValidationError(
             "Training bundle storage returned an invalid result."
@@ -974,21 +1237,28 @@ def _load_data_bundle(
 
     return dict(bundle), resolved_path
 
-
-def _build_binary_dataset(bundle: Mapping[str, Any], identity: Any) -> Dict[str, Any]:
+def _build_autonomous_dataset(
+    bundle: Mapping[str, Any],
+    identity: Any,
+    *,
+    allow_heuristic_wait_training: bool = False,
+    wait_sample_weight: float = 0.25,
+) -> Dict[str, Any]:
+    """Build a market-only autonomous dataset from the source data bundle."""
     if dataset_engine is None:
         raise ModelDependencyError("engine.dataset is unavailable.")
-    function = getattr(dataset_engine, "build_training_dataset", None)
-    if not callable(function):
+    builder = getattr(dataset_engine, "build_training_dataset", None)
+    if not callable(builder):
         raise ModelDependencyError("engine.dataset.build_training_dataset is unavailable.")
-    identity_values = identity.as_dict() if callable(getattr(identity, "as_dict", None)) else dict(identity)
-    result = function(
+    result = builder(
         data_bundle=bundle,
-        identity=identity_values,
+        identity=_identity_dict(identity),
         require_identity=True,
+        allow_heuristic_wait_training=bool(allow_heuristic_wait_training),
+        wait_sample_weight=float(wait_sample_weight),
     )
     if not isinstance(result, Mapping):
-        raise ModelValidationError("engine.dataset returned an invalid labelled dataset.")
+        raise ModelValidationError("engine.dataset returned an invalid autonomous dataset.")
     return dict(result)
 
 
@@ -1014,7 +1284,7 @@ def _register_dataset_and_approve(dataset: Mapping[str, Any], identity: Any) -> 
         "dataset",
         version_id,
         identity=identity,
-        reason="Validated TP-before-SL training dataset.",
+        reason="Validated autonomous WAIT/BUY/SELL and price-target dataset.",
     )
     return version_id
 
@@ -1036,6 +1306,7 @@ def _register_scaler_and_approve(
         metadata={
             "model_target_schema": MODEL_TARGET_SCHEMA,
             "fit_scope": getattr(scaler, "fit_scope", None),
+            "feature_schema_hash": getattr(scaler, "feature_schema_hash", None),
         },
     )
     resolved_id = _record_version_id(record)
@@ -1044,7 +1315,7 @@ def _register_scaler_and_approve(
         "scaler",
         resolved_id,
         identity=identity,
-        reason="Validated train-only feature scaler for TP-before-SL dataset.",
+        reason="Validated train-only feature scaler for autonomous model training.",
     )
     return resolved_id
 
@@ -1064,9 +1335,11 @@ def train_market(
     strategy_id: Optional[str] = None,
     tradingbot_id: Optional[str] = None,
     identity: Optional[Any] = None,
+    allow_heuristic_wait_training: bool = False,
+    wait_sample_weight: float = 0.25,
     progress_callback: Optional[Callable[[int, str, str], None]] = None,
 ) -> Dict[str, Any]:
-    """Build, train and immutably register one customer TradingBot model."""
+    """Build, train and register one autonomous customer TradingBot model."""
     normalized_market = normalize_market(market)
     resolved = _resolve_model_identity(
         normalized_market,
@@ -1075,10 +1348,7 @@ def train_market(
         strategy_id=strategy_id,
         tradingbot_id=tradingbot_id,
     )
-    bundle, bundle_path = _load_data_bundle(
-        normalized_market,
-        resolved,
-    )
+    bundle, bundle_path = _load_data_bundle(normalized_market, resolved)
     bundle_validation = bundle.get("validation", {})
     bundle_report = bundle.get("report", {})
     if not isinstance(bundle_validation, Mapping) or bundle_validation.get("valid") is not True:
@@ -1087,18 +1357,18 @@ def train_market(
     if not isinstance(bundle_report, Mapping) or bundle_report.get("ready_for_next_stage") is not True:
         issues = bundle_report.get("issues", []) if isinstance(bundle_report, Mapping) else []
         raise ModelValidationError(
-            "Training Data Bundle is not ready for labelled dataset generation: "
+            "Training Data Bundle is not ready for autonomous dataset generation: "
             + "; ".join(str(item) for item in issues)
         )
 
-    dataset = _build_binary_dataset(bundle, resolved)
-    dataset_validation = dataset_engine.validate_training_dataset(dataset)
-    if dataset_validation.get("valid") is not True:
-        errors = dataset_validation.get("errors", [])
-        raise ModelValidationError("Labelled dataset is invalid: " + "; ".join(str(item) for item in errors))
+    dataset = _build_autonomous_dataset(
+        bundle,
+        resolved,
+        allow_heuristic_wait_training=allow_heuristic_wait_training,
+        wait_sample_weight=wait_sample_weight,
+    )
     normalized_dataset = _normalize_training_dataset(dataset)
     dataset_version_id = _register_dataset_and_approve(dataset, resolved)
-
     model, scaler, training_summary = train_model(
         dataset,
         epochs=epochs,
@@ -1108,103 +1378,35 @@ def train_market(
         progress_callback=progress_callback,
     )
 
-    _emit_training_progress(
-        progress_callback,
-        90,
-        "Neural network training",
-        "Neural network training completed.",
-    )
-
-    print(
-        f"[TRAIN][PHASE 1 COMPLETE] Neural network training finished. "
-        f"epochs={training_summary['epochs_completed']} "
-        f"best_epoch={training_summary['best_epoch']}",
-        flush=True,
-    )
-
-    print(
-        "[TRAIN][PHASE 2 START] Starting scaler registration...",
-        flush=True,
-    )
-
-    _emit_training_progress(
-        progress_callback,
-        90,
-        "Scaler registration",
-        "Registering scaler artifact...",
-    )
-    
+    _emit_training_progress(progress_callback, 90, "Autonomous model training", "Neural network training completed.")
     scaler_version_id = _register_scaler_and_approve(
         scaler,
         identity=resolved,
         dataset_version_id=dataset_version_id,
     )
-
-    _emit_training_progress(
-        progress_callback,
-        95,
-        "Scaler registration",
-        "Scaler successfully registered.",
-    )
-
-    print(
-        f"[TRAIN][PHASE 2 COMPLETE] Scaler registered: {scaler_version_id}",
-        flush=True,
-    )
-    
     model_version_id = _generated_version_id("model")
+    identity_payload = _identity_dict(resolved)
+    training_summary.update({
+        "identity": identity_payload,
+        "market": normalized_market,
+        "input_timeframes": _dataset_timeframes(bundle),
+        "input_size": len(normalized_dataset["feature_names"]),
+        "feature_names": list(normalized_dataset["feature_names"]),
+        "feature_order": list(normalized_dataset["feature_names"]),
+        "feature_schema_hash": normalized_dataset["feature_schema_hash"],
+        "model_target_schema": MODEL_TARGET_SCHEMA,
+        "model_format_version": MODEL_FORMAT_VERSION,
+        "model_version_id": model_version_id,
+        "dataset_version_id": dataset_version_id,
+        "scaler_version_id": scaler_version_id,
+        "source_bundle_schema_version": bundle.get("schema_version"),
+        "source_bundle_created_at": bundle.get("created_at"),
+        "source_bundle_filename": bundle_path.name,
+        "inference_contract_version": 2,
+        "production_ready": False,
+    })
 
-    training_summary.update(
-        {
-            "identity": (
-                resolved.as_dict()
-                if callable(getattr(resolved, "as_dict", None))
-                else dict(resolved)
-            ),
-
-            "market": normalized_market,
-
-            "input_timeframes": _dataset_timeframes(bundle),
-
-            "input_size": len(normalized_dataset["feature_names"]),
-
-            "feature_names": list(
-                normalized_dataset["feature_names"]
-            ),
-
-            "feature_order": list(
-                normalized_dataset["feature_names"]
-            ),
-
-            "feature_schema_hash": (
-                normalized_dataset["feature_schema_hash"]
-            ),
-
-            "model_target_schema": MODEL_TARGET_SCHEMA,
-
-            "model_version_id": model_version_id,
-
-            "dataset_version_id": dataset_version_id,
-
-            "scaler_version_id": scaler_version_id,
-
-            "source_bundle_schema_version": bundle.get("schema_version"),
-
-            "source_bundle_created_at": bundle.get("created_at"),
-
-            "source_bundle_filename": bundle_path.name,
-
-            "inference_contract_version": 1,
-        }
-    )
-
-    _emit_training_progress(
-        progress_callback,
-        96,
-        "Model saving",
-        "Saving trained model and registering its version...",
-    )
-
+    _emit_training_progress(progress_callback, 96, "Model saving", "Saving trained model and registering its version...")
     saved_path = memory_engine.save_model(
         normalized_market,
         model,
@@ -1217,38 +1419,26 @@ def train_market(
         register_version=True,
         metadata={
             "model_target_schema": MODEL_TARGET_SCHEMA,
+            "model_format_version": MODEL_FORMAT_VERSION,
             "feature_schema_hash": normalized_dataset["feature_schema_hash"],
+            "price_target_units": PRICE_TARGET_UNITS,
         },
     )
-
     saved_path = Path(saved_path).expanduser().resolve()
-
     if saved_path.suffix.lower() != ".pth":
-        raise ModelSchemaError(
-            f"Model checkpoint must use .pth format, received: {saved_path}"
-        )
+        raise ModelSchemaError(f"Model checkpoint must use .pth format, received: {saved_path}")
+    _emit_training_progress(progress_callback, 99, "Model saving", "Model successfully saved and registered.")
 
-    _emit_training_progress(
-        progress_callback,
-        99,
-        "Model saving",
-        "Model successfully saved and registered.",
-    )
-
+    dataset_validation = dataset_engine.validate_training_dataset(dataset)
     return {
         "training": training_summary,
-
-        "training_bundle": {
-            "filename": bundle_path.name,
-            "stored_in_runtime": True,
-        },
-
+        "training_bundle": {"filename": bundle_path.name, "stored_in_runtime": True},
         "dataset": {
             "version_id": dataset_version_id,
             "content_dataset_id": dataset.get("dataset_id"),
-            "sample_count": int(len(dataset.get("targets", []))),
+            "sample_count": int(len(dataset.get("action_targets", []))),
             "feature_count": int(len(dataset.get("feature_names", []))),
-            "target_counts": dataset_validation.get("target_counts", {}),
+            "target_counts": dataset_validation.get("action_counts", {}),
         },
         "scaler": {
             "version_id": scaler_version_id,
@@ -1257,31 +1447,34 @@ def train_market(
             "method": scaler.method,
         },
         "model": {
-            "identity": resolved.as_dict() if callable(getattr(resolved, "as_dict", None)) else dict(resolved),
+            "identity": identity_payload,
             "market": normalized_market,
             "model_version_id": model_version_id,
             "model_path": str(saved_path),
             "model_filename": saved_path.name,
             "status": "DRAFT",
-
             "approval_required": True,
-
             "evaluation_required": True,
-
             "calibration_required": True,
-
             "production_ready": False,
-
             "approval_reason": (
-                "The model must pass evaluation and calibration "
+                "The autonomous model must pass multi-output evaluation and calibration "
                 "before production inference."
             ),
         },
     }
 
+
 # ============================================================================
 # INFERENCE
 # ============================================================================
+
+def _action_probabilities_to_dict(probabilities: np.ndarray) -> Dict[str, float]:
+    values = np.asarray(probabilities, dtype=np.float64).reshape(-1)
+    if values.shape != (3,) or not np.all(np.isfinite(values)):
+        raise ModelValidationError("Action probabilities must contain three finite values.")
+    return {name: float(values[index]) for name, index in ACTION_TO_INDEX.items()}
+
 
 def predict_from_features(
     model: TradingMicroModel,
@@ -1289,14 +1482,18 @@ def predict_from_features(
     features: Any,
     *,
     feature_names: Optional[Sequence[str]] = None,
-    threshold: float = DEFAULT_CLASSIFICATION_THRESHOLD,
+    confidence_threshold: float = DEFAULT_ACTION_CONFIDENCE_THRESHOLD,
+    threshold: Optional[float] = None,
+    reference_price: Optional[float] = None,
+    atr: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Predict the TP-before-SL probability from one dataset-schema feature row."""
+    """Predict an autonomous action and ATR-relative ENTRY/SL/TP parameters."""
     if not isinstance(model, TradingMicroModel):
         raise TypeError("model must be a TradingMicroModel instance.")
-    threshold_value = _finite_float(threshold, "threshold", minimum=0.0)
+    selected_threshold = confidence_threshold if threshold is None else threshold
+    threshold_value = _finite_float(selected_threshold, "confidence_threshold", minimum=0.0)
     if threshold_value > 1.0:
-        raise ModelValidationError("threshold cannot exceed 1.0.")
+        raise ModelValidationError("confidence_threshold cannot exceed 1.0.")
     try:
         matrix = np.asarray(features, dtype=np.float32)
     except (TypeError, ValueError, OverflowError) as error:
@@ -1307,29 +1504,81 @@ def predict_from_features(
         raise ModelValidationError("Inference requires exactly one feature row.")
     if matrix.shape[1] != model.input_size:
         raise ModelSchemaError(
-            f"Model expects {model.input_size} features, received {matrix.shape[1]}. "
-            "The caller must use the feature builder and schema from engine.dataset."
+            f"Model expects {model.input_size} features, received {matrix.shape[1]}."
         )
     if not np.all(np.isfinite(matrix)):
         raise ModelValidationError("Inference features contain NaN or infinite values.")
     if scaling_engine is None:
         raise ModelDependencyError("engine.scaling is unavailable.")
-    expected_feature_names = tuple(getattr(scaler, "feature_names", ()) or ())
-    if expected_feature_names and feature_names is None:
+    expected_names = tuple(getattr(scaler, "feature_names", ()) or ())
+    if expected_names and feature_names is None:
         raise ModelSchemaError("feature_names are required to verify the trained feature order.")
     scaled = scaling_engine.apply_scaler(matrix, scaler, feature_names=feature_names)
     model.eval()
     with torch.no_grad():
-        output = model(torch.from_numpy(scaled))
-        probability = float(output["tp_before_sl_probability"][0, 0].cpu().item())
+        output = model(torch.from_numpy(np.asarray(scaled, dtype=np.float32)))
+        probabilities = output["action_probabilities"][0].cpu().numpy().astype(np.float64)
+        price_parameters = output["price_parameters"][0].cpu().numpy().astype(np.float64)
+        outcome_probability = float(output["outcome_probability"][0, 0].cpu().item())
+
+    predicted_index = int(np.argmax(probabilities))
+    predicted_action = INDEX_TO_ACTION[predicted_index]
+    confidence = float(np.max(probabilities))
+    action = predicted_action if confidence >= threshold_value else "WAIT"
+
+    entry_offset = float(price_parameters[0])
+    stop_distance = float(price_parameters[1])
+    take_distance = float(price_parameters[2])
+    stop_offset: Optional[float] = None
+    take_offset: Optional[float] = None
+    entry_price: Optional[float] = None
+    stop_price: Optional[float] = None
+    take_price: Optional[float] = None
+
+    if action == "BUY":
+        stop_offset = entry_offset - stop_distance
+        take_offset = entry_offset + take_distance
+    elif action == "SELL":
+        stop_offset = entry_offset + stop_distance
+        take_offset = entry_offset - take_distance
+
+    reference_value = None if reference_price is None else _finite_float(reference_price, "reference_price", minimum=1e-12)
+    atr_value = None if atr is None else _finite_float(atr, "atr", minimum=1e-12)
+    if action in ("BUY", "SELL") and reference_value is not None and atr_value is not None:
+        entry_price = reference_value + entry_offset * atr_value
+        stop_price = reference_value + float(stop_offset) * atr_value
+        take_price = reference_value + float(take_offset) * atr_value
+        if min(entry_price, stop_price, take_price) <= 0.0:
+            raise ModelValidationError("Predicted absolute trade prices must be positive.")
+        if action == "BUY" and not stop_price < entry_price < take_price:
+            raise ModelSchemaError("Predicted BUY levels do not satisfy SL < ENTRY < TP.")
+        if action == "SELL" and not take_price < entry_price < stop_price:
+            raise ModelSchemaError("Predicted SELL levels do not satisfy TP < ENTRY < SL.")
 
     return {
-        "probability": probability,
-        "tp_before_sl_probability": probability,
-        "predicted_probability_at_entry": probability,
-        "predicted_outcome": "TP_FIRST" if probability >= threshold_value else "SL_FIRST",
-        "classification_threshold": threshold_value,
+        "action": action,
+        "predicted_action": predicted_action,
+        "action_index": predicted_index,
+        "action_probabilities": _action_probabilities_to_dict(probabilities),
+        "confidence": confidence,
+        "confidence_threshold": threshold_value,
+        "price_target_units": PRICE_TARGET_UNITS,
+        "price_parameterization": PRICE_PARAMETERIZATION,
+        "entry_offset_atr": entry_offset if action in ("BUY", "SELL") else None,
+        "stop_loss_distance_atr": stop_distance if action in ("BUY", "SELL") else None,
+        "take_profit_distance_atr": take_distance if action in ("BUY", "SELL") else None,
+        "entry_offset_from_reference_atr": entry_offset if action in ("BUY", "SELL") else None,
+        "stop_loss_offset_atr": stop_offset,
+        "take_profit_offset_atr": take_offset,
+        "entry": entry_price,
+        "stop_loss": stop_price,
+        "take_profit": take_price,
+        "reference_price": reference_value,
+        "atr": atr_value,
+        "tp_before_sl_probability": outcome_probability,
+        "predicted_outcome": "TP_FIRST" if outcome_probability >= 0.5 else "SL_FIRST",
         "model_target_schema": MODEL_TARGET_SCHEMA,
+        "model_format_version": MODEL_FORMAT_VERSION,
         "calibration_status": "NOT_CALIBRATED",
     }
 
@@ -1344,10 +1593,14 @@ def predict_market(
     identity: Optional[Any] = None,
     features: Optional[Any] = None,
     feature_names: Optional[Sequence[str]] = None,
+    reference_price: Optional[float] = None,
+    atr: Optional[float] = None,
     model_version_id: Optional[str] = None,
-    threshold: float = DEFAULT_CLASSIFICATION_THRESHOLD,
+    confidence_threshold: float = DEFAULT_ACTION_CONFIDENCE_THRESHOLD,
+    threshold: Optional[float] = None,
+    require_approved: bool = True,
 ) -> Dict[str, Any]:
-    """Load an approved model and predict from an explicit setup feature row."""
+    """Load an autonomous model and predict from one market-only feature row."""
     normalized_market = normalize_market(market)
     resolved = _resolve_model_identity(
         normalized_market,
@@ -1358,44 +1611,52 @@ def predict_market(
     )
     if features is None:
         raise ModelValidationError(
-            "predict_market requires a feature row built with engine.dataset. "
-            "A market timestamp or raw market_state_at vector is not a substitute for the TP-before-SL setup feature schema."
+            "predict_market requires a market-only point-in-time feature row from engine.features."
         )
     if isinstance(features, Mapping):
         if feature_names is None and isinstance(features.get("feature_names"), Sequence):
             feature_names = features.get("feature_names")
+        if reference_price is None:
+            reference_price = features.get("reference_price", features.get("current_price"))
+        if atr is None:
+            atr = features.get("atr")
         features = features.get("features", features.get("feature_vector"))
         if features is None:
             raise ModelValidationError("Feature mapping must contain features or feature_vector.")
-
+    if memory_engine is None:
+        raise ModelDependencyError("engine.memory is unavailable.")
     model, scaler, checkpoint = memory_engine.load_model(
         normalized_market,
         identity=resolved,
         version_id=model_version_id,
-        require_approved=True,
+        require_approved=require_approved,
     )
     summary = checkpoint.get("training_summary", {})
-    target_schema = summary.get("model_target_schema") if isinstance(summary, Mapping) else None
-    if str(target_schema or "").upper() != MODEL_TARGET_SCHEMA:
-        raise ModelSchemaError("Loaded checkpoint does not use the TP-before-SL binary target schema.")
+    target_schema = summary.get("model_target_schema", checkpoint.get("model_target_schema")) if isinstance(summary, Mapping) else checkpoint.get("model_target_schema")
+    if str(target_schema or "").strip().upper() != MODEL_TARGET_SCHEMA:
+        raise ModelSchemaError("Loaded checkpoint does not use the autonomous action/price target schema.")
+    if not isinstance(model, TradingMicroModel):
+        raise ModelSchemaError("Loaded checkpoint does not contain the expected autonomous model architecture.")
     prediction = predict_from_features(
         model,
         scaler,
         features,
         feature_names=feature_names,
+        confidence_threshold=confidence_threshold,
         threshold=threshold,
+        reference_price=reference_price,
+        atr=atr,
     )
-    prediction.update(
-        {
-            "market": normalized_market,
-            "target_time": int(target_time),
-            "predicted_at": int(target_time),
-            "identity": resolved.as_dict() if callable(getattr(resolved, "as_dict", None)) else dict(resolved),
-            "model_version_id": checkpoint.get("model_version_id"),
-            "dataset_version_id": checkpoint.get("dataset_version_id"),
-            "scaler_version_id": checkpoint.get("scaler_version_id"),
-        }
-    )
+    prediction.update({
+        "market": normalized_market,
+        "target_time": int(target_time),
+        "predicted_at": int(target_time),
+        "identity": _identity_dict(resolved),
+        "model_version_id": checkpoint.get("model_version_id"),
+        "dataset_version_id": checkpoint.get("dataset_version_id"),
+        "scaler_version_id": checkpoint.get("scaler_version_id"),
+        "format_version": checkpoint.get("format_version"),
+    })
     return prediction
 
 
@@ -1411,7 +1672,7 @@ def show_model_info(
     tradingbot_id: Optional[str] = None,
     identity: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Return metadata for the approved model assigned to one TradingBot."""
+    """Return metadata for the approved autonomous model assigned to one bot."""
     normalized_market = normalize_market(market)
     resolved = _resolve_model_identity(
         normalized_market,
@@ -1420,22 +1681,30 @@ def show_model_info(
         strategy_id=strategy_id,
         tradingbot_id=tradingbot_id,
     )
+    if memory_engine is None:
+        raise ModelDependencyError("engine.memory is unavailable.")
     model, scaler, checkpoint = memory_engine.load_model(normalized_market, identity=resolved)
     summary = checkpoint.get("training_summary", {})
+    if not isinstance(summary, Mapping):
+        summary = {}
     result = {
-        "identity": resolved.as_dict() if callable(getattr(resolved, "as_dict", None)) else dict(resolved),
+        "identity": _identity_dict(resolved),
         "market": normalized_market,
         "path": str(checkpoint.get("loaded_from", memory_engine.model_path(normalized_market, identity=resolved))),
         "input_features": int(model.input_size),
         "hidden_sizes": list(model.hidden_sizes),
         "model_target_schema": MODEL_TARGET_SCHEMA,
+        "model_format_version": MODEL_FORMAT_VERSION,
+        "action_classes": list(ACTION_CLASSES),
+        "price_target_fields": list(PRICE_TARGET_FIELDS),
+        "price_target_units": PRICE_TARGET_UNITS,
         "dataset_version_id": checkpoint.get("dataset_version_id"),
         "scaler_version_id": checkpoint.get("scaler_version_id"),
         "model_version_id": checkpoint.get("model_version_id"),
-        "scaler_feature_count": int(scaler.feature_count) if hasattr(scaler, "feature_count") else int(np.asarray(scaler.mean).size),
+        "scaler_feature_count": int(getattr(scaler, "feature_count", len(np.asarray(scaler.mean).reshape(-1)))),
         "trained_at": checkpoint.get("trained_at"),
         "format_version": checkpoint.get("format_version"),
-        "training_summary": dict(summary) if isinstance(summary, Mapping) else {},
+        "training_summary": dict(summary),
     }
     print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
     return result
@@ -1453,27 +1722,32 @@ def _add_identity_arguments(parser: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Train, inspect and query Spectline TP-before-SL binary models."
+        description="Train, inspect and query Spectline autonomous multi-output trading models."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    train_parser = subparsers.add_parser("train", help="Train a TradingBot TP-before-SL model.")
+    train_parser = subparsers.add_parser("train", help="Train an autonomous TradingBot model.")
     train_parser.add_argument("market", type=str)
     train_parser.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS)
     train_parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     train_parser.add_argument("--learning-rate", type=float, default=DEFAULT_LEARNING_RATE)
     train_parser.add_argument("--weight-decay", type=float, default=DEFAULT_WEIGHT_DECAY)
+    train_parser.add_argument("--allow-heuristic-wait-training", action="store_true")
+    train_parser.add_argument("--wait-sample-weight", type=float, default=0.25)
     _add_identity_arguments(train_parser)
 
-    info_parser = subparsers.add_parser("info", help="Show the approved model checkpoint.")
+    info_parser = subparsers.add_parser("info", help="Show the approved autonomous model checkpoint.")
     info_parser.add_argument("market", type=str)
     _add_identity_arguments(info_parser)
 
-    predict_parser = subparsers.add_parser("predict", help="Predict from a saved NumPy feature row.")
+    predict_parser = subparsers.add_parser("predict", help="Predict from a saved NumPy market feature row.")
     predict_parser.add_argument("market", type=str)
     predict_parser.add_argument("time", type=str)
     predict_parser.add_argument("--features-file", type=str, required=True)
     predict_parser.add_argument("--feature-names-file", type=str, default=None)
+    predict_parser.add_argument("--reference-price", type=float, default=None)
+    predict_parser.add_argument("--atr", type=float, default=None)
+    predict_parser.add_argument("--confidence-threshold", type=float, default=DEFAULT_ACTION_CONFIDENCE_THRESHOLD)
     _add_identity_arguments(predict_parser)
     return parser
 
@@ -1495,6 +1769,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 batch_size=args.batch_size,
                 learning_rate=args.learning_rate,
                 weight_decay=args.weight_decay,
+                allow_heuristic_wait_training=args.allow_heuristic_wait_training,
+                wait_sample_weight=args.wait_sample_weight,
                 **identity_args,
             )
             print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
@@ -1520,6 +1796,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 target_time=target_time,
                 features=feature_row,
                 feature_names=names,
+                reference_price=args.reference_price,
+                atr=args.atr,
+                confidence_threshold=args.confidence_threshold,
                 **identity_args,
             )
             print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
@@ -1539,12 +1818,22 @@ __all__ = [
     "MODEL_FORMAT_VERSION",
     "MODEL_TARGET_SCHEMA",
     "DATASET_TARGET_NAME",
+    "ACTION_CLASSES",
+    "ACTION_TO_INDEX",
+    "INDEX_TO_ACTION",
+    "PRICE_TARGET_FIELDS",
+    "PRICE_TARGET_UNITS",
+    "PRICE_PARAMETERIZATION",
+    "OUTCOME_TARGET_NAME",
     "DEFAULT_HIDDEN_SIZES",
     "DEFAULT_CLASSIFICATION_THRESHOLD",
+    "DEFAULT_ACTION_CONFIDENCE_THRESHOLD",
     "TradingMicroModel",
     "ModelError",
     "ModelValidationError",
+    "ModelDependencyError",
     "ModelSchemaError",
+    "set_seed",
     "compute_loss",
     "masked_smooth_l1",
     "train_model",

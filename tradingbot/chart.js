@@ -308,7 +308,45 @@ export function initializeChart({
     });
 
     state.chart.instance = chart;
-    state.chart.candleSeries = chart.addCandlestickSeries();
+
+    state.chart.candleSeries = chart.addCandlestickSeries({
+
+        // =====================================================
+        // CANDLE BODY COLORS
+        // =====================================================
+
+        // BULLISH: muted neon green
+        upColor: "rgba(30, 148, 66, 0.16)",
+
+        // BEARISH: muted neon red
+        downColor: "rgba(221, 21, 48, 0.16)",
+
+
+        // =====================================================
+        // CANDLE BORDERS
+        // =====================================================
+
+        borderVisible: true,
+
+        // Neon green outline
+        borderUpColor: "rgba(67, 212, 111, 0.95)",
+
+        // Neon red outline
+        borderDownColor: "rgba(255, 82, 104, 0.95)",
+
+
+        // =====================================================
+        // CANDLE WICKS
+        // =====================================================
+
+        wickVisible: true,
+
+        // Neon green wick
+        wickUpColor: "rgba(67, 212, 111, 0.95)",
+
+        // Neon red wick
+        wickDownColor: "rgba(255, 82, 104, 0.95)"
+    });
 
     chart.timeScale().subscribeVisibleTimeRangeChange(range => {
         queueViewUpdate(range);

@@ -3,7 +3,8 @@
 The facade routes application requests to focused engine modules. It keeps
 identity-aware entry points stable while the implementation is split across
 data, market memory, pattern discovery, model training, evaluation and
-inference components.
+inference components. The public facade exposes autonomous market decisions
+without requiring a manually supplied setup identifier.
 """
 
 from __future__ import annotations
@@ -132,6 +133,15 @@ _ENGINE_EXPORTS: Dict[str, str] = {
     "RANDOM_NEGATIVE_MULTIPLIER": "settings",
     "POSITIVE_EXCLUSION_SECONDS": "settings",
     "DIRECTION_TO_INDEX": "settings",
+    "MODEL_FORMAT_VERSION": "settings",
+    "MODEL_TARGET_SCHEMA": "settings",
+    "DATASET_TARGET_NAME": "settings",
+    "ACTION_CLASSES": "settings",
+    "ACTION_TO_INDEX": "settings",
+    "INDEX_TO_ACTION": "settings",
+    "PRICE_TARGET_FIELDS": "settings",
+    "PRICE_TARGET_UNITS": "settings",
+    "MARKET_FEATURE_SCHEMA_VERSION": "settings",
     "TIMEFRAME_TO_INDEX": "settings",
     "set_seed": "settings",
     "normalize_known_timeframe": "settings",
@@ -405,12 +415,14 @@ _ENGINE_EXPORTS: Dict[str, str] = {
     "InferenceChronologyError": "inference",
     "InferencePersistenceError": "inference",
     "load_approved_model": "inference",
+    "predict_market_from_context": "inference",
+    "get_inference_model_info": "inference",
+    "build_market_feature_row": "inference",
     "build_setup_feature_row": "inference",
     "build_setup_feature_row_from_context": "inference",
     "predict_feature_row": "inference",
     "predict_setup": "inference",
     "predict_setup_from_context": "inference",
-    "get_inference_model_info": "inference",
 }
 
 
@@ -735,12 +747,12 @@ def atr_at(candles_by_timeframe: Mapping[str, Any], target_time: int) -> float:
 
 
 def predict_from_features(*args: Any, **kwargs: Any) -> Dict[str, Any]:
-    """Predict TP-before-SL probability using either supported feature API.
+    """Predict an autonomous action from a feature row or model runtime.
 
     The runtime compatibility form accepts ``model``, ``scaler`` and
-    ``features``. The preferred point-in-time form accepts market, features,
-    ordered feature names, identity and decision time and routes through the
-    inference component that verifies the approved model version.
+    ``features``. The preferred form accepts market, features, ordered
+    feature names, identity and decision time and routes through the
+    inference component that verifies the selected model and scaler.
     """
     legacy_runtime_call = (
         "model" in kwargs
@@ -837,7 +849,14 @@ def load_model(
     identity: Optional[ClientIdentity] = None,
     model_version_id: Optional[str] = None,
     version_id: Optional[str] = None,
+    model_filename: Optional[str] = None,
+    require_approved: bool = True,
 ) -> Tuple[Any, Any, Dict[str, Any]]:
+    """Load one exact autonomous model and its embedded scaler.
+
+    Production callers should keep ``require_approved=True``. Historical
+    TESTING may explicitly load a stored draft model with ``False``.
+    """
     resolved = _resolve_identity(
         market,
         user_id,
@@ -845,18 +864,27 @@ def load_model(
         tradingbot_id=tradingbot_id,
         identity=identity,
     )
-
-    selected_version = _select_model_identifier(
-        model_version_id,
-        version_id,
+    selected_version = _select_model_identifier(model_version_id, version_id)
+    selected_filename = (
+        str(model_filename).strip()
+        if model_filename is not None
+        else None
     )
-    
+    if selected_filename == "":
+        raise AIEngineValidationError("model_filename cannot be empty.")
+    if selected_version is not None and selected_filename is not None:
+        raise AIEngineValidationError(
+            "Specify either model_version_id/version_id or model_filename, not both."
+        )
+
     return _call_engine(
         "inference",
         "load_approved_model",
         market,
         identity=resolved,
         model_version_id=selected_version,
+        model_filename=selected_filename,
+        require_approved=bool(require_approved),
     )
 
 
@@ -939,20 +967,36 @@ def train_market(
 
 def predict_setup(
     market: str,
-    setup_id: Any,
+    setup_id: Any = None,
     user_id: Optional[str] = None,
     *,
     strategy_id: Optional[str] = None,
     tradingbot_id: Optional[str] = None,
     identity: Optional[ClientIdentity] = None,
     data_bundle: Optional[Mapping[str, Any]] = None,
+    candles_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
     model_version_id: Optional[str] = None,
+    version_id: Optional[str] = None,
+    model_filename: Optional[str] = None,
     prediction_time: Any = None,
-    threshold: float = 0.50,
+    threshold: Optional[float] = None,
+    confidence_threshold: Optional[float] = None,
     persist: bool = True,
     allow_post_entry_analysis: bool = True,
     point_in_time_candle_limit: int = 240,
+    require_approved: bool = True,
 ) -> Dict[str, Any]:
+    """Backward-compatible setup entry point for autonomous inference.
+
+    ``setup_id`` is optional and is used only to locate a historical decision
+    time when the supplied data bundle contains a matching setup record. Its
+    geometry is never passed to the model as an input feature.
+    """
+    selected_version = _select_model_identifier(model_version_id, version_id)
+    if selected_version is not None and model_filename is not None:
+        raise AIEngineValidationError(
+            "Specify either model_version_id/version_id or model_filename, not both."
+        )
     return _call_engine(
         "inference",
         "predict_setup",
@@ -963,60 +1007,168 @@ def predict_setup(
         tradingbot_id=tradingbot_id,
         identity=identity,
         data_bundle=data_bundle,
-        model_version_id=model_version_id,
+        candles_by_timeframe=candles_by_timeframe,
+        model_version_id=selected_version,
+        model_filename=model_filename,
         prediction_time=prediction_time,
         threshold=threshold,
+        confidence_threshold=confidence_threshold,
         persist=persist,
         allow_post_entry_analysis=allow_post_entry_analysis,
         point_in_time_candle_limit=point_in_time_candle_limit,
+        require_approved=require_approved,
     )
 
 
 def predict_setup_from_context(
-    setup_record: Mapping[str, Any],
+    setup_record: Optional[Mapping[str, Any]],
     candles_by_timeframe: Mapping[str, Sequence[Any]],
     *,
     market: str,
-    identity: ClientIdentity,
+    identity: Optional[ClientIdentity] = None,
+    user_id: Optional[str] = None,
+    strategy_id: Optional[str] = None,
+    tradingbot_id: Optional[str] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
+    """Compatibility wrapper for callers that still provide a setup record."""
+    kwargs = dict(kwargs)
+    selected_version = _select_model_identifier(
+        kwargs.pop("model_version_id", None),
+        kwargs.pop("version_id", None),
+    )
+    selected_filename = kwargs.pop("model_filename", None)
+    if selected_version is not None and selected_filename is not None:
+        raise AIEngineValidationError(
+            "Specify either model_version_id/version_id or model_filename, not both."
+        )
+    if selected_version is not None:
+        kwargs["model_version_id"] = selected_version
+    if selected_filename is not None:
+        kwargs["model_filename"] = selected_filename
+    resolved = _resolve_identity(
+        market,
+        user_id,
+        strategy_id=strategy_id,
+        tradingbot_id=tradingbot_id,
+        identity=identity,
+    )
     return _call_engine(
         "inference",
         "predict_setup_from_context",
         setup_record,
         candles_by_timeframe,
         market=market,
-        identity=identity,
+        identity=resolved,
         **kwargs,
     )
 
 
 def predict_market(
     market: str,
-    target_time: Optional[int] = None,
+    target_time: Any = None,
     user_id: Optional[str] = None,
     *,
     setup_id: Optional[Any] = None,
     strategy_id: Optional[str] = None,
     tradingbot_id: Optional[str] = None,
     identity: Optional[ClientIdentity] = None,
-    **kwargs: Any,
+    candles_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
+    data_bundle: Optional[Mapping[str, Any]] = None,
+    model_version_id: Optional[str] = None,
+    version_id: Optional[str] = None,
+    model_filename: Optional[str] = None,
+    prediction_time: Any = None,
+    threshold: Optional[float] = None,
+    confidence_threshold: Optional[float] = None,
+    require_approved: bool = True,
+    persist: bool = True,
 ) -> Dict[str, Any]:
-    if setup_id is None:
-        raise AIEngineCompatibilityError(
-            "TP-before-SL prediction requires a concrete setup_id. "
-            "A market timestamp alone does not define an entry, stop-loss and take-profit event."
+    """Predict WAIT/BUY/SELL directly from the market without a setup ID.
+
+    The optional legacy ``setup_id`` is retained only as response metadata for
+    older integrations. It is not required and is never supplied as a model
+    feature or used to select the model.
+    """
+    selected_version = _select_model_identifier(model_version_id, version_id)
+    if selected_version is not None and model_filename is not None:
+        raise AIEngineValidationError(
+            "Specify either model_version_id/version_id or model_filename, not both."
         )
-    if target_time is not None and "prediction_time" not in kwargs:
-        kwargs["prediction_time"] = target_time
-    return predict_setup(
+    resolved = _resolve_identity(
         market,
-        setup_id,
         user_id,
         strategy_id=strategy_id,
         tradingbot_id=tradingbot_id,
         identity=identity,
-        **kwargs,
+    )
+    result = _call_engine(
+        "inference",
+        "predict_market",
+        market,
+        target_time,
+        identity=resolved,
+        candles_by_timeframe=candles_by_timeframe,
+        data_bundle=data_bundle,
+        model_version_id=selected_version,
+        model_filename=model_filename,
+        prediction_time=prediction_time,
+        threshold=threshold,
+        confidence_threshold=confidence_threshold,
+        require_approved=bool(require_approved),
+        persist=bool(persist),
+    )
+    if setup_id is not None:
+        result["setup_id"] = str(setup_id).strip()
+        result["legacy_setup_context_ignored"] = True
+    return result
+
+
+def predict_market_from_context(
+    candles_by_timeframe: Mapping[str, Sequence[Any]],
+    *,
+    market: str,
+    identity: Optional[ClientIdentity] = None,
+    user_id: Optional[str] = None,
+    strategy_id: Optional[str] = None,
+    tradingbot_id: Optional[str] = None,
+    target_time: Any = None,
+    model_version_id: Optional[str] = None,
+    version_id: Optional[str] = None,
+    model_filename: Optional[str] = None,
+    prediction_time: Any = None,
+    threshold: Optional[float] = None,
+    confidence_threshold: Optional[float] = None,
+    require_approved: bool = True,
+    persist: bool = True,
+) -> Dict[str, Any]:
+    """Run autonomous inference using caller-supplied historical candles."""
+    selected_version = _select_model_identifier(model_version_id, version_id)
+    if selected_version is not None and model_filename is not None:
+        raise AIEngineValidationError(
+            "Specify either model_version_id/version_id or model_filename, not both."
+        )
+    resolved = _resolve_identity(
+        market,
+        user_id,
+        strategy_id=strategy_id,
+        tradingbot_id=tradingbot_id,
+        identity=identity,
+    )
+    return _call_engine(
+        "inference",
+        "predict_market_from_context",
+        candles_by_timeframe,
+        market=market,
+        identity=resolved,
+        target_time=target_time,
+        model_version_id=selected_version,
+        model_filename=model_filename,
+        prediction_time=prediction_time,
+        threshold=threshold,
+        confidence_threshold=confidence_threshold,
+        require_approved=bool(require_approved),
+        persist=bool(persist),
     )
 
 
@@ -1028,7 +1180,16 @@ def show_model_info(
     tradingbot_id: Optional[str] = None,
     identity: Optional[ClientIdentity] = None,
     model_version_id: Optional[str] = None,
+    version_id: Optional[str] = None,
+    model_filename: Optional[str] = None,
+    require_approved: bool = True,
 ) -> Dict[str, Any]:
+    """Return verified metadata for one selected autonomous model."""
+    selected_version = _select_model_identifier(model_version_id, version_id)
+    if selected_version is not None and model_filename is not None:
+        raise AIEngineValidationError(
+            "Specify either model_version_id/version_id or model_filename, not both."
+        )
     resolved = _resolve_identity(
         market,
         user_id,
@@ -1041,7 +1202,9 @@ def show_model_info(
         "get_inference_model_info",
         market,
         identity=resolved,
-        model_version_id=model_version_id,
+        model_version_id=selected_version,
+        model_filename=model_filename,
+        require_approved=bool(require_approved),
     )
 
 
@@ -1074,9 +1237,12 @@ def build_probability_bundle(bundle: Mapping[str, Any], **kwargs: Any) -> Dict[s
 def get_engine_capabilities(*, import_modules: bool = False) -> Dict[str, Any]:
     """Return the available engine module map without forcing imports by default."""
     result: Dict[str, Any] = {
-        "facade_schema_version": 2,
+        "facade_schema_version": 3,
         "modules": {},
-        "target": "TP_BEFORE_SL",
+        "target": "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1",
+        "model_format_version": 5,
+        "action_classes": ["WAIT", "BUY", "SELL"],
+        "price_target_fields": ["entry", "stop_loss", "take_profit"],
     }
     for module_name in _ENGINE_MODULES:
         if not import_modules:
@@ -1150,10 +1316,12 @@ __all__ = [
     "predict_setup",
     "predict_setup_from_context",
     "predict_market",
+    "predict_market_from_context",
     "load_model",
     "save_model",
     "train_market",
     "show_model_info",
+    "get_inference_model_info",
     "scan_market_history",
     "build_timeline_from_storage",
     "build_relevance_bundle",

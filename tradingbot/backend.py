@@ -10,8 +10,10 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import shutil
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -33,9 +35,15 @@ try:
         BASE_DIR,
         ClientIdentity,
         ensure_client_directories,
+        list_model_files,
         resolve_identity,
     )
-    from runtime import RuntimeContext, RuntimeRegistry, cancel_runtime_tasks
+    from runtime import (
+        DEFAULT_LAST_MODEL_ENTRY_INDEX,
+        RuntimeContext,
+        RuntimeRegistry,
+        cancel_runtime_tasks,
+    )
     from webmode import (
         AuthenticationError,
         VerifiedTradingBotClaims,
@@ -55,9 +63,15 @@ except ImportError:
         BASE_DIR,
         ClientIdentity,
         ensure_client_directories,
+        list_model_files,
         resolve_identity,
     )
-    from .runtime import RuntimeContext, RuntimeRegistry, cancel_runtime_tasks
+    from .runtime import (
+        DEFAULT_LAST_MODEL_ENTRY_INDEX,
+        RuntimeContext,
+        RuntimeRegistry,
+        cancel_runtime_tasks,
+    )
     from .webmode import (
         AuthenticationError,
         VerifiedTradingBotClaims,
@@ -91,6 +105,8 @@ RUNTIME_REGISTRY = RuntimeRegistry()
 CHART_SERVICE = ChartService()
 TRADING_CONFIG = trading_engine.TradingConfig()
 MODEL_OPERATION_TASKS = ("training", "evaluation", "historical_test")
+AUTONOMOUS_MODEL_TARGET_SCHEMA = "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1"
+AUTONOMOUS_MODEL_FORMAT_VERSION = 5
 
 CHART_IO_LOCK = asyncio.Lock()
 LEARNING_ARCHIVE_LOCKS: Dict[str, asyncio.Lock] = {}
@@ -109,6 +125,7 @@ FRONTEND_MODULE_FILES = frozenset({
     "geometry.js",
     "gestures.js",
     "socket.js",
+    "testing.js",
 })
 FRONTEND_CSS_CANDIDATES = (
     "frontend.css",
@@ -208,9 +225,7 @@ def _cleanup_runtime_directory(
 
     models_root = raw_models_root.resolve()
     runtime_dir = raw_runtime_root.resolve()
-    expected_runtime_parent = (
-        models_root / runtime.identity.market
-    ).resolve()
+    expected_runtime_parent = models_root
 
     if (
         runtime_dir.name != "RUNTIME"
@@ -344,28 +359,32 @@ def _learning_archive_lock(
     return lock
 
 def _active_model_filename(runtime: RuntimeContext) -> Optional[str]:
-    """Return the .pth filename associated with the currently loaded model."""
-    checkpoint = runtime.ai_checkpoint
+    """Return the model currently selected for AI chart testing, if any."""
+    testing_state = getattr(runtime, "testing_analysis", None)
+    selected = None
+    if testing_state is not None:
+        selected = getattr(testing_state, "selected_model_filename", None)
+        if not selected:
+            selected = getattr(testing_state, "selected_model", None)
+    if selected:
+        try:
+            filename = Path(str(selected)).name
+            if filename == str(selected) and filename.lower().endswith(".pth"):
+                return filename
+        except Exception:
+            pass
 
+    checkpoint = runtime.ai_checkpoint
     if not isinstance(checkpoint, dict):
         return None
 
     for field_name in ("model_path", "loaded_from", "model_filename"):
         raw_value = checkpoint.get(field_name)
-
         if raw_value is None:
             continue
-
-        filename = (
-            str(raw_value)
-            .strip()
-            .replace("\\", "/")
-            .rsplit("/", 1)[-1]
-        )
-
+        filename = str(raw_value).strip().replace("\\", "/").rsplit("/", 1)[-1]
         if filename and Path(filename).suffix.lower() == ".pth":
             return filename
-
     return None
 
 
@@ -435,70 +454,65 @@ def _verify_approved_model_metadata(
     expected_model_version_id: Optional[str] = None,
     expected_models_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Verify that metadata describes one signed, self-contained approved .pth."""
+    """Verify one approved autonomous checkpoint against its market registry record."""
     if not isinstance(model_metadata, dict):
         raise RuntimeError("The inference loader returned invalid model metadata.")
 
     _verify_checkpoint_identity(model_metadata, identity)
-
-    if str(model_metadata.get("model_status", "")).upper() != "APPROVED":
-        raise RuntimeError("Only a signed APPROVED model can be activated.")
-
     if str(model_metadata.get("market", "")).upper() != identity.market:
         raise RuntimeError("The approved model market does not match this TradingBot.")
+    if str(model_metadata.get("model_target_schema", "")).upper() != AUTONOMOUS_MODEL_TARGET_SCHEMA:
+        raise RuntimeError("The approved model does not use the autonomous action/price target schema.")
+    try:
+        format_version = int(model_metadata.get("model_format_version", -1))
+    except (TypeError, ValueError, OverflowError):
+        format_version = -1
+    if format_version != AUTONOMOUS_MODEL_FORMAT_VERSION:
+        raise RuntimeError("The approved model format is incompatible. Re-train the model.")
 
     model_version_id = str(model_metadata.get("model_version_id", "")).strip()
     if not model_version_id:
         raise RuntimeError("The approved .pth does not contain a model_version_id.")
     if expected_model_version_id is not None and model_version_id != str(expected_model_version_id):
-        raise RuntimeError("The loaded .pth is not the model version selected for approval.")
+        raise RuntimeError("The loaded .pth is not the model version selected for activation.")
 
+    version_record = model_metadata.get("version_record")
+    if not isinstance(version_record, dict):
+        raise RuntimeError("The approved .pth has no verified version-registry record.")
+    registry_status = str(
+        model_metadata.get("model_version_status") or version_record.get("status") or ""
+    ).upper()
+    if registry_status != "APPROVED":
+        raise RuntimeError("Only a registry-approved model can be activated for production inference.")
     approval = model_metadata.get("approval")
-    if not isinstance(approval, dict):
-        raise RuntimeError("The .pth does not expose its embedded approval certificate.")
-    if approval.get("approval_signature_verified") is not True:
-        raise RuntimeError("The embedded approval signature has not been verified.")
-    if str(approval.get("evaluated_split", "")).lower() != "test":
-        raise RuntimeError("The embedded approval is not based on the independent test split.")
-    evaluation_hash = str(approval.get("evaluation_sha256", "")).lower()
-    if len(evaluation_hash) != 64 or any(ch not in "0123456789abcdef" for ch in evaluation_hash):
-        raise RuntimeError("The embedded evaluation report hash is missing or invalid.")
-    if not str(approval.get("evaluation_version_id", "")).strip():
-        raise RuntimeError("The embedded approval certificate has no evaluation identifier.")
+    if not isinstance(approval, dict) or str(approval.get("status", "")).upper() != "APPROVED":
+        raise RuntimeError("The checkpoint does not contain an APPROVED certificate.")
 
     if expected_models_root is not None:
         models_root = Path(expected_models_root).expanduser().resolve()
     else:
-        paths = ensure_client_directories(identity)
-        models_root = Path(paths.models_root).expanduser().resolve()
+        models_root = Path(ensure_client_directories(identity).models_root).expanduser().resolve()
 
     raw_model_path = model_metadata.get("model_path") or model_metadata.get("loaded_from")
     if not raw_model_path:
         raise RuntimeError("The approved model metadata has no .pth path.")
-
     raw_path = Path(str(raw_model_path)).expanduser()
     if raw_path.is_symlink():
         raise RuntimeError("Symbolic-link model paths are not accepted for production inference.")
     model_path = raw_path.resolve()
-
     if model_path.parent != models_root or model_path.suffix.lower() != ".pth":
-        raise RuntimeError(
-            "The approved model must be a .pth file directly inside MODELS."
-        )
+        raise RuntimeError("The approved model must be a .pth file directly inside MODELS/<MARKET>.")
     if not model_path.is_file():
         raise FileNotFoundError(f"Approved model file is missing: {model_path}")
-
-    expected_file_hash = str(model_metadata.get("model_file_sha256", "")).lower()
-    if len(expected_file_hash) != 64 or any(ch not in "0123456789abcdef" for ch in expected_file_hash):
-        raise RuntimeError("The inference loader did not provide a valid .pth SHA-256 digest.")
 
     digest = hashlib.sha256()
     with model_path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     actual_file_hash = digest.hexdigest()
-    if actual_file_hash != expected_file_hash:
-        raise RuntimeError("The approved .pth file changed after inference verification.")
+    expected_file_hash = str(version_record.get("artifact_sha256", "")).lower()
+    if len(expected_file_hash) != 64 or actual_file_hash != expected_file_hash:
+        raise RuntimeError("The approved .pth file does not match its immutable version-registry digest.")
 
     feature_names = model_metadata.get("feature_names")
     if not isinstance(feature_names, (list, tuple)) or not feature_names:
@@ -518,6 +532,80 @@ def _verify_approved_model_metadata(
         "feature_names": normalized_features,
         "feature_schema_hash": expected_schema_hash,
         "approval": copy.deepcopy(approval),
+        "version_record": copy.deepcopy(version_record),
+    }
+
+
+def _verify_testing_model_metadata(
+    model_metadata: Dict[str, Any],
+    identity: ClientIdentity,
+    *,
+    expected_model_filename: str,
+) -> Dict[str, Any]:
+    """Verify an exact market-scoped autonomous model for offline chart testing."""
+    if not isinstance(model_metadata, dict):
+        raise RuntimeError("The inference loader returned invalid testing model metadata.")
+    _verify_checkpoint_identity(model_metadata, identity)
+
+    if str(model_metadata.get("market", "")).upper() != identity.market:
+        raise RuntimeError("The selected testing model belongs to another MARKET.")
+    if str(model_metadata.get("model_target_schema", "")).upper() != AUTONOMOUS_MODEL_TARGET_SCHEMA:
+        raise RuntimeError("The selected model does not use the autonomous action/price target schema.")
+    try:
+        format_version = int(model_metadata.get("model_format_version", -1))
+    except (TypeError, ValueError, OverflowError):
+        format_version = -1
+    if format_version != AUTONOMOUS_MODEL_FORMAT_VERSION:
+        raise RuntimeError("The selected model has an incompatible format version.")
+
+    filename = str(model_metadata.get("model_filename", "")).strip()
+    if filename != expected_model_filename:
+        raise RuntimeError("The inference loader returned a different model than the one selected in TESTING.")
+
+    paths = ensure_client_directories(identity)
+    models_root = Path(paths.models_root).expanduser().resolve()
+    raw_model_path = model_metadata.get("loaded_from") or model_metadata.get("model_path")
+    if not raw_model_path:
+        raise RuntimeError("The selected model metadata does not contain its checkpoint path.")
+    raw_path = Path(str(raw_model_path)).expanduser()
+    if raw_path.is_symlink():
+        raise RuntimeError("Symbolic-link model files are not accepted for historical TESTING.")
+    model_path = raw_path.resolve()
+    if model_path.parent != models_root or model_path.name != expected_model_filename or model_path.suffix.lower() != ".pth":
+        raise RuntimeError("The selected .pth must be a direct child of MODELS/<MARKET>.")
+    if not model_path.is_file():
+        raise FileNotFoundError(f"Selected model file does not exist: {model_path}")
+
+    digest = hashlib.sha256()
+    with model_path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    actual_hash = digest.hexdigest()
+    version_record = model_metadata.get("version_record")
+    if isinstance(version_record, dict):
+        registered_hash = str(version_record.get("artifact_sha256", "")).lower()
+        if registered_hash and registered_hash != actual_hash:
+            raise RuntimeError("The selected .pth does not match its registered artifact digest.")
+        registered_identity = version_record.get("identity")
+        if isinstance(registered_identity, dict) and registered_identity != identity.as_dict():
+            raise RuntimeError("The selected model registry record belongs to another TradingBot identity.")
+
+    feature_names = model_metadata.get("feature_names")
+    if not isinstance(feature_names, (list, tuple)) or not feature_names:
+        raise RuntimeError("The selected model has no feature-name contract.")
+    normalized_features = [str(value).strip() for value in feature_names]
+    if any(not value for value in normalized_features) or len(set(normalized_features)) != len(normalized_features):
+        raise RuntimeError("The selected model feature order is invalid.")
+    feature_hash = hashlib.sha256("\n".join(normalized_features).encode("utf-8")).hexdigest()
+    if str(model_metadata.get("feature_schema_hash", "")).lower() != feature_hash:
+        raise RuntimeError("The selected model feature schema hash is invalid.")
+
+    return {
+        "model_version_id": str(model_metadata.get("model_version_id") or ""),
+        "model_path": model_path,
+        "model_file_sha256": actual_hash,
+        "feature_names": normalized_features,
+        "feature_schema_hash": feature_hash,
     }
 
 
@@ -588,11 +676,8 @@ def load_ai_runtime(
             expected_model_version_id=model_version_id,
         )
 
-        if str(model_metadata.get("model_target_schema", "")).upper() not in {
-            "TP_BEFORE_SL_BINARY",
-            "TP_BEFORE_SL",
-        }:
-            raise RuntimeError("The approved model does not use the TP-before-SL binary target.")
+        if str(model_metadata.get("model_target_schema", "")).upper() != AUTONOMOUS_MODEL_TARGET_SCHEMA:
+            raise RuntimeError("The approved model does not use the autonomous action/price target schema.")
 
         market_candles = ai.load_all_market_candles(
             runtime.market,
@@ -624,7 +709,7 @@ def load_ai_runtime(
 
         model_info = {
             **runtime.identity.as_dict(),
-            "model_status": model_metadata.get("model_status"),
+            "model_status": model_metadata.get("model_version_status") or (model_metadata.get("version_record") or {}).get("status"),
             "model_version_id": model_metadata.get("model_version_id"),
             "dataset_version_id": model_metadata.get("dataset_version_id"),
             "scaler_version_id": model_metadata.get("scaler_version_id"),
@@ -830,6 +915,9 @@ def startup_snapshot(runtime: RuntimeContext) -> Dict[str, Any]:
         "training_progress": runtime.training_progress,
         "training_stage": runtime.training_stage,
         "training_message": runtime.training_message,
+        "update_data_status": runtime.update_data_status,
+        "update_data_result": copy.deepcopy(runtime.update_data_result),
+        "update_data_request_id": runtime.update_data_request_id,
         "mt5_connected": CHART_SERVICE.mt5_connected,
         "symbol": runtime.market,
         "timeframe": runtime.active_timeframe,
@@ -847,106 +935,276 @@ def startup_snapshot(runtime: RuntimeContext) -> Dict[str, Any]:
     }
 
 
+def _load_testing_models(runtime: RuntimeContext) -> List[str]:
+    """Return the natural-sorted model filenames available for this MARKET."""
+    try:
+        return [path.name for path in list_model_files(runtime.identity)]
+    except Exception as error:
+        LOGGER.warning("Could not list models for %s: %s", runtime.key, error)
+        return []
+
+
+def _safe_model_filename(runtime: RuntimeContext, value: Any) -> str:
+    """Resolve a user-supplied filename against the current MARKET model list."""
+    raw = str(value or "").strip()
+    if not raw or Path(raw).name != raw or "/" in raw or "\\" in raw:
+        raise ValueError("Select a valid .pth model filename, not a filesystem path.")
+    if Path(raw).suffix.lower() != ".pth":
+        raise ValueError("The selected model must have a .pth extension.")
+    available = _load_testing_models(runtime)
+    match = next((name for name in available if name == raw), None)
+    if match is None:
+        raise ValueError(f"Model {raw!r} is not available in MODELS/{runtime.market}/.")
+    return match
+
+
+def _build_ai_result_summary(
+    runtime: RuntimeContext,
+    *,
+    trades_override: Optional[Sequence[Dict[str, Any]]] = None,
+    allow_cached_results: bool = True,
+) -> Dict[str, Any]:
+    """Build result-bar values from one selected model/run using realized R multiples."""
+    state = runtime.testing_analysis
+    if trades_override is not None:
+        trades = copy.deepcopy(list(trades_override))
+    else:
+        trades = copy.deepcopy(state.current_trades)
+        if not trades and allow_cached_results and isinstance(state.results, dict):
+            cached_model = state.results.get("model_filename")
+            cached_run_id = state.results.get("run_id")
+            cache_matches = (
+                cached_model == state.selected_model_filename
+                and (state.run_id is None or cached_run_id == state.run_id)
+            )
+            if cache_matches:
+                stored = state.results.get("trades")
+                if isinstance(stored, list):
+                    trades = copy.deepcopy(stored)
+
+    balance = float(STARTING_BALANCE)
+    peak = balance
+    max_drawdown = 0.0
+    gross_profit = 0.0
+    gross_loss = 0.0
+    wins = losses = breakeven = ambiguous = opened = 0
+    expectancy_values: List[float] = []
+    summaries: List[Dict[str, Any]] = []
+    risk_fraction = MANUAL_RISK_PERCENT / 100.0
+
+    for trade in trades:
+        if not isinstance(trade, dict):
+            continue
+        item = copy.deepcopy(trade)
+        status = str(item.get("status", item.get("result", "OPEN"))).strip().upper()
+        result = str(item.get("result", status)).strip().upper()
+        realized_r = item.get("realized_r")
+        try:
+            realized_r_value = float(realized_r) if realized_r is not None else None
+        except (TypeError, ValueError, OverflowError):
+            realized_r_value = None
+        if realized_r_value is not None and not math.isfinite(realized_r_value):
+            realized_r_value = None
+
+        pnl = 0.0
+        if status in {"OPEN", "ACTIVE"} or result == "OPEN":
+            opened += 1
+        elif result == "AMBIGUOUS" or str(item.get("actual_outcome", "")).upper() == "AMBIGUOUS":
+            ambiguous += 1
+        elif realized_r_value is None:
+            if result in {"BREAKEVEN", "BE"}:
+                breakeven += 1
+            else:
+                ambiguous += 1
+        else:
+            risk_amount = max(balance, 0.0) * risk_fraction
+            pnl = risk_amount * realized_r_value
+            balance += pnl
+            expectancy_values.append(realized_r_value)
+            if realized_r_value > 1e-12:
+                wins += 1
+                gross_profit += pnl
+            elif realized_r_value < -1e-12:
+                losses += 1
+                gross_loss += abs(pnl)
+            else:
+                breakeven += 1
+            peak = max(peak, balance)
+            if peak > 0:
+                max_drawdown = max(max_drawdown, (peak - balance) / peak * 100.0)
+
+        item["pnl"] = pnl
+        summaries.append(item)
+
+    resolved = wins + losses + breakeven
+    profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else (None if gross_profit <= 0 else None)
+    expectancy_r = (sum(expectancy_values) / len(expectancy_values)) if expectancy_values else 0.0
+    total_return = ((balance - STARTING_BALANCE) / STARTING_BALANCE * 100.0) if STARTING_BALANCE else 0.0
+    return {
+        "symbol": runtime.market,
+        "timeframe": runtime.active_timeframe,
+        "model_filename": state.selected_model_filename,
+        "model_version": state.model_version,
+        "run_id": state.run_id,
+        "starting_balance": STARTING_BALANCE,
+        "final_balance": balance,
+        "total_return": total_return,
+        "trades": summaries,
+        "winning_trades": wins,
+        "losing_trades": losses,
+        "breakeven_trades": breakeven,
+        "ambiguous_trades": ambiguous,
+        "open_trades": opened,
+        "invalid_trades": 0,
+        "winning_percentage": (wins / resolved * 100.0) if resolved else 0.0,
+        "losing_percentage": (losses / resolved * 100.0) if resolved else 0.0,
+        "profit_factor": profit_factor,
+        "expectancy_r": expectancy_r,
+        "maximum_drawdown_percent": max_drawdown,
+        "prediction_count": state.prediction_count,
+        "processed_candles": state.processed_candles,
+        "total_candles": state.total_candles,
+        "assumptions": {
+            "risk_percent_per_trade": MANUAL_RISK_PERCENT,
+            "pnl_basis": "fixed_fractional_risk_from_realized_R",
+            "execution_costs_included": False,
+            "entry_fill_assumption": "MODEL_PREDICTED_ENTRY_AT_DECISION_TIME",
+        },
+    }
+
+
 def snapshot(runtime: RuntimeContext) -> Dict[str, Any]:
-    """Build the legacy-compatible frontend snapshot for one TradingBot."""
+    """Build the frontend snapshot while keeping MANUAL and AI data independent."""
     session = runtime.current_session
     candles = runtime.get_chart_data()
     visible = candles[:session.current_index + 1]
     manual = runtime.manual_analysis
- 
-    # Separate operation status from the last completed manual results.
-    use_manual_state = manual.analysis_phase != "idle"
+    testing = runtime.testing_analysis
 
-    has_saved_manual_results = (
-        manual.results_source == "manual"
-        and isinstance(manual.results, dict)
-        and bool(manual.results)
-    )
+    manual_results = copy.deepcopy(manual.results) if isinstance(manual.results, dict) else {}
+    testing_results = copy.deepcopy(testing.results) if isinstance(testing.results, dict) else {}
+    display_source = str(getattr(runtime, "trade_display_source", "ai")).lower()
+    if display_source not in {"manual", "ai"}:
+        display_source = "ai"
 
-    preserve_manual_results = (
-        has_saved_manual_results
-        and runtime.results_source in {
-            "model_training",
-            "model_evaluation",
-        }
-    )
+    testing_is_running = str(testing.analysis_status).lower() == "running"
+    manual_is_active = str(manual.analysis_status).lower() in {"manual_analysis", "running"}
+    if testing_is_running:
+        analysis_status = testing.analysis_status
+        analysis_started = testing.analysis_started
+        analysis_completed = testing.analysis_completed
+        analysis_phase = testing.analysis_phase
+        manual_progress = 0
+    elif manual.analysis_phase != "idle" and manual.analysis_started:
+        analysis_status = manual.analysis_status
+        analysis_started = manual.analysis_started
+        analysis_completed = manual.analysis_completed
+        analysis_phase = manual.analysis_phase
+        manual_progress = manual.progress
+    else:
+        analysis_status = session.analysis_status
+        analysis_started = session.analysis_started
+        analysis_completed = session.analysis_completed
+        analysis_phase = session.analysis_phase
+        manual_progress = manual.progress if manual_is_active else 0
 
-    # Active operation status.
-    analysis_status = (
-        manual.analysis_status
-        if use_manual_state
-        else session.analysis_status
-    )
-
-    analysis_started = (
-        manual.analysis_started
-        if use_manual_state
-        else session.analysis_started
-    )
-
-    analysis_completed = (
-        manual.analysis_completed
-        if use_manual_state
-        else session.analysis_completed
-    )
-
-    analysis_phase = (
-        manual.analysis_phase
-        if use_manual_state
-        else session.analysis_phase
-    )
-
-    manual_progress = manual.progress if use_manual_state else 0
-
-    # Preserve manual result summaries during training and evaluation.
-    results_source = (
-        "manual"
-        if preserve_manual_results
-        else (
-            manual.results_source
-            if use_manual_state
-            else runtime.results_source
-        )
-    )
-
-    manual_results = (
-        copy.deepcopy(manual.results)
-        if use_manual_state or preserve_manual_results
-        else {}
-    )
-
-
-    # Load MANUAL SETUP trades
     learning_trades: List[Dict[str, Any]] = []
-
     try:
-        learning_trades = setup_storage.get_trading_setups(
-            runtime.identity
-        )
+        learning_trades = setup_storage.get_trading_setups(runtime.identity)
     except Exception as error:
-        LOGGER.warning(
-            "Could not load manual setups for %s: %s",
-            runtime.key,
-            error,
-        )
+        LOGGER.warning("Could not load manual setups for %s: %s", runtime.key, error)
 
-    # Load AI SETUP trades for the currently loaded model
+    testing_models = _load_testing_models(runtime)
     active_model_filename = _active_model_filename(runtime)
     ai_trades: List[Dict[str, Any]] = []
 
     if active_model_filename is not None:
-        try:
-            ai_trades = setup_storage.load_ai_setups(
-                runtime.identity,
-                active_model_filename,
+        current_model_trades = []
+        for trade in testing.current_trades:
+            if not isinstance(trade, dict):
+                continue
+            trade_model = str(
+                trade.get("model_filename")
+                or (trade.get("setup_snapshot") or {}).get("model_filename", "")
+            ).strip()
+            if trade_model and trade_model != active_model_filename:
+                continue
+            if testing.run_id and trade.get("run_id") not in {None, testing.run_id}:
+                continue
+            current_model_trades.append(copy.deepcopy(trade))
+
+        if current_model_trades:
+            ai_trades = current_model_trades
+        else:
+            cached_result_matches = (
+                testing_results.get("model_filename") == active_model_filename
+                and testing_results.get("run_id") == testing.run_id
             )
-        except Exception as error:
-            LOGGER.warning(
-                "Could not load AI setups for %s / %s: %s",
-                runtime.key,
-                active_model_filename,
-                error,
+            active_run_matches = (
+                testing_is_running
+                and testing.selected_model_filename == active_model_filename
             )
+            effective_run_id = testing.run_id if (cached_result_matches or active_run_matches) else None
+            try:
+                ai_trades = setup_storage.load_ai_setups(
+                    runtime.identity,
+                    active_model_filename,
+                    run_id=effective_run_id,
+                )
+            except Exception as error:
+                LOGGER.warning("Could not load AI setups for %s / %s: %s", runtime.key, active_model_filename, error)
+
+    cached_result_matches = (
+        bool(active_model_filename)
+        and testing_results.get("model_filename") == active_model_filename
+        and testing_results.get("run_id") == testing.run_id
+    )
+    if not ai_trades and cached_result_matches and not testing_is_running:
+        cached_trades = testing_results.get("trades")
+        if isinstance(cached_trades, list):
+            ai_trades = copy.deepcopy(cached_trades)
+
+    ai_results = _build_ai_result_summary(
+        runtime,
+        trades_override=ai_trades,
+        allow_cached_results=False,
+    )
+    cached_result_matches = (
+        bool(active_model_filename)
+        and testing_results.get("model_filename") == active_model_filename
+        and testing_results.get("run_id") == testing.run_id
+    )
+    if cached_result_matches and not testing_is_running:
+        ai_results.update(copy.deepcopy(testing_results))
+    ai_results["trades"] = copy.deepcopy(ai_trades)
+
+    if display_source == "manual":
+        selected_results = manual_results
+        results_source = "manual"
+        selected_trades = copy.deepcopy(manual_results.get("trades", [])) if manual_results else []
+        selected_starting_balance = manual_results.get("starting_balance", STARTING_BALANCE)
+        selected_final_balance = manual_results.get("final_balance", STARTING_BALANCE)
+        selected_blocked_trades = session.blocked_trades
+    else:
+        selected_results = ai_results
+        results_source = "testing"
+        selected_trades = copy.deepcopy(ai_results.get("trades", ai_trades))
+        selected_starting_balance = ai_results.get("starting_balance", STARTING_BALANCE)
+        selected_final_balance = ai_results.get("final_balance", STARTING_BALANCE)
+        selected_blocked_trades = 0
+
+    try:
+        selected_final_balance_value = float(selected_final_balance)
+    except (TypeError, ValueError, OverflowError):
+        selected_final_balance_value = float(STARTING_BALANCE)
+    try:
+        selected_starting_balance_value = float(selected_starting_balance)
+    except (TypeError, ValueError, OverflowError):
+        selected_starting_balance_value = float(STARTING_BALANCE)
+    total_return = (
+        ((selected_final_balance_value - selected_starting_balance_value) / selected_starting_balance_value) * 100.0
+        if selected_starting_balance_value else 0.0
+    )
 
     decision = {
         "action": "WAIT",
@@ -954,7 +1212,22 @@ def snapshot(runtime: RuntimeContext) -> Dict[str, Any]:
         "levels": session.major_levels,
         "model_available": session.model_available,
     }
-    if visible:
+    if testing_is_running:
+        last_signal = session.last_model_signal if isinstance(session.last_model_signal, dict) else None
+        if last_signal is not None:
+            decision = {
+                **copy.deepcopy(last_signal),
+                "levels": session.major_levels,
+                "model_available": session.model_available,
+            }
+        else:
+            decision = {
+                "action": "WAIT",
+                "reason": "AI historical replay is processing the chart.",
+                "levels": session.major_levels,
+                "model_available": session.model_available,
+            }
+    elif visible:
         try:
             decision = _evaluate_strategy_cached(runtime, visible)
         except Exception as error:
@@ -965,6 +1238,7 @@ def snapshot(runtime: RuntimeContext) -> Dict[str, Any]:
                 "model_available": session.model_available,
             }
 
+    testing_payload = testing.as_dict()
     common = {
         "symbol": runtime.market,
         "timeframe": runtime.active_timeframe,
@@ -975,9 +1249,14 @@ def snapshot(runtime: RuntimeContext) -> Dict[str, Any]:
         "analysis_completed": analysis_completed,
         "analysis_phase": analysis_phase,
         "manual_analysis_progress": manual_progress,
+        "testing_analysis_progress": testing.progress,
+        "testing_progress": testing.progress,
         "training_progress": runtime.training_progress,
         "training_stage": runtime.training_stage,
         "training_message": runtime.training_message,
+        "update_data_status": runtime.update_data_status,
+        "update_data_result": copy.deepcopy(runtime.update_data_result),
+        "update_data_request_id": runtime.update_data_request_id,
         "model_available": session.model_available,
         "model_info": session.model_info,
         "last_training_info": session.last_training_info,
@@ -986,20 +1265,35 @@ def snapshot(runtime: RuntimeContext) -> Dict[str, Any]:
         "active_model_version": runtime.ai_model_version,
         "model_status": runtime.ai_status,
         "pending_setup": runtime.get_pending_setup(),
-
         "learning_trades": learning_trades,
         "manual_trades": learning_trades,
-
         "ai_trades": ai_trades,
+        "available_models": testing_models,
+        "testing_models": testing_models,
         "active_model_filename": active_model_filename,
-
+        "selected_model_filename": testing.selected_model_filename,
+        "trade_display_source": display_source,
         "results_source": results_source,
+        **testing_payload,
         "manual_analysis_results": manual_results,
-        "startup_stage": manual.startup_stage if use_manual_state else runtime.startup_stage,
-        "startup_progress": manual.startup_progress if use_manual_state else runtime.startup_progress,
-        "startup_message": manual.startup_message if use_manual_state else runtime.startup_message,
-        "running": session.running,
+        "testing_analysis_results": ai_results,
+        "ai_analysis_results": ai_results,
+        "startup_stage": (
+            testing.message if testing_is_running else
+            manual.startup_stage if manual_is_active else runtime.startup_stage
+        ),
+        "startup_progress": (
+            testing.progress if testing_is_running else
+            manual.startup_progress if manual_is_active else runtime.startup_progress
+        ),
+        "startup_message": (
+            testing.message if testing_is_running else
+            manual.startup_message if manual_is_active else runtime.startup_message
+        ),
+        "running": bool(session.running or testing_is_running),
         "trading_enabled": session.trading_enabled,
+        "blocked_trades": selected_blocked_trades,
+        "invalid_trades": selected_results.get("invalid_trades", 0) if isinstance(selected_results, dict) else 0,
     }
 
     if not visible:
@@ -1010,27 +1304,27 @@ def snapshot(runtime: RuntimeContext) -> Dict[str, Any]:
             "candles_loaded": len(candles),
             "strategy": decision,
             "levels": decision.get("levels", []),
-            "trade": session.open_trade,
-            "trades": session.trade_history,
-            "balance": session.balance,
-            "equity": session.balance,
-            "starting_balance": STARTING_BALANCE,
-            "final_balance": session.balance,
-            "blocked_trades": session.blocked_trades,
+            "trade": trading_engine.get_active_ai_trade(runtime) if display_source == "ai" else session.open_trade,
+            "trades": selected_trades,
+            "balance": selected_final_balance_value,
+            "equity": selected_final_balance_value,
+            "starting_balance": selected_starting_balance_value,
+            "final_balance": selected_final_balance_value,
+            "total_return": total_return,
             "last_model_signal": session.last_model_signal,
         }
 
     current = visible[-1]
-    total_return = (
-        ((session.balance - STARTING_BALANCE) / STARTING_BALANCE) * 100.0
-        if STARTING_BALANCE
-        else 0.0
+    selected_trade = (
+        trading_engine.get_active_ai_trade(runtime)
+        if display_source == "ai"
+        else session.open_trade
     )
-
     return {
         **common,
         "ready": True,
         "loading": False,
+        "candles_loaded": len(candles),
         "current_time": current.get("time"),
         "current_price": current.get("close"),
         "h1": candles,
@@ -1040,14 +1334,13 @@ def snapshot(runtime: RuntimeContext) -> Dict[str, Any]:
         ],
         "levels": decision.get("levels", []),
         "strategy": decision,
-        "trade": session.open_trade,
-        "trades": session.trade_history,
-        "balance": session.balance,
-        "equity": session.balance,
-        "starting_balance": STARTING_BALANCE,
-        "final_balance": session.balance,
+        "trade": selected_trade,
+        "trades": selected_trades,
+        "balance": selected_final_balance_value,
+        "equity": selected_final_balance_value,
+        "starting_balance": selected_starting_balance_value,
+        "final_balance": selected_final_balance_value,
         "total_return": total_return,
-        "blocked_trades": session.blocked_trades,
         "last_model_signal": session.last_model_signal,
     }
 
@@ -1668,15 +1961,15 @@ async def training_loop(runtime: RuntimeContext) -> None:
         expected_models_root = Path(model_paths.models_root).expanduser().resolve()
         if candidate_path.parent != expected_models_root or candidate_path.suffix.lower() != ".pth":
             raise RuntimeError(
-                "The final candidate must be a .pth file directly inside MODELS."
+                "The final candidate must be a .pth file directly inside MODELS/<MARKET>."
             )
         if not candidate_path.is_file():
             raise FileNotFoundError(f"The final candidate .pth does not exist: {candidate_path}")
 
         if not isinstance(training_section, dict) or str(
             training_section.get("model_target_schema", "")
-        ).upper() != "TP_BEFORE_SL_BINARY":
-            raise RuntimeError("The training result does not use the TP-before-SL binary objective.")
+        ).upper() != AUTONOMOUS_MODEL_TARGET_SCHEMA:
+            raise RuntimeError("The training result does not use the autonomous action/price target schema.")
 
         session.last_training_info = copy.deepcopy(result)
         session.running = False
@@ -1809,104 +2102,245 @@ async def evaluation_loop(
         await broadcast_snapshot(runtime)
 
 
-async def testing_loop(runtime: RuntimeContext) -> None:
-    """Replay the active chart candle by candle using the existing TradingBot flow."""
-    session = runtime.current_session
-    session.reset(STARTING_BALANCE)
-    session.running = True
-    session.analysis_status = "testing"
-    session.analysis_phase = "paper_replay"
-    session.analysis_started = True
-    session.analysis_completed = False
-    runtime.results_source = "testing"
-    runtime.manual_analysis.reset()
+def _resolve_testing_model_filename(runtime: RuntimeContext, requested: Any = None) -> str:
+    """Resolve one selected model file from the active market's MODELS directory."""
+    selected = requested
+    if selected is None:
+        state = runtime.testing_analysis
+        selected = getattr(state, "selected_model_filename", None) or getattr(state, "selected_model", None)
+    return _safe_model_filename(runtime, selected)
 
-    loaded = await asyncio.to_thread(load_ai_runtime, runtime)
-    if not loaded:
-        session.running = False
-        session.analysis_status = "error"
-        session.analysis_phase = "paper_replay_error"
-        session.analysis_completed = False
-        runtime.set_startup_progress(
-            "Testing unavailable",
-            100,
-            runtime.ai_error or f"No approved TP-before-SL model exists for {runtime.market}.",
-        )
-        await broadcast_snapshot(runtime)
-        return
 
-    candles = runtime.get_chart_data()
-    if len(candles) < 2:
-        session.running = False
-        session.analysis_status = "error"
-        session.analysis_phase = "paper_replay_error"
-        session.analysis_completed = False
-        runtime.set_startup_progress(
-            "Testing unavailable",
-            100,
-            "At least two chart candles are required for paper replay.",
-        )
-        await broadcast_snapshot(runtime)
-        return
+def _load_testing_model(runtime: RuntimeContext, model_filename: str) -> Tuple[Any, Any, Dict[str, Any], Dict[str, Any]]:
+    """Load one exact model for offline testing without requiring approval."""
+    if ai is None or not callable(getattr(ai, "load_model", None)):
+        raise AIIntegrationPending("ai.py does not expose load_model().")
 
-    total = max(1, len(candles) - 1)
-    last_reported = -1
-    last_trade_count = 0
-    runtime.set_startup_progress(
-        "Paper replay",
-        70,
-        f"Starting candle-by-candle replay for {runtime.market} {runtime.active_timeframe}...",
-    )
-    await broadcast_snapshot(runtime)
-
+    filename = _safe_model_filename(runtime, model_filename)
     try:
-        while session.current_index < len(candles) - 1:
+        parameters = inspect.signature(ai.load_model).parameters
+    except (TypeError, ValueError) as error:
+        raise AIIntegrationPending("Cannot inspect ai.load_model() signature.") from error
+    if "model_filename" not in parameters or "require_approved" not in parameters:
+        raise AIIntegrationPending("ai.load_model() must support exact model_filename and require_approved selection.")
+
+    model, scaler, metadata = ai.load_model(
+        runtime.market,
+        identity=runtime.identity,
+        model_filename=filename,
+        require_approved=False,
+    )
+    verified = _verify_testing_model_metadata(
+        metadata,
+        runtime.identity,
+        expected_model_filename=filename,
+    )
+    if model is None or scaler is None:
+        raise RuntimeError("The selected .pth did not restore both the model and its embedded scaler.")
+    return model, scaler, metadata, verified
+
+
+def _attach_testing_run_id(runtime: RuntimeContext, model_filename: str, run_id: str) -> None:
+    """Attach the active run identifier to newly created or updated AI archive records."""
+    state = runtime.testing_analysis
+    archive_builder = getattr(trading_engine, "_build_setup_archive_record", None)
+    for trade in list(state.current_trades):
+        if not isinstance(trade, dict):
+            continue
+        setup_snapshot = trade.get("setup_snapshot")
+        already_tagged = trade.get("run_id") == run_id and (
+            not isinstance(setup_snapshot, dict) or setup_snapshot.get("run_id") == run_id
+        )
+        if already_tagged:
+            continue
+        trade["run_id"] = run_id
+        if isinstance(setup_snapshot, dict):
+            setup_snapshot["run_id"] = run_id
+        if not callable(archive_builder):
+            continue
+        record = archive_builder(trade)
+        record["run_id"] = run_id
+        saved = setup_storage.save_ai_setup(
+            runtime.identity,
+            model_filename,
+            record,
+            run_id=run_id,
+        )
+        if isinstance(saved, dict) and saved.get("id") is not None:
+            trade["id"] = int(saved["id"])
+            if isinstance(setup_snapshot, dict):
+                setup_snapshot["id"] = int(saved["id"])
+
+
+def _build_testing_results(runtime: RuntimeContext) -> Dict[str, Any]:
+    """Build independent AI result-bar metrics from the current replay trades."""
+    return _build_ai_result_summary(runtime)
+
+
+async def testing_loop(runtime: RuntimeContext, model_filename: Optional[str] = None) -> None:
+    """Run the selected autonomous model over the loaded chart one candle at a time."""
+    session = runtime.current_session
+    state = runtime.testing_analysis
+    previous_trading_enabled = session.trading_enabled
+    try:
+        selected_filename = _resolve_testing_model_filename(runtime, model_filename)
+        runtime.select_testing_model(selected_filename)
+        if ai is None:
+            raise AIIntegrationPending("The ai.py module could not be imported.")
+
+        model, scaler, metadata, verified = await asyncio.to_thread(
+            _load_testing_model,
+            runtime,
+            selected_filename,
+        )
+        if not callable(getattr(ai, "load_all_market_candles", None)):
+            raise AIIntegrationPending("ai.py does not expose load_all_market_candles().")
+        market_candles = await asyncio.to_thread(
+            ai.load_all_market_candles,
+            runtime.market,
+            identity=runtime.identity,
+        )
+        if not isinstance(market_candles, dict) or not any(market_candles.values()):
+            raise RuntimeError(f"No historical market candles are available for {runtime.market}.")
+
+        candles = runtime.get_chart_data()
+        if len(candles) < 2:
+            await _load_runtime_chart(runtime)
+            candles = runtime.get_chart_data()
+        if len(candles) < 2:
+            raise RuntimeError("At least two chart candles are required for autonomous TESTING.")
+
+        model_version_id = str(metadata.get("model_version_id") or "").strip() or None
+        model_version_status = str(
+            metadata.get("model_version_status")
+            or (metadata.get("version_record") or {}).get("status", "DRAFT")
+        ).upper()
+        checkpoint = copy.deepcopy(metadata)
+        checkpoint["model_path"] = str(verified["model_path"])
+        checkpoint["model_filename"] = selected_filename
+        checkpoint["model_file_sha256"] = verified["model_file_sha256"]
+        checkpoint["model_version_status"] = model_version_status
+        runtime.set_ai_artifacts(
+            model,
+            scaler,
+            checkpoint,
+            market_candles,
+            model_version=model_version_id,
+            scaler_version=metadata.get("scaler_version_id"),
+            dataset_version=metadata.get("dataset_version_id"),
+        )
+
+        run_id = uuid.uuid4().hex
+        runtime.start_testing_analysis(
+            len(candles),
+            model_filename=selected_filename,
+            model_version=model_version_id,
+            run_id=run_id,
+        )
+        session.current_index = 0
+        session.last_model_entry_index = DEFAULT_LAST_MODEL_ENTRY_INDEX
+        session.cached_strategy_levels = []
+        session.last_level_calculation_index = -1
+        session.running = True
+        session.analysis_status = "testing"
+        session.analysis_phase = "autonomous_backtest"
+        session.analysis_started = True
+        session.analysis_completed = False
+        session.trading_enabled = True
+        runtime.results_source = "testing"
+        runtime.set_startup_progress(
+            "AI Testing",
+            0,
+            f"Starting {selected_filename} on {runtime.market}...",
+        )
+        await broadcast_snapshot(runtime)
+
+        last_reported_progress = -1
+        last_saved_trade_count = 0
+        total = len(candles)
+        while session.current_index < total - 1:
             await asyncio.to_thread(
                 trading_engine.step_testing,
                 runtime,
                 ai_api=ai,
                 config=TRADING_CONFIG,
+                model_filename=selected_filename,
+                model_version_id=model_version_id,
+                require_approved=False,
             )
-            progress = int(session.current_index / total * 100)
-            trade_count = len(session.trade_history)
-            if progress != last_reported or trade_count != last_trade_count:
-                runtime.set_startup_progress(
-                    "Paper replay",
-                    70 + int(progress * 0.30),
-                    f"Replayed {session.current_index:,}/{total:,} candles | {progress}% | Trades: {trade_count}",
-                )
-                last_reported = progress
-                last_trade_count = trade_count
-                await broadcast_snapshot(runtime)
+            progress = runtime.update_testing_progress(
+                session.current_index,
+                total,
+                message=f"Processing chart: {session.current_index + 1:,}/{total:,} candles",
+            )
+            await asyncio.to_thread(
+                _attach_testing_run_id,
+                runtime,
+                selected_filename,
+                run_id,
+            )
 
-            if session.current_index % 50 == 0:
+            trade_count = len(state.current_trades)
+            if progress != last_reported_progress or trade_count != last_saved_trade_count:
+                runtime.set_startup_progress(
+                    "AI Testing",
+                    progress,
+                    f"{selected_filename}: {progress}% | Trades: {trade_count}",
+                )
+                await broadcast_snapshot(runtime)
+                last_reported_progress = progress
+                last_saved_trade_count = trade_count
+
+            if session.current_index % 25 == 0:
                 await asyncio.sleep(0)
 
+        results = _build_testing_results(runtime)
+        results["model_filename"] = selected_filename
+        results["model_version_id"] = model_version_id
+        results["model_file_sha256"] = verified["model_file_sha256"]
+        results["model_target_schema"] = AUTONOMOUS_MODEL_TARGET_SCHEMA
+        results["model_format_version"] = AUTONOMOUS_MODEL_FORMAT_VERSION
+        results["run_id"] = run_id
+        results["testing_mode"] = "AUTONOMOUS_CHART_CANDLE_REPLAY"
+        results["future_candles_used_for_decisions"] = False
+        runtime.complete_testing_analysis(results)
         session.running = False
         session.analysis_status = "completed"
-        session.analysis_phase = "paper_replay_completed"
+        session.analysis_phase = "autonomous_backtest_completed"
+        session.analysis_started = True
         session.analysis_completed = True
         runtime.set_startup_progress(
-            "Paper replay complete",
+            "AI Testing complete",
             100,
-            f"Candle-by-candle replay completed for {runtime.market} {runtime.active_timeframe}.",
+            f"{selected_filename} completed {total:,} chart candles and generated {len(state.current_trades)} AI trades.",
+        )
+        LOGGER.info(
+            "AI chart TESTING completed for %s model=%s run=%s trades=%d",
+            runtime.key,
+            selected_filename,
+            run_id,
+            len(state.current_trades),
         )
 
     except asyncio.CancelledError:
         session.running = False
         session.analysis_status = "paused"
-        session.analysis_phase = "paper_replay_paused"
+        session.analysis_phase = "autonomous_backtest_paused"
         session.analysis_completed = False
-        runtime.set_startup_progress("Paper replay paused", 100, "Paper replay was cancelled.")
+        runtime.pause_testing_analysis("AI backtest was cancelled.")
+        runtime.set_startup_progress("AI Testing paused", state.progress, "AI backtest was cancelled.")
         raise
     except Exception as error:
         session.running = False
         session.analysis_status = "error"
-        session.analysis_phase = "paper_replay_error"
+        session.analysis_phase = "autonomous_backtest_error"
         session.analysis_completed = False
-        runtime.set_startup_progress("Paper replay error", 100, str(error))
-        LOGGER.exception("Paper replay failed for %s", runtime.key)
+        runtime.fail_testing_analysis(error)
+        runtime.set_startup_progress("AI Testing error", state.progress, str(error))
+        LOGGER.exception("Autonomous AI testing failed for %s", runtime.key)
     finally:
+        session.trading_enabled = previous_trading_enabled
+        session.running = False
         await broadcast_snapshot(runtime)
 
 
@@ -2011,8 +2445,8 @@ def approve_model_for_runtime(
         raise RuntimeError("The evaluation report belongs to a different TradingBot identity.")
     if testing_report.get("identity") != runtime.identity.as_dict():
         raise RuntimeError("The historical test report belongs to a different TradingBot identity.")
-    if str(testing_report.get("model_target_schema", "")).upper() not in {"TP_BEFORE_SL_BINARY", "TP_BEFORE_SL"}:
-        raise RuntimeError("The historical test report does not use the TP-before-SL target schema.")
+    if str(testing_report.get("model_target_schema", "")).upper() != AUTONOMOUS_MODEL_TARGET_SCHEMA:
+        raise RuntimeError("The historical test report does not use the autonomous action/price target schema.")
     if testing_report.get("split") != "test":
         raise RuntimeError("Historical model testing must use the independent test split.")
     if testing_report.get("testing_mode") != "FROZEN_MODEL_CHRONOLOGICAL_FORWARD_TEST":
@@ -2111,7 +2545,7 @@ def approve_model_for_runtime(
         "active_model_version": runtime.ai_model_version,
         # ai_status is an in-memory loading state (usually "loaded"), not the
         # lifecycle status stored and signed in the .pth file.
-        "model_status": str(loaded_metadata.get("model_status", "")).upper(),
+        "model_status": str(loaded_metadata.get("model_version_status") or (loaded_metadata.get("version_record") or {}).get("status", "")).upper(),
         "runtime_status": runtime.ai_status,
         "model_path": str(verified_model["model_path"]),
         "model_file_sha256": verified_model["model_file_sha256"],
@@ -2218,6 +2652,7 @@ async def _handle_market_switch(
     if new_runtime is current_runtime:
         return current_runtime
 
+    await _cancel_runtime_task(current_runtime, "testing")
     disconnect_customer_connection(websocket, current_runtime)
     new_runtime.add_websocket_client(websocket)
 
@@ -2254,6 +2689,7 @@ async def _handle_action(
 
     if action == "timeframe":
         timeframe = str(message.get("timeframe", "")).strip().upper()
+        await _cancel_runtime_task(runtime, "testing")
         async with CHART_IO_LOCK:
             await asyncio.to_thread(
                 CHART_SERVICE.switch_timeframe,
@@ -2265,32 +2701,159 @@ async def _handle_action(
         return runtime
 
     if action == "update_data":
+
+        # Prevent duplicate update requests.
+        if runtime.update_data_status == "running":
+            response = snapshot(runtime)
+            response["success"] = False
+            response["error"] = "Chart data update is already running."
+
+            try:
+                await websocket.send_text(_json_dumps(response))
+            except WebSocketDisconnect:
+                LOGGER.info(
+                    "WebSocket disconnected while reporting active update."
+                )
+
+            return runtime
+
+        request_id = str(
+            message.get("request_id") or uuid.uuid4().hex
+        )
+
+        # Store the running state before starting the update.
+        runtime.set_update_data_state(
+            "running",
+            request_id=request_id,
+        )
+
         runtime.set_startup_progress(
             "Updating chart data",
             5,
             "Synchronizing local chart archives with MT5...",
         )
-        await send_snapshot(websocket, runtime)
 
-        async with CHART_IO_LOCK:
-            result = await asyncio.to_thread(CHART_SERVICE.update_all_chart_data)
-            if result.get("success"):
-                await asyncio.to_thread(
-                    CHART_SERVICE.load_runtime_history,
-                    runtime,
-                    runtime.active_timeframe,
+        # A disconnected frontend must not interrupt the update.
+        try:
+            await send_snapshot(websocket, runtime)
+        except WebSocketDisconnect:
+            LOGGER.info(
+                "WebSocket disconnected during chart update startup."
+            )
+
+        try:
+            await _cancel_runtime_task(runtime, "testing")
+
+            async with CHART_IO_LOCK:
+                result = await asyncio.to_thread(
+                    CHART_SERVICE.update_all_chart_data
                 )
 
-        if result.get("success"):
-            load_ai_runtime(runtime)
+                if not isinstance(result, dict):
+                    raise TypeError(
+                        "Chart update returned an invalid result."
+                    )
+
+                if result.get("success"):
+                    await asyncio.to_thread(
+                        CHART_SERVICE.load_runtime_history,
+                        runtime,
+                        runtime.active_timeframe,
+                    )
+
+            if result.get("success"):
+                load_ai_runtime(runtime)
+
+            _invalidate_strategy_cache(runtime)
+
+            update_success = bool(result.get("success"))
+
+            runtime.set_startup_progress(
+                "Chart ready" if update_success else "Update unavailable",
+                100,
+                result.get("message", "Chart update finished."),
+            )
+
+            # Persist the final result before sending anything.
+            runtime.set_update_data_state(
+                "completed" if update_success else "failed",
+                request_id=request_id,
+                result=result,
+            )
+
+        except Exception as error:
+            LOGGER.exception(
+                "Chart data update failed for %s",
+                runtime.key,
+            )
+
+            result = {
+                "success": False,
+                "message": f"Chart update failed: {error}",
+                "errors": [str(error)],
+            }
+
+            _invalidate_strategy_cache(runtime)
+
+            runtime.set_startup_progress(
+                "Update unavailable",
+                100,
+                result["message"],
+            )
+
+            # Persist the failure too.
+            runtime.set_update_data_state(
+                "failed",
+                request_id=request_id,
+                result=result,
+            )
+
+        # Broadcast the final update state to every connected client.
+        # The result is already persisted in RuntimeContext.
+        await broadcast_snapshot(runtime)
+
+        return runtime
+
+    if action in {"testing_models", "list_testing_models", "load_testing_models"}:
+        response = snapshot(runtime)
+        response["testing_models"] = _load_testing_models(runtime)
+        response["available_models"] = response["testing_models"]
+        await websocket.send_text(_json_dumps(response))
+        return runtime
+
+    if action in {"select_testing_model", "testing_select_model", "select_model"}:
+        requested_filename = message.get("model_filename", message.get("filename"))
+        selected_filename = _resolve_testing_model_filename(runtime, requested_filename)
+        testing_task = runtime.get_task("testing")
+        task_is_running = testing_task is not None and not testing_task.done()
+        if task_is_running or runtime.testing_analysis.analysis_status == "running":
+            response = snapshot(runtime)
+            response["success"] = False
+            response["error"] = "Stop the current AI TESTING run before selecting another model."
+            await websocket.send_text(_json_dumps(response))
+            return runtime
+
+        previous_filename = runtime.testing_analysis.selected_model_filename
+        if previous_filename != selected_filename:
+            runtime.reset_testing_analysis(
+                preserve_results=False,
+                preserve_selection=False,
+            )
+        runtime.select_testing_model(selected_filename)
         _invalidate_strategy_cache(runtime)
-        runtime.set_startup_progress(
-            "Chart ready" if result.get("success") else "Update unavailable",
-            100,
-            result.get("message", "Chart update finished."),
+        response = snapshot(runtime)
+        response["success"] = True
+        response["selected_model_filename"] = selected_filename
+        await websocket.send_text(_json_dumps(response))
+        return runtime
+
+    if action in {"trade_display_source", "set_trade_display_source", "trade_source"}:
+        selected_source = runtime.set_trade_display_source(
+            str(message.get("source", message.get("value", ""))).strip().lower().replace(" ", "_")
         )
         response = snapshot(runtime)
-        response["update_result"] = result
+        response["success"] = True
+        response["trade_display_source"] = selected_source
         await websocket.send_text(_json_dumps(response))
         return runtime
 
@@ -2410,22 +2973,35 @@ async def _handle_action(
         await send_snapshot(websocket, runtime)
         return runtime
 
-    if action == "testing":
+    if action in {"testing", "testing_analysis", "ai_testing", "start_testing"}:
         existing = runtime.get_task("testing")
         if existing is not None and not existing.done():
             await send_snapshot(websocket, runtime)
             return runtime
         active_operation = _active_model_operation(runtime)
         if active_operation is not None:
-            await _send_operation_conflict(websocket, runtime, "paper_replay")
+            await _send_operation_conflict(websocket, runtime, "testing")
             return runtime
+        selected_filename = _resolve_testing_model_filename(
+            runtime,
+            message.get("model_filename", message.get("filename")),
+        )
+        runtime.select_testing_model(selected_filename)
         _start_runtime_task(
             runtime,
             "testing",
-            testing_loop(runtime),
+            testing_loop(runtime, selected_filename),
         )
         await send_snapshot(websocket, runtime)
         return runtime
+
+    if action in {"stop_testing", "cancel_testing"}:
+        await _cancel_runtime_task(runtime, "testing")
+        if runtime.testing_analysis.analysis_status == "running":
+            runtime.pause_testing_analysis("AI backtest was cancelled by the user.")
+        await send_snapshot(websocket, runtime)
+        return runtime
+
 
     if action in {"historical_test", "model_test"}:
         existing = runtime.get_task("historical_test")
@@ -2739,9 +3315,13 @@ async def get_config() -> Dict[str, Any]:
         "web_mode": WEB_MODE,
         "default_market": DEFAULT_MARKET,
         "supported_timeframes": sorted(TIMEFRAME_SECONDS),
-        "model_target": "TP_BEFORE_SL",
+        "model_target": AUTONOMOUS_MODEL_TARGET_SCHEMA,
         "probability_threshold": DEFAULT_PROBABILITY_THRESHOLD,
-        "supported_ai_actions": ["prepare_ai_data", "training", "evaluation", "testing", "historical_test", "approve_model", "reload_model", "timeline"],
+        "supported_ai_actions": [
+            "prepare_ai_data", "training", "evaluation", "testing", "testing_models",
+            "select_testing_model", "trade_display_source", "stop_testing",
+            "historical_test", "approve_model", "reload_model", "timeline",
+        ],
     }
 
 
@@ -2752,7 +3332,7 @@ async def health_check() -> Dict[str, Any]:
         "web_mode": WEB_MODE,
         "active_runtimes": len(RUNTIME_REGISTRY),
         "ai_facade_available": ai is not None,
-        "ai_target": "TP_BEFORE_SL",
+        "ai_target": AUTONOMOUS_MODEL_TARGET_SCHEMA,
     }
 
 
@@ -2850,7 +3430,23 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             await send_snapshot(websocket, runtime)
 
         while True:
-            raw_message = await websocket.receive_text()
+            try:
+                raw_message = await websocket.receive_text()
+
+            except WebSocketDisconnect:
+                LOGGER.info(
+                    "WebSocket disconnected while waiting for a message."
+                )
+                break
+
+            except RuntimeError as error:
+                if "WebSocket is not connected" in str(error):
+                    LOGGER.info(
+                        "WebSocket already closed. Stopping receive loop."
+                    )
+                    break
+
+                raise
             try:
                 message = json.loads(raw_message)
             except json.JSONDecodeError:
@@ -2874,20 +3470,39 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     claims,
                     message,
                 )
+
+            except WebSocketDisconnect:
+                LOGGER.info(
+                    "WebSocket disconnected while processing action: %s",
+                    message.get("action"),
+                )
+                break
+
             except Exception as error:
-                LOGGER.exception("WebSocket action failed: %s", message.get("action"))
-                await websocket.send_text(_json_dumps({
-                    "ready": False,
-                    "loading": False,
-                    "success": False,
-                    "symbol": runtime.market,
-                    "timeframe": runtime.active_timeframe,
-                    "session_id": runtime.session_id,
-                    "startup_stage": "Error",
-                    "startup_progress": 100,
-                    "startup_message": str(error),
-                    "analysis_status": "error",
-                }))
+                LOGGER.exception(
+                    "WebSocket action failed: %s",
+                    message.get("action"),
+                )
+
+                try:
+                    await websocket.send_text(_json_dumps({
+                        "ready": False,
+                        "loading": False,
+                        "success": False,
+                        "symbol": runtime.market,
+                        "timeframe": runtime.active_timeframe,
+                        "session_id": runtime.session_id,
+                        "startup_stage": "Error",
+                        "startup_progress": 100,
+                        "startup_message": str(error),
+                        "analysis_status": "error",
+                    }))
+
+                except (WebSocketDisconnect, RuntimeError):
+                    LOGGER.info(
+                        "WebSocket disconnected while sending error response."
+                    )
+                    break
 
     except AuthenticationError as error:
         LOGGER.warning(

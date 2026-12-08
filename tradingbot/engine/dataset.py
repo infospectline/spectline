@@ -700,8 +700,10 @@ def _build_feature_names() -> List[str]:
     return names
 
 
-FEATURE_NAMES = tuple(_build_feature_names())
-FEATURE_COUNT = len(FEATURE_NAMES)
+LEGACY_FEATURE_NAMES = tuple(_build_feature_names())
+LEGACY_FEATURE_COUNT = len(LEGACY_FEATURE_NAMES)
+FEATURE_NAMES = LEGACY_FEATURE_NAMES
+FEATURE_COUNT = LEGACY_FEATURE_COUNT
 
 
 def _market_state_feature_block(
@@ -953,9 +955,9 @@ def _build_setup_features(
         feature_values.append(_clip(count / lookback, 0.0, 1.0))
 
     array = np.asarray([_clip(value) for value in feature_values], dtype=np.float32)
-    if array.shape != (FEATURE_COUNT,):
+    if array.shape != (LEGACY_FEATURE_COUNT,):
         raise DatasetValidationError(
-            f"Setup {setup_id} produced {array.size} features; expected {FEATURE_COUNT}."
+            f"Setup {setup_id} produced {array.size} features; expected {LEGACY_FEATURE_COUNT}."
         )
     if not np.all(np.isfinite(array)):
         raise DatasetValidationError(f"Setup {setup_id} contains non-finite features.")
@@ -1556,7 +1558,7 @@ def build_training_dataset(
         used_labels.add(_label_key(label))
 
     if not training_features:
-        feature_matrix = np.empty((0, FEATURE_COUNT), dtype=np.float32)
+        feature_matrix = np.empty((0, LEGACY_FEATURE_COUNT), dtype=np.float32)
         target_array = np.empty((0,), dtype=np.int64)
     else:
         feature_matrix = np.vstack(training_features).astype(np.float32, copy=False)
@@ -1570,7 +1572,7 @@ def build_training_dataset(
     decision_times = [int(item["decision_time"]) for item in sample_metadata]
     known_times = [int(item["outcome_known_at"]) for item in label_metadata]
     feature_schema_hash = hashlib.sha256(
-        "\n".join(FEATURE_NAMES).encode("utf-8")
+        "\n".join(LEGACY_FEATURE_NAMES).encode("utf-8")
     ).hexdigest()
     dataset_payload = {
         "schema_version": DATASET_SCHEMA_VERSION,
@@ -1610,11 +1612,11 @@ def build_training_dataset(
         "features": feature_matrix,
         "targets": target_array,
         "labels": target_array.copy(),
-        "feature_names": list(FEATURE_NAMES),
+        "feature_names": list(LEGACY_FEATURE_NAMES),
         "feature_schema": {
             "version": FEATURE_SCHEMA_VERSION,
-            "feature_count": FEATURE_COUNT,
-            "feature_names": list(FEATURE_NAMES),
+            "feature_count": LEGACY_FEATURE_COUNT,
+            "feature_names": list(LEGACY_FEATURE_NAMES),
             "sha256": feature_schema_hash,
             "categorical_pattern_encoding": "STABLE_HASH_BUCKETS_AND_CATEGORY_ONE_HOT",
         },
@@ -1623,11 +1625,11 @@ def build_training_dataset(
         "candidate_metadata": unlabelled_candidates,
         "candidate_features": np.vstack(
             [feature_by_setup[str(item["setup_id"])] for item in unlabelled_candidates]
-        ).astype(np.float32, copy=False) if unlabelled_candidates else np.empty((0, FEATURE_COUNT), dtype=np.float32),
+        ).astype(np.float32, copy=False) if unlabelled_candidates else np.empty((0, LEGACY_FEATURE_COUNT), dtype=np.float32),
         "candidate_feature_metadata": list(unlabelled_candidates),
         "all_setup_features": np.vstack(
             [feature_by_setup[key] for key in metadata_by_setup]
-        ).astype(np.float32, copy=False) if metadata_by_setup else np.empty((0, FEATURE_COUNT), dtype=np.float32),
+        ).astype(np.float32, copy=False) if metadata_by_setup else np.empty((0, LEGACY_FEATURE_COUNT), dtype=np.float32),
         "all_setup_feature_metadata": [metadata_by_setup[key] for key in metadata_by_setup],
         "splits": split,
         "stats": {
@@ -1639,7 +1641,7 @@ def build_training_dataset(
             "label_count": len(label_records),
             "used_label_count": len(used_labels),
             "target_counts": target_counts,
-            "feature_count": FEATURE_COUNT,
+            "feature_count": LEGACY_FEATURE_COUNT,
             "decision_time_range": {
                 "start": min(decision_times) if decision_times else None,
                 "end": max(decision_times) if decision_times else None,
@@ -1871,6 +1873,1160 @@ def dataset_to_serializable(dataset: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 # ============================================================================
+# AUTONOMOUS MULTI-OUTPUT DATASET
+# ============================================================================
+
+# Keep the original binary API available during the staged model migration.
+build_legacy_training_dataset = build_training_dataset
+_validate_legacy_training_dataset = validate_training_dataset
+
+AUTONOMOUS_DATASET_SCHEMA_VERSION = 2
+AUTONOMOUS_DATASET_TARGET = "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1"
+AUTONOMOUS_PRICE_TARGET_UNITS = "ATR_OFFSETS_FROM_LAST_CLOSED_CLOSE"
+AUTONOMOUS_RAW_PRICE_TARGET_UNITS = "ABSOLUTE_MARKET_PRICE"
+AUTONOMOUS_ACTIONS = ("WAIT", "BUY", "SELL")
+AUTONOMOUS_ACTION_TO_INDEX = {"WAIT": 0, "BUY": 1, "SELL": 2}
+AUTONOMOUS_INDEX_TO_ACTION = {value: key for key, value in AUTONOMOUS_ACTION_TO_INDEX.items()}
+AUTONOMOUS_PRICE_FIELDS = ("entry", "stop_loss", "take_profit")
+AUTONOMOUS_OUTCOME_UNKNOWN = -1
+DEFAULT_AUTONOMOUS_WAIT_SAMPLE_WEIGHT = 0.25
+DEFAULT_AUTONOMOUS_WAIT_EXCLUSION_SECONDS = 1800
+
+
+def _load_autonomous_feature_module() -> Any:
+    """Load the market-only feature module required by autonomous samples."""
+    failures: List[str] = []
+    for module_name in ("engine.features", ".features"):
+        try:
+            from importlib import import_module
+            module = (
+                import_module(module_name, package=__package__)
+                if module_name.startswith(".")
+                else import_module(module_name)
+            )
+            required = (
+                "MARKET_STATE_FEATURE_NAMES",
+                "MARKET_STATE_FEATURE_SIZE",
+                "prepare_market_history",
+                "market_state_at",
+                "market_state_metadata_at",
+                "current_price_at",
+                "atr_at",
+            )
+            missing = [name for name in required if not hasattr(module, name)]
+            if missing:
+                failures.append(f"{module_name} is missing {', '.join(missing)}")
+                continue
+            return module
+        except Exception as error:
+            failures.append(f"{module_name}: {error}")
+    raise DatasetDependencyError(
+        "The autonomous market feature engine is unavailable: " + "; ".join(failures)
+    )
+
+
+try:
+    _autonomous_feature_schema = _load_autonomous_feature_module()
+    AUTONOMOUS_FEATURE_NAMES = tuple(
+        str(item) for item in _autonomous_feature_schema.MARKET_STATE_FEATURE_NAMES
+    )
+except DatasetDependencyError:
+    AUTONOMOUS_FEATURE_NAMES = tuple()
+
+AUTONOMOUS_FEATURE_COUNT = len(AUTONOMOUS_FEATURE_NAMES)
+if AUTONOMOUS_FEATURE_NAMES:
+    FEATURE_NAMES = AUTONOMOUS_FEATURE_NAMES
+    FEATURE_COUNT = AUTONOMOUS_FEATURE_COUNT
+
+
+def _load_autonomous_label_module() -> Any:
+    """Load the multi-output label module required by autonomous samples."""
+    failures: List[str] = []
+    for module_name in ("engine.labels", ".labels"):
+        try:
+            from importlib import import_module
+            module = (
+                import_module(module_name, package=__package__)
+                if module_name.startswith(".")
+                else import_module(module_name)
+            )
+            required = (
+                "AUTONOMOUS_TARGET_SCHEMA",
+                "AUTONOMOUS_ACTION_CLASSES",
+                "AUTONOMOUS_ACTION_TO_INDEX",
+                "build_autonomous_labels_from_bundle",
+                "validate_autonomous_label_collection",
+            )
+            missing = [name for name in required if not hasattr(module, name)]
+            if missing:
+                failures.append(f"{module_name} is missing {', '.join(missing)}")
+                continue
+            return module
+        except Exception as error:
+            failures.append(f"{module_name}: {error}")
+    raise DatasetDependencyError(
+        "The autonomous label engine is unavailable: " + "; ".join(failures)
+    )
+
+
+def _autonomous_identity_payload(value: Any) -> Dict[str, str]:
+    """Normalize a complete customer identity without accepting partial scope."""
+    if value is not None and not isinstance(value, Mapping):
+        converter = getattr(value, "as_dict", None)
+        if callable(converter):
+            value = converter()
+        else:
+            try:
+                value = {field_name: getattr(value, field_name) for field_name in _IDENTITY_FIELDS}
+            except Exception as error:
+                raise DatasetValidationError(
+                    "identity must be a complete mapping or ClientIdentity."
+                ) from error
+    normalized = _normalize_identity(value)
+    if normalized is None:
+        raise DatasetValidationError(
+            "Autonomous training requires user_id, market, strategy_id and tradingbot_id."
+        )
+    return normalized
+
+
+def _autonomous_candle_signature(candle: Any) -> Tuple[Any, ...]:
+    """Return OHLCV values used to detect conflicting duplicate bars."""
+    return tuple(
+        _get_value(candle, name)
+        for name in ("open", "high", "low", "close", "volume", "tick_volume")
+    )
+
+
+def _normalize_autonomous_candle_map(candles_by_timeframe: Any) -> Dict[str, List[Any]]:
+    """Normalize histories, deduplicate identical bars and reject conflicts."""
+    normalized = _normalize_candle_map(candles_by_timeframe)
+    result: Dict[str, List[Any]] = {}
+    for timeframe in SUPPORTED_TIMEFRAMES:
+        # _normalize_candle_map() already sorts candles chronologically.
+        ordered = normalized.get(timeframe, [])
+        unique: List[Any] = []
+        last_time: Optional[int] = None
+        last_signature: Optional[Tuple[Any, ...]] = None
+        for candle in ordered:
+            candle_time = _normalize_candle_time(candle)
+            if candle_time is None:
+                continue
+            signature = _autonomous_candle_signature(candle)
+            if last_time is not None and candle_time == last_time:
+                if signature != last_signature:
+                    raise DatasetValidationError(
+                        f"Conflicting duplicate {timeframe} candles exist at timestamp {candle_time}."
+                    )
+                continue
+            unique.append(candle)
+            last_time = candle_time
+            last_signature = signature
+        result[timeframe] = unique
+    return result
+
+def _autonomous_timeline_index(
+    timeline: Any,
+) -> Tuple[Dict[int, Dict[str, Any]], List[int]]:
+    """Validate and index the decision timeline in strict chronological order."""
+    if not isinstance(timeline, Sequence) or isinstance(timeline, (str, bytes)):
+        raise DatasetValidationError("data_bundle.decision_timeline must be a sequence.")
+    indexed: Dict[int, Dict[str, Any]] = {}
+    ordered_times: List[int] = []
+    previous: Optional[int] = None
+    for index, point in enumerate(timeline):
+        if not isinstance(point, Mapping):
+            raise DatasetValidationError(f"Decision timeline row {index} must be a mapping.")
+        decision_time = parse_timestamp(point.get("decision_time"))
+        if decision_time is None:
+            raise DatasetValidationError(f"Decision timeline row {index} has an invalid decision_time.")
+        cutoff = parse_timestamp(point.get("feature_cutoff_time", decision_time))
+        if cutoff != decision_time:
+            raise DatasetValidationError(
+                f"Decision timeline row {index} has a feature cutoff different from decision_time."
+            )
+        if previous is not None and decision_time <= previous:
+            raise DatasetValidationError(
+                "Decision timeline must be strictly chronological and contain unique timestamps."
+            )
+        normalized = dict(point)
+        normalized["decision_time"] = decision_time
+        normalized["feature_cutoff_time"] = decision_time
+        indexed[decision_time] = normalized
+        ordered_times.append(decision_time)
+        previous = decision_time
+    return indexed, ordered_times
+
+
+def _autonomous_chronological_split(
+    sample_metadata: Sequence[Mapping[str, Any]],
+    fractions: Sequence[float],
+) -> Dict[str, Any]:
+    """Create chronological splits and purge labels crossing split boundaries."""
+    train_fraction, validation_fraction, _ = _validate_split_fractions(fractions)
+    count = len(sample_metadata)
+    ordered = sorted(
+        range(count),
+        key=lambda index: (
+            int(sample_metadata[index].get("decision_time", 0)),
+            str(sample_metadata[index].get("sample_id", "")),
+        ),
+    )
+    if count == 0:
+        return {
+            "mode": "CHRONOLOGICAL_PURGED",
+            "train_indices": [],
+            "validation_indices": [],
+            "test_indices": [],
+            "purged_train_count": 0,
+            "purged_validation_count": 0,
+            "warnings": ["No eligible samples are available for splitting."],
+        }
+    if count < 3:
+        return {
+            "mode": "CHRONOLOGICAL_PURGED",
+            "train_indices": ordered,
+            "validation_indices": [],
+            "test_indices": [],
+            "purged_train_count": 0,
+            "purged_validation_count": 0,
+            "boundary_times": {},
+            "warnings": [
+                "At least three eligible samples are required for separate train, validation and test splits."
+            ],
+        }
+
+    train_end = max(1, min(count - 2, int(math.floor(count * train_fraction))))
+    validation_end = max(
+        train_end + 1,
+        min(count - 1, int(math.floor(count * (train_fraction + validation_fraction)))),
+    )
+    train_candidates = ordered[:train_end]
+    validation_candidates = ordered[train_end:validation_end]
+    test_indices = ordered[validation_end:]
+    validation_start = int(sample_metadata[validation_candidates[0]]["decision_time"])
+    test_start = int(sample_metadata[test_indices[0]]["decision_time"])
+
+    def known_before(index: int, boundary: int) -> bool:
+        known_at = parse_timestamp(sample_metadata[index].get("label_available_at"))
+        return known_at is not None and known_at < boundary
+
+    train_indices = [index for index in train_candidates if known_before(index, validation_start)]
+    validation_indices = [index for index in validation_candidates if known_before(index, test_start)]
+    warnings: List[str] = []
+    if not train_indices:
+        warnings.append("The chronological purge removed every training sample.")
+    if not validation_indices:
+        warnings.append("The chronological purge removed every validation sample.")
+    if not test_indices:
+        warnings.append("The test split is empty.")
+    return {
+        "mode": "CHRONOLOGICAL_PURGED",
+        "train_indices": train_indices,
+        "validation_indices": validation_indices,
+        "test_indices": test_indices,
+        "purged_train_count": len(train_candidates) - len(train_indices),
+        "purged_validation_count": len(validation_candidates) - len(validation_indices),
+        "boundary_times": {
+            "validation_start": validation_start,
+            "test_start": test_start,
+        },
+        "warnings": warnings,
+    }
+
+
+
+def _autonomous_feature_record(
+    decision_time: int,
+    timeline_point: Mapping[str, Any],
+    market_history: Any,
+    feature_module: Any,
+) -> Tuple[np.ndarray, Dict[str, Any], Optional[float], Optional[float]]:
+    """Build market-only features from one reusable prepared market history."""
+
+    target_time = int(decision_time)
+
+    # Reuse prepared history, indexes and cached timeframe feature blocks.
+    vector = np.asarray(
+        feature_module.market_state_at(market_history, target_time),
+        dtype=np.float32,
+    ).reshape(-1)
+
+    feature_names = tuple(
+        str(item) for item in feature_module.MARKET_STATE_FEATURE_NAMES
+    )
+    expected_size = int(feature_module.MARKET_STATE_FEATURE_SIZE)
+
+    if vector.shape != (expected_size,) or len(feature_names) != expected_size:
+        raise DatasetValidationError(
+            "The autonomous feature vector does not match MARKET_STATE_FEATURE_NAMES."
+        )
+
+    if not np.all(np.isfinite(vector)):
+        raise DatasetValidationError(
+            "The autonomous feature vector contains NaN or infinity."
+        )
+
+    # Metadata also uses the prepared history instead of normalizing candles again.
+    feature_metadata = feature_module.market_state_metadata_at(
+        market_history,
+        target_time,
+    )
+
+    if not isinstance(feature_metadata, Mapping):
+        raise DatasetValidationError(
+            "market_state_metadata_at returned invalid metadata."
+        )
+
+    timeframes = feature_metadata.get("timeframes", {})
+
+    if not isinstance(timeframes, Mapping):
+        raise DatasetValidationError(
+            "Market feature metadata has no timeframe map."
+        )
+
+    latest_close_times: Dict[str, Optional[int]] = {}
+    closed_counts: Dict[str, int] = {}
+
+    for timeframe in SUPPORTED_TIMEFRAMES:
+        info = timeframes.get(timeframe, {})
+
+        if not isinstance(info, Mapping):
+            info = {}
+
+        latest_open = parse_timestamp(
+            info.get("latest_closed_candle_time")
+        )
+
+        latest_close = (
+            latest_open + int(TIMEFRAME_SECONDS[timeframe])
+            if latest_open is not None
+            else None
+        )
+
+        if latest_close is not None and latest_close > target_time:
+            raise DatasetValidationError(
+                f"Future {timeframe} candle leaked into decision time {target_time}."
+            )
+
+        latest_close_times[timeframe] = latest_close
+
+        closed_counts[timeframe] = int(
+            _finite_int(info.get("closed_candle_count")) or 0
+        )
+
+    # Both operations reuse precomputed indexes and ATR series.
+    current_price = _finite_float(
+        feature_module.current_price_at(
+            market_history,
+            target_time,
+        )
+    )
+
+    atr = _finite_float(
+        feature_module.atr_at(
+            market_history,
+            target_time,
+        )
+    )
+
+    if atr is not None and atr <= 0.0:
+        atr = None
+
+    metadata = {
+        **dict(timeline_point),
+        "decision_time": target_time,
+        "feature_cutoff_time": target_time,
+        "latest_closed_candle_close_time_by_timeframe": latest_close_times,
+        "closed_candle_counts_by_timeframe": closed_counts,
+        "current_price_at_decision": current_price,
+        "atr_at_decision": atr,
+    }
+
+    return vector, metadata, current_price, atr
+
+
+def _normalize_explicit_autonomous_labels(
+    labels: Sequence[Mapping[str, Any]],
+    label_module: Any,
+) -> Dict[str, Any]:
+    """Validate externally supplied autonomous labels without reinterpreting them."""
+    if isinstance(labels, (str, bytes)) or not isinstance(labels, Sequence):
+        raise DatasetValidationError("labels must be a sequence of autonomous label records.")
+    copied = [dict(item) for item in labels if isinstance(item, Mapping)]
+    if len(copied) != len(labels):
+        raise DatasetValidationError("Every explicit label must be a mapping.")
+    validation = label_module.validate_autonomous_label_collection(copied)
+    if not isinstance(validation, Mapping) or validation.get("valid") is not True:
+        errors = validation.get("errors", []) if isinstance(validation, Mapping) else []
+        raise DatasetValidationError(
+            "Explicit autonomous labels are invalid: " + "; ".join(str(item) for item in errors)
+        )
+    eligible = [dict(item) for item in copied if item.get("training_eligible") is True]
+    action_counts = {
+        action: sum(1 for item in copied if item.get("action_target") == action)
+        for action in AUTONOMOUS_ACTIONS
+    }
+    return {
+        "schema_version": 1,
+        "target_schema": AUTONOMOUS_DATASET_TARGET,
+        "action_classes": list(AUTONOMOUS_ACTIONS),
+        "action_mapping": dict(AUTONOMOUS_ACTION_TO_INDEX),
+        "labels": copied,
+        "training_labels": eligible,
+        "excluded": [],
+        "report": {
+            "label_count": len(copied),
+            "training_eligible_count": len(eligible),
+            "action_counts": action_counts,
+            "training_eligible_action_counts": {
+                action: sum(1 for item in eligible if item.get("action_target") == action)
+                for action in AUTONOMOUS_ACTIONS
+            },
+            "validation": dict(validation),
+            "warnings": [],
+        },
+    }
+
+
+def build_training_dataset(
+    market: Optional[Any] = None,
+    setups: Optional[Sequence[Any]] = None,
+    candles_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
+    *,
+    data_bundle: Optional[Mapping[str, Any]] = None,
+    identity: Optional[Mapping[str, Any]] = None,
+    labels: Optional[Sequence[Mapping[str, Any]]] = None,
+    relevance_bundle: Optional[Mapping[str, Any]] = None,
+    split_fractions: Sequence[float] = DEFAULT_SPLIT_FRACTIONS,
+    include_unlabelled_candidates: bool = True,
+    require_identity: bool = True,
+    allow_heuristic_wait_training: bool = False,
+    wait_sample_weight: float = DEFAULT_AUTONOMOUS_WAIT_SAMPLE_WEIGHT,
+    wait_exclusion_seconds: int = DEFAULT_AUTONOMOUS_WAIT_EXCLUSION_SECONDS,
+) -> Dict[str, Any]:
+    """Build the autonomous WAIT/BUY/SELL and ENTRY/SL/TP training dataset.
+
+    The preferred input is the schema-v3 bundle returned by
+    engine.data.prepare_training_data. Features are generated from market
+    candles only; manual trade prices are kept strictly in target arrays.
+    """
+    if isinstance(market, Mapping) and data_bundle is None:
+        data_bundle = market
+        market = None
+    if not isinstance(data_bundle, Mapping):
+        raise DatasetValidationError(
+            "Autonomous dataset construction requires a schema-v3 data_bundle from engine.data.prepare_training_data. "
+            "The legacy argument form is available through build_legacy_training_dataset."
+        )
+    bundle = dict(data_bundle)
+    bundle_version = _finite_int(bundle.get("schema_version")) or 0
+    if bundle_version < 3:
+        raise DatasetValidationError("Autonomous dataset construction requires data bundle schema version 3 or newer.")
+
+    bundle_validation = bundle.get("validation", {})
+    if isinstance(bundle_validation, Mapping) and bundle_validation.get("valid") is False:
+        errors = bundle_validation.get("errors", [])
+        raise DatasetValidationError(
+            "The source training bundle is invalid: " + "; ".join(str(item) for item in errors)
+        )
+
+    identity_source = identity if identity is not None else bundle.get("identity")
+    resolved_identity = _autonomous_identity_payload(identity_source)
+    bundle_identity = _autonomous_identity_payload(bundle.get("identity"))
+    if resolved_identity != bundle_identity:
+        raise DatasetValidationError("The supplied identity does not match the source training bundle.")
+    resolved_market = str(bundle.get("market", market or "")).strip().upper()
+    if not resolved_market:
+        resolved_market = resolved_identity["market"]
+    if resolved_market != resolved_identity["market"]:
+        raise DatasetValidationError("Dataset market does not match the supplied customer identity.")
+    if market is not None and not isinstance(market, Mapping):
+        if str(market).strip().upper() != resolved_market:
+            raise DatasetValidationError("Requested market does not match the source training bundle.")
+    if require_identity and not resolved_identity:
+        raise DatasetValidationError("A complete customer identity is required.")
+    if relevance_bundle is not None:
+        raise DatasetValidationError(
+            "relevance_bundle is not part of the autonomous market-only feature schema. "
+            "Market memory must be added explicitly to the feature schema before it can be used."
+        )
+    if setups is not None or candles_by_timeframe is not None:
+        raise DatasetValidationError(
+            "Do not combine a schema-v3 data_bundle with legacy setups/candles arguments."
+        )
+
+    historical = bundle.get("historical_data", {})
+    if not isinstance(historical, Mapping):
+        raise DatasetValidationError("data_bundle.historical_data must be a mapping.")
+    candle_map = _normalize_autonomous_candle_map(
+        historical.get("candles_by_timeframe", {})
+    )
+    timeline_by_time, timeline_times = _autonomous_timeline_index(
+        bundle.get("decision_timeline", [])
+    )
+    if not timeline_times:
+        raise DatasetValidationError("The source bundle contains no decision timeline points.")
+
+    feature_module = _load_autonomous_feature_module()
+
+    # Prepare the complete market history only once for this dataset build.
+    market_history = feature_module.prepare_market_history(candle_map)
+
+    label_module = _load_autonomous_label_module()
+    feature_names = tuple(str(item) for item in feature_module.MARKET_STATE_FEATURE_NAMES)
+    feature_count = int(feature_module.MARKET_STATE_FEATURE_SIZE)
+    if feature_count <= 0 or len(feature_names) != feature_count or len(set(feature_names)) != feature_count:
+        raise DatasetValidationError("The autonomous feature schema is empty, inconsistent or contains duplicate names.")
+
+    if labels is None:
+        label_bundle = label_module.build_autonomous_labels_from_bundle(
+            bundle,
+            allow_heuristic_wait_training=bool(allow_heuristic_wait_training),
+            wait_sample_weight=float(wait_sample_weight),
+            wait_exclusion_seconds=int(wait_exclusion_seconds),
+        )
+    else:
+        label_bundle = _normalize_explicit_autonomous_labels(labels, label_module)
+
+    if str(label_bundle.get("target_schema", "")).strip() != AUTONOMOUS_DATASET_TARGET:
+        raise DatasetValidationError("The autonomous label engine target schema does not match the dataset contract.")
+    label_action_mapping = getattr(label_module, "AUTONOMOUS_ACTION_TO_INDEX", {})
+    if dict(label_action_mapping) != AUTONOMOUS_ACTION_TO_INDEX:
+        raise DatasetValidationError("The action index mapping differs between dataset.py and labels.py.")
+
+    label_records = label_bundle.get("labels", [])
+    if not isinstance(label_records, Sequence) or isinstance(label_records, (str, bytes)):
+        raise DatasetValidationError("The autonomous label engine returned an invalid label collection.")
+    label_validation = label_module.validate_autonomous_label_collection(label_records)
+    if not isinstance(label_validation, Mapping) or label_validation.get("valid") is not True:
+        errors = label_validation.get("errors", []) if isinstance(label_validation, Mapping) else []
+        raise DatasetValidationError(
+            "Autonomous labels failed validation: " + "; ".join(str(item) for item in errors)
+        )
+
+    features_by_sample: Dict[str, np.ndarray] = {}
+    metadata_by_sample: Dict[str, Dict[str, Any]] = {}
+    raw_prices_by_sample: Dict[str, List[float]] = {}
+    normalized_prices_by_sample: Dict[str, List[float]] = {}
+    price_masks_by_sample: Dict[str, List[bool]] = {}
+    excluded_samples: List[Dict[str, Any]] = []
+    timeline_sample_ids: set[str] = set()
+    
+    # Reuse features for labels sharing the same decision timestamp.
+    feature_cache_by_decision_time: Dict[
+        int,
+        Tuple[np.ndarray, Dict[str, Any], Optional[float], Optional[float]],
+    ] = {}
+
+    # Cache failures too, so invalid timestamps are not processed repeatedly.
+    feature_errors_by_decision_time: Dict[int, str] = {}
+
+
+    for label_index, label in enumerate(label_records):
+        if not isinstance(label, Mapping):
+            excluded_samples.append({"index": label_index, "reason": "Autonomous label must be a mapping."})
+            continue
+        sample_id = str(label.get("sample_id", "")).strip()
+        decision_time = parse_timestamp(label.get("decision_time"))
+        if not _identity_matches(label, resolved_identity):
+            excluded_samples.append({"index": label_index, "sample_id": sample_id or None, "reason": "Label identity does not match the source training bundle."})
+            continue
+        if not sample_id or decision_time is None:
+            excluded_samples.append({"index": label_index, "sample_id": sample_id or None, "reason": "Label is missing sample_id or decision_time."})
+            continue
+        if decision_time not in timeline_by_time:
+            excluded_samples.append({"sample_id": sample_id, "decision_time": decision_time, "reason": "Label decision time is absent from the source decision timeline."})
+            continue
+        if sample_id in timeline_sample_ids:
+            excluded_samples.append({"sample_id": sample_id, "decision_time": decision_time, "reason": "Duplicate sample_id was ignored."})
+            continue
+        timeline_sample_ids.add(sample_id)
+
+        
+        cached_feature = feature_cache_by_decision_time.get(decision_time)
+
+        if cached_feature is None:
+            cached_error = feature_errors_by_decision_time.get(decision_time)
+
+            if cached_error is not None:
+                excluded_samples.append({
+                    "sample_id": sample_id,
+                    "decision_time": decision_time,
+                    "reason": f"FEATURE_ERROR: {cached_error}",
+                })
+                continue
+
+            try:
+                cached_feature = _autonomous_feature_record(
+                    decision_time,
+                    timeline_by_time[decision_time],
+                    market_history,
+                    feature_module,
+                )
+
+            except (DatasetError, TypeError, ValueError, KeyError, RuntimeError) as error:
+                feature_errors_by_decision_time[decision_time] = str(error)
+
+                excluded_samples.append({
+                    "sample_id": sample_id,
+                    "decision_time": decision_time,
+                    "reason": f"FEATURE_ERROR: {error}",
+                })
+                continue
+
+            feature_cache_by_decision_time[decision_time] = cached_feature
+
+        vector, feature_metadata, current_price, atr = cached_feature
+
+
+        action = str(label.get("action_target", "")).strip().upper()
+        raw_targets = [
+            _finite_float(label.get("entry_target")),
+            _finite_float(label.get("stop_loss_target")),
+            _finite_float(label.get("take_profit_target")),
+        ]
+        masks = label.get("price_target_mask", {})
+        if not isinstance(masks, Mapping):
+            masks = {}
+        price_mask = [
+            masks.get("entry") is True,
+            masks.get("stop_loss") is True,
+            masks.get("take_profit") is True,
+        ]
+        raw_values = [float(value) if value is not None else 0.0 for value in raw_targets]
+        normalized_values = [0.0, 0.0, 0.0]
+
+        if action in ("BUY", "SELL"):
+            if not all(price_mask) or any(value is None or value <= 0.0 for value in raw_targets):
+                excluded_samples.append({"sample_id": sample_id, "decision_time": decision_time, "reason": "BUY/SELL label is missing valid absolute price targets."})
+                continue
+            if current_price is None or current_price <= 0.0 or atr is None or atr <= 0.0:
+                excluded_samples.append({"sample_id": sample_id, "decision_time": decision_time, "reason": "A valid current price and ATR are required to normalize ENTRY/SL/TP targets."})
+                continue
+            normalized_values = [
+                float((float(value) - current_price) / atr)
+                for value in raw_targets
+            ]
+            if not all(math.isfinite(value) for value in normalized_values):
+                excluded_samples.append({"sample_id": sample_id, "decision_time": decision_time, "reason": "Normalized price targets contain non-finite values."})
+                continue
+            if action == "BUY" and not normalized_values[1] < normalized_values[0] < normalized_values[2]:
+                excluded_samples.append({"sample_id": sample_id, "decision_time": decision_time, "reason": "Normalized BUY price targets violate SL < ENTRY < TP."})
+                continue
+            if action == "SELL" and not normalized_values[2] < normalized_values[0] < normalized_values[1]:
+                excluded_samples.append({"sample_id": sample_id, "decision_time": decision_time, "reason": "Normalized SELL price targets violate TP < ENTRY < SL."})
+                continue
+        elif action == "WAIT":
+            if any(price_mask) or any(value is not None for value in raw_targets):
+                excluded_samples.append({"sample_id": sample_id, "decision_time": decision_time, "reason": "WAIT labels must not contain price targets."})
+                continue
+        else:
+            excluded_samples.append({"sample_id": sample_id, "decision_time": decision_time, "reason": "Unsupported action target."})
+            continue
+
+        target_available_at = parse_timestamp(label.get("target_available_at"))
+        if target_available_at is None:
+            target_available_at = parse_timestamp(label.get("entry_time")) or decision_time
+        outcome_known_at = parse_timestamp(label.get("outcome_known_at"))
+        label_available_at = max(
+            value for value in (target_available_at, outcome_known_at) if value is not None
+        )
+        metadata = {
+            **feature_metadata,
+            "sample_id": sample_id,
+            "sample_type": str(label.get("sample_type", "UNKNOWN")),
+            "sample_origin": str(label.get("sample_origin", "UNKNOWN")),
+            "action_target": action,
+            "action_index": int(label.get("action_index")),
+            "decision_time": decision_time,
+            "feature_cutoff_time": decision_time,
+            "entry_time": parse_timestamp(label.get("entry_time")),
+            "target_available_at": target_available_at,
+            "outcome_known_at": outcome_known_at,
+            "label_available_at": label_available_at,
+            "training_eligible": bool(label.get("training_eligible")),
+            "label_quality": str(label.get("label_quality", "UNKNOWN")),
+            "sample_weight": float(label.get("sample_weight", 1.0)),
+        }
+        features_by_sample[sample_id] = vector
+        metadata_by_sample[sample_id] = metadata
+        raw_prices_by_sample[sample_id] = raw_values
+        normalized_prices_by_sample[sample_id] = normalized_values
+        price_masks_by_sample[sample_id] = price_mask
+
+    eligible_labels: List[Dict[str, Any]] = []
+    non_training_labels: List[Dict[str, Any]] = []
+    for label in label_records:
+        if not isinstance(label, Mapping):
+            continue
+        sample_id = str(label.get("sample_id", "")).strip()
+        if sample_id not in features_by_sample:
+            continue
+        if label.get("training_eligible") is True:
+            eligible_labels.append(dict(label))
+        else:
+            non_training_labels.append(dict(label))
+
+    eligible_labels.sort(key=lambda item: (int(item["decision_time"]), str(item["sample_id"])))
+    non_training_labels.sort(key=lambda item: (int(item["decision_time"]), str(item["sample_id"])))
+
+    training_ids = [str(label["sample_id"]) for label in eligible_labels]
+    training_features = [features_by_sample[sample_id] for sample_id in training_ids]
+    training_action_targets = [int(label["action_index"]) for label in eligible_labels]
+    training_price_targets = [normalized_prices_by_sample[sample_id] for sample_id in training_ids]
+    training_raw_price_targets = [raw_prices_by_sample[sample_id] for sample_id in training_ids]
+    training_price_masks = [price_masks_by_sample[sample_id] for sample_id in training_ids]
+    training_sample_weights = [float(label.get("sample_weight", 1.0)) for label in eligible_labels]
+    training_outcome_targets = [
+        int(label["outcome_index"])
+        if label.get("outcome_index") is not None
+        else AUTONOMOUS_OUTCOME_UNKNOWN
+        for label in eligible_labels
+    ]
+    training_outcome_mask = [value != AUTONOMOUS_OUTCOME_UNKNOWN for value in training_outcome_targets]
+
+    def _matrix(rows: Sequence[Sequence[float]], width: int, dtype: Any = np.float32) -> np.ndarray:
+        if not rows:
+            return np.empty((0, width), dtype=dtype)
+        array = np.asarray(rows, dtype=dtype)
+        if array.shape != (len(rows), width):
+            raise DatasetValidationError("A generated autonomous target matrix has an invalid shape.")
+        return array
+
+    feature_matrix = _matrix(training_features, feature_count, np.float32)
+    action_array = np.asarray(training_action_targets, dtype=np.int64)
+    price_target_array = _matrix(training_price_targets, 3, np.float32)
+    raw_price_target_array = _matrix(training_raw_price_targets, 3, np.float64)
+    price_mask_array = _matrix(training_price_masks, 3, np.bool_)
+    sample_weight_array = np.asarray(training_sample_weights, dtype=np.float32)
+    outcome_array = np.asarray(training_outcome_targets, dtype=np.int64)
+    outcome_mask_array = np.asarray(training_outcome_mask, dtype=np.bool_)
+
+    sample_metadata = [metadata_by_sample[sample_id] for sample_id in training_ids]
+    label_metadata = []
+    for label, sample_id in zip(eligible_labels, training_ids):
+        label_metadata.append({
+            **dict(label),
+            "normalized_price_targets_atr": list(normalized_prices_by_sample[sample_id]),
+            "raw_price_targets": list(raw_prices_by_sample[sample_id]),
+            "price_target_units": AUTONOMOUS_PRICE_TARGET_UNITS,
+        })
+
+    split = _autonomous_chronological_split(sample_metadata, split_fractions)
+    candidate_ids = [str(label["sample_id"]) for label in non_training_labels] if include_unlabelled_candidates else []
+    candidate_features = _matrix(
+        [features_by_sample[sample_id] for sample_id in candidate_ids],
+        feature_count,
+        np.float32,
+    )
+    candidate_metadata = [metadata_by_sample[sample_id] for sample_id in candidate_ids]
+    candidate_label_metadata = [dict(label) for label in non_training_labels if str(label.get("sample_id", "")) in set(candidate_ids)]
+
+    feature_schema_hash = hashlib.sha256("\n".join(feature_names).encode("utf-8")).hexdigest()
+    label_payload = [
+        {
+            "sample_id": str(label.get("sample_id")),
+            "decision_time": parse_timestamp(label.get("decision_time")),
+            "action_index": int(label.get("action_index", -1)),
+            "entry": normalized_prices_by_sample.get(str(label.get("sample_id")), [0.0, 0.0, 0.0])[0],
+            "sl": normalized_prices_by_sample.get(str(label.get("sample_id")), [0.0, 0.0, 0.0])[1],
+            "tp": normalized_prices_by_sample.get(str(label.get("sample_id")), [0.0, 0.0, 0.0])[2],
+        }
+        for label in eligible_labels
+    ]
+    dataset_payload = {
+        "schema_version": AUTONOMOUS_DATASET_SCHEMA_VERSION,
+        "target_schema": AUTONOMOUS_DATASET_TARGET,
+        "feature_schema_hash": feature_schema_hash,
+        "identity": resolved_identity,
+        "market": resolved_market,
+        "labels": label_payload,
+    }
+    dataset_id = hashlib.sha256(
+        json.dumps(dataset_payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    ).hexdigest()[:24]
+
+    action_counts = {
+        action: int(np.sum(action_array == index))
+        for action, index in AUTONOMOUS_ACTION_TO_INDEX.items()
+    }
+    label_report = dict(label_bundle.get("report", {})) if isinstance(label_bundle.get("report"), Mapping) else {}
+    warnings = list(label_report.get("warnings", []))
+    warnings.extend(split.get("warnings", []))
+    if not training_ids:
+        warnings.append("No autonomous labels are currently eligible for supervised training.")
+    if action_counts.get("WAIT", 0) == 0:
+        warnings.append("No WAIT samples are enabled for training. Heuristic WAIT labels are disabled by default.")
+    if action_counts.get("BUY", 0) == 0 or action_counts.get("SELL", 0) == 0:
+        warnings.append("The eligible dataset does not contain both BUY and SELL classes.")
+
+    result = {
+        "schema_version": AUTONOMOUS_DATASET_SCHEMA_VERSION,
+        "target": AUTONOMOUS_DATASET_TARGET,
+        "model_target_schema": AUTONOMOUS_DATASET_TARGET,
+        "dataset_id": dataset_id,
+        "identity": resolved_identity,
+        "market": resolved_market,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "features": feature_matrix,
+        "targets": action_array.copy(),
+        "labels": action_array.copy(),
+        "action_targets": action_array,
+        "price_targets": price_target_array,
+        "price_targets_raw": raw_price_target_array,
+        "price_target_masks": price_mask_array,
+        "sample_weights": sample_weight_array,
+        "outcome_targets": outcome_array,
+        "outcome_mask": outcome_mask_array,
+        "feature_names": list(feature_names),
+        "feature_schema": {
+            "version": int(getattr(feature_module, "MARKET_FEATURE_SCHEMA_VERSION", 1)),
+            "feature_count": feature_count,
+            "feature_names": list(feature_names),
+            "sha256": feature_schema_hash,
+            "kind": "MARKET_ONLY_POINT_IN_TIME",
+            "timeframe_order": list(SUPPORTED_TIMEFRAMES),
+        },
+        "target_schema": {
+            "version": int(getattr(label_module, "AUTONOMOUS_LABEL_SCHEMA_VERSION", 1)),
+            "name": AUTONOMOUS_DATASET_TARGET,
+            "action_classes": list(AUTONOMOUS_ACTIONS),
+            "action_to_index": dict(AUTONOMOUS_ACTION_TO_INDEX),
+            "price_fields": list(AUTONOMOUS_PRICE_FIELDS),
+            "price_units": AUTONOMOUS_PRICE_TARGET_UNITS,
+            "raw_price_units": AUTONOMOUS_RAW_PRICE_TARGET_UNITS,
+            "outcome_unknown_value": AUTONOMOUS_OUTCOME_UNKNOWN,
+        },
+        "sample_metadata": sample_metadata,
+        "label_metadata": label_metadata,
+        "candidate_features": candidate_features,
+        "candidate_metadata": candidate_metadata,
+        "candidate_label_metadata": candidate_label_metadata,
+        "all_sample_features": _matrix(
+            [features_by_sample[key] for key in sorted(features_by_sample, key=lambda value: metadata_by_sample[value]["decision_time"])],
+            feature_count,
+            np.float32,
+        ),
+        "all_sample_metadata": [
+            metadata_by_sample[key]
+            for key in sorted(features_by_sample, key=lambda value: metadata_by_sample[value]["decision_time"])
+        ],
+        "splits": split,
+        "label_report": label_report,
+        "excluded_samples": excluded_samples + list(label_bundle.get("excluded", [])),
+        "stats": {
+            "decision_timeline_count": len(timeline_times),
+            "label_count": len(label_records),
+            "feature_ready_label_count": len(features_by_sample),
+            "labelled_example_count": int(action_array.size),
+            "candidate_count": int(candidate_features.shape[0]),
+            "excluded_sample_count": len(excluded_samples) + len(label_bundle.get("excluded", [])),
+            "action_counts": action_counts,
+            "raw_label_action_counts": dict(label_report.get("action_counts", {})),
+            "training_eligible_action_counts": dict(label_report.get("training_eligible_action_counts", {})),
+            "market_candle_counts": {
+                timeframe: len(candle_map.get(timeframe, []))
+                for timeframe in SUPPORTED_TIMEFRAMES
+            },
+
+            "market_history_cache": market_history.cache_info(),
+
+            "unique_feature_decision_times": len(feature_cache_by_decision_time),
+
+            "wait_training_enabled": bool(allow_heuristic_wait_training),
+        },
+        "warnings": warnings,
+    }
+    validation = validate_training_dataset(result)
+    result["validation"] = validation
+    if not validation.get("valid"):
+        result["warnings"] = list(result["warnings"]) + [
+            "Dataset validation failed: " + "; ".join(validation.get("errors", []))
+        ]
+    return result
+
+
+def validate_training_dataset(dataset: Mapping[str, Any]) -> Dict[str, Any]:
+    """Validate autonomous multi-output datasets, or delegate legacy datasets."""
+    if not isinstance(dataset, Mapping):
+        return {"valid": False, "errors": ["Dataset must be a mapping."], "warnings": []}
+    if dataset.get("target") != AUTONOMOUS_DATASET_TARGET:
+        return _validate_legacy_training_dataset(dataset)
+
+    errors: List[str] = []
+    warnings = list(dataset.get("warnings", [])) if isinstance(dataset.get("warnings"), Sequence) and not isinstance(dataset.get("warnings"), (str, bytes)) else []
+    features = np.asarray(dataset.get("features", []), dtype=np.float32)
+    actions = np.asarray(dataset.get("action_targets", dataset.get("targets", [])), dtype=np.int64).reshape(-1)
+    prices = np.asarray(dataset.get("price_targets", []), dtype=np.float32)
+    raw_prices = np.asarray(dataset.get("price_targets_raw", []), dtype=np.float64)
+    masks = np.asarray(dataset.get("price_target_masks", []), dtype=np.bool_)
+    weights = np.asarray(dataset.get("sample_weights", []), dtype=np.float32).reshape(-1)
+    outcomes = np.asarray(dataset.get("outcome_targets", []), dtype=np.int64).reshape(-1)
+    outcome_mask = np.asarray(dataset.get("outcome_mask", []), dtype=np.bool_).reshape(-1)
+
+    if features.ndim != 2:
+        errors.append("features must be a two-dimensional matrix.")
+    if actions.ndim != 1:
+        errors.append("action_targets must be one-dimensional.")
+    if features.ndim == 2:
+        feature_names = dataset.get("feature_names", [])
+        if not isinstance(feature_names, Sequence) or isinstance(feature_names, (str, bytes)):
+            errors.append("feature_names must be a sequence.")
+        elif features.shape[1] != len(feature_names):
+            errors.append("Feature matrix width does not match feature_names.")
+        elif len(set(str(name) for name in feature_names)) != len(feature_names):
+            errors.append("feature_names must be unique.")
+        if not np.all(np.isfinite(features)):
+            errors.append("Feature matrix contains NaN or infinity.")
+    sample_count = int(actions.size)
+    if features.ndim == 2 and features.shape[0] != sample_count:
+        errors.append("Feature row count does not match action target count.")
+    if prices.shape != (sample_count, 3):
+        errors.append("price_targets must have shape (sample_count, 3).")
+    elif not np.all(np.isfinite(prices)):
+        errors.append("price_targets contains NaN or infinity.")
+    if raw_prices.shape != (sample_count, 3):
+        errors.append("price_targets_raw must have shape (sample_count, 3).")
+    elif not np.all(np.isfinite(raw_prices)):
+        errors.append("price_targets_raw contains NaN or infinity.")
+    if masks.shape != (sample_count, 3):
+        errors.append("price_target_masks must have shape (sample_count, 3).")
+    if weights.shape != (sample_count,):
+        errors.append("sample_weights must align with action targets.")
+    elif not np.all(np.isfinite(weights)) or np.any(weights <= 0.0) or np.any(weights > 1.0):
+        errors.append("sample_weights must be finite values in (0, 1].")
+    if outcomes.shape != (sample_count,) or outcome_mask.shape != (sample_count,):
+        errors.append("Outcome targets and masks must align with action targets.")
+    elif not np.all(np.isin(outcomes, (AUTONOMOUS_OUTCOME_UNKNOWN, OUTCOME_SL_FIRST, OUTCOME_TP_FIRST))):
+        errors.append("outcome_targets contains an unsupported value.")
+    elif not np.array_equal(outcome_mask, outcomes != AUTONOMOUS_OUTCOME_UNKNOWN):
+        errors.append("outcome_mask does not match outcome_targets.")
+
+    if actions.size and not np.all(np.isin(actions, tuple(AUTONOMOUS_ACTION_TO_INDEX.values()))):
+        errors.append("action_targets must contain WAIT=0, BUY=1 or SELL=2.")
+    if dataset.get("model_target_schema") != AUTONOMOUS_DATASET_TARGET:
+        errors.append("model_target_schema does not match the autonomous target schema.")
+
+    sample_metadata = dataset.get("sample_metadata", [])
+    label_metadata = dataset.get("label_metadata", [])
+    if not isinstance(sample_metadata, Sequence) or isinstance(sample_metadata, (str, bytes)) or len(sample_metadata) != sample_count:
+        errors.append("sample_metadata must align one-to-one with action targets.")
+        sample_metadata = []
+    if not isinstance(label_metadata, Sequence) or isinstance(label_metadata, (str, bytes)) or len(label_metadata) != sample_count:
+        errors.append("label_metadata must align one-to-one with action targets.")
+        label_metadata = []
+
+    for index in range(min(sample_count, len(sample_metadata), len(label_metadata))):
+        sample = sample_metadata[index]
+        label = label_metadata[index]
+        if not isinstance(sample, Mapping) or not isinstance(label, Mapping):
+            errors.append(f"Sample/label metadata row {index} must be a mapping.")
+            continue
+        decision_time = parse_timestamp(sample.get("decision_time"))
+        cutoff = parse_timestamp(sample.get("feature_cutoff_time"))
+        label_time = parse_timestamp(label.get("decision_time"))
+        available_time = parse_timestamp(sample.get("label_available_at"))
+        if decision_time is None or cutoff != decision_time or label_time != decision_time:
+            errors.append(f"Sample/label metadata row {index} violates decision-time alignment.")
+        if available_time is None or decision_time is None or available_time < decision_time:
+            errors.append(f"Sample metadata row {index} has an invalid label_available_at.")
+        close_map = sample.get("latest_closed_candle_close_time_by_timeframe", {})
+        if isinstance(close_map, Mapping) and decision_time is not None:
+            for timeframe, close_time in close_map.items():
+                parsed_close = parse_timestamp(close_time)
+                if parsed_close is not None and parsed_close > decision_time:
+                    errors.append(f"Sample metadata row {index} contains a future {timeframe} feature candle.")
+        try:
+            action = int(actions[index])
+        except (TypeError, ValueError, OverflowError):
+            action = -1
+        if action == AUTONOMOUS_ACTION_TO_INDEX["WAIT"]:
+            if masks.shape == (sample_count, 3) and np.any(masks[index]):
+                errors.append(f"WAIT sample {index} must not have price target masks.")
+            if prices.shape == (sample_count, 3) and np.any(np.abs(prices[index]) > 1e-8):
+                errors.append(f"WAIT sample {index} must have zero price targets.")
+        elif action in (AUTONOMOUS_ACTION_TO_INDEX["BUY"], AUTONOMOUS_ACTION_TO_INDEX["SELL"]):
+            if masks.shape == (sample_count, 3) and not np.all(masks[index]):
+                errors.append(f"BUY/SELL sample {index} must have all price target masks enabled.")
+            if prices.shape == (sample_count, 3):
+                entry, stop, target = [float(value) for value in prices[index]]
+                if action == AUTONOMOUS_ACTION_TO_INDEX["BUY"] and not stop < entry < target:
+                    errors.append(f"BUY sample {index} violates SL < ENTRY < TP.")
+                if action == AUTONOMOUS_ACTION_TO_INDEX["SELL"] and not target < entry < stop:
+                    errors.append(f"SELL sample {index} violates TP < ENTRY < SL.")
+
+    split = dataset.get("splits", {})
+    if not isinstance(split, Mapping):
+        errors.append("splits must be a mapping.")
+        split = {}
+    all_indices: List[int] = []
+    normalized_splits: Dict[str, List[int]] = {}
+    for name in ("train_indices", "validation_indices", "test_indices"):
+        raw_indices = split.get(name, [])
+        if not isinstance(raw_indices, Sequence) or isinstance(raw_indices, (str, bytes)):
+            errors.append(f"splits.{name} must be a sequence.")
+            raw_indices = []
+        indices: List[int] = []
+        for raw_index in raw_indices:
+            parsed_index = _finite_int(raw_index)
+            if parsed_index is None or parsed_index < 0 or parsed_index >= sample_count:
+                errors.append(f"splits.{name} contains an invalid index.")
+                continue
+            indices.append(parsed_index)
+            all_indices.append(parsed_index)
+        normalized_splits[name] = indices
+        split_times = [
+            parse_timestamp(sample_metadata[index].get("decision_time"))
+            for index in indices
+            if index < len(sample_metadata) and isinstance(sample_metadata[index], Mapping)
+        ]
+        if split_times != sorted(split_times):
+            errors.append(f"splits.{name} is not chronological.")
+    if len(all_indices) != len(set(all_indices)):
+        errors.append("Chronological split indices overlap.")
+    if sample_count and not normalized_splits.get("train_indices"):
+        errors.append("The chronological train split is empty.")
+    if sample_count >= 3 and normalized_splits.get("validation_indices") and normalized_splits.get("test_indices"):
+        val_start = min(int(sample_metadata[index]["decision_time"]) for index in normalized_splits["validation_indices"])
+        test_start = min(int(sample_metadata[index]["decision_time"]) for index in normalized_splits["test_indices"])
+        for index in normalized_splits["train_indices"]:
+            known_at = parse_timestamp(sample_metadata[index].get("label_available_at"))
+            if known_at is None or known_at >= val_start:
+                errors.append(f"Training sample {index} was not purged before the validation boundary.")
+        for index in normalized_splits["validation_indices"]:
+            known_at = parse_timestamp(sample_metadata[index].get("label_available_at"))
+            if known_at is None or known_at >= test_start:
+                errors.append(f"Validation sample {index} was not purged before the test boundary.")
+
+    if sample_count == 0:
+        errors.append("No supervised autonomous samples are available.")
+    unique_actions = set(int(value) for value in actions.tolist()) if actions.size else set()
+    if sample_count and len(unique_actions) < 2:
+        warnings.append("Only one action class is represented in the eligible dataset.")
+
+    return {
+        "valid": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "sample_count": sample_count,
+        "feature_count": int(features.shape[1]) if features.ndim == 2 else 0,
+        "action_counts": {
+            action: int(np.sum(actions == index))
+            for action, index in AUTONOMOUS_ACTION_TO_INDEX.items()
+        },
+        "price_target_count": int(np.sum(np.all(masks, axis=1))) if masks.shape == (sample_count, 3) else 0,
+        "outcome_target_count": int(np.sum(outcome_mask)) if outcome_mask.shape == (sample_count,) else 0,
+    }
+
+
+def make_negative_times(
+    candles_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
+    *,
+    market: Optional[str] = None,
+    setups: Optional[Sequence[Any]] = None,
+    timeframe: Optional[str] = None,
+    sample_every: int = DEFAULT_NEGATIVE_SAMPLE_EVERY,
+    exclusion_seconds: int = DEFAULT_NEGATIVE_EXCLUSION_SECONDS,
+    start_time: Any = None,
+    end_time: Any = None,
+) -> List[Dict[str, Any]]:
+    """Create deterministic, unlabelled no-trade candidate timestamps."""
+    step = _finite_int(sample_every)
+    exclusion = _finite_int(exclusion_seconds)
+    if step is None or step <= 0:
+        raise DatasetValidationError("sample_every must be a positive integer.")
+    if exclusion is None or exclusion < 0:
+        raise DatasetValidationError("exclusion_seconds must be a non-negative integer.")
+
+    candle_map = _normalize_autonomous_candle_map(candles_by_timeframe or {})
+    selected_timeframe = _normalize_timeframe(timeframe)
+    if selected_timeframe is None:
+        available = [item for item in SUPPORTED_TIMEFRAMES if candle_map.get(item)]
+        if not available:
+            return []
+        selected_timeframe = min(available, key=lambda item: TIMEFRAME_SECONDS[item])
+    if selected_timeframe not in SUPPORTED_TIMEFRAMES:
+        raise DatasetValidationError("timeframe is not supported by the active runtime.")
+
+    begin = parse_timestamp(start_time)
+    requested_end = parse_timestamp(end_time)
+    positive_times: List[int] = []
+    active_intervals: List[Tuple[int, int]] = []
+    for item in setups or ():
+        record = _record_dict(item)
+        entry = _setup_entry_time(record)
+        if entry is not None:
+            positive_times.append(entry)
+        trade_end_time = parse_timestamp(record.get("end_time"))
+        if entry is not None and trade_end_time is not None and trade_end_time >= entry:
+            active_intervals.append((entry, trade_end_time))
+
+    duration = int(TIMEFRAME_SECONDS[selected_timeframe])
+    candles = candle_map.get(selected_timeframe, [])
+    output: List[Dict[str, Any]] = []
+    seen: set[int] = set()
+    for index in range(0, len(candles), step):
+        candle_time = _normalize_candle_time(candles[index])
+        if candle_time is None:
+            continue
+        decision_time = candle_time + duration
+        if begin is not None and decision_time < begin:
+            continue
+        if requested_end is not None and decision_time > requested_end:
+            continue
+        if decision_time in seen:
+            continue
+        seen.add(decision_time)
+        if any(abs(decision_time - positive_time) <= exclusion for positive_time in positive_times):
+            continue
+        if any(start <= decision_time <= stop for start, stop in active_intervals):
+            continue
+        output.append({
+            "market": str(market).strip().upper() if market else None,
+            "timeframe": selected_timeframe,
+            "decision_time": decision_time,
+            "feature_cutoff_time": decision_time,
+            "source_candle_time": candle_time,
+            "sample_id": f"NO_TRADE:{str(market or 'MARKET').strip().upper()}:{decision_time}",
+            "sample_type": "UNLABELLED_NO_TRADE_CONTEXT",
+            "target": None,
+            "action_target": None,
+            "training_eligible": False,
+            "exclusion_window_seconds": exclusion,
+        })
+    return output
+
+
+def dataset_to_serializable(dataset: Mapping[str, Any]) -> Dict[str, Any]:
+    """Convert NumPy values recursively to JSON-compatible Python values."""
+    if not isinstance(dataset, Mapping):
+        raise TypeError("dataset must be a mapping.")
+
+    def convert(value: Any) -> Any:
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if isinstance(value, np.generic):
+            return value.item()
+        if isinstance(value, Mapping):
+            return {str(key): convert(item) for key, item in value.items()}
+        if isinstance(value, tuple):
+            return [convert(item) for item in value]
+        if isinstance(value, list):
+            return [convert(item) for item in value]
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return value
+        if is_dataclass(value):
+            try:
+                return convert(asdict(value))
+            except (TypeError, ValueError):
+                return str(value)
+        return str(value)
+
+    return {str(key): convert(value) for key, value in dataset.items()}
+
+
+# ============================================================================
 # PUBLIC EXPORTS
 # ============================================================================
 
@@ -1880,6 +3036,19 @@ __all__ = [
     "DATASET_TARGET",
     "FEATURE_NAMES",
     "FEATURE_COUNT",
+    "LEGACY_FEATURE_NAMES",
+    "LEGACY_FEATURE_COUNT",
+    "AUTONOMOUS_FEATURE_NAMES",
+    "AUTONOMOUS_FEATURE_COUNT",
+    "AUTONOMOUS_DATASET_SCHEMA_VERSION",
+    "AUTONOMOUS_DATASET_TARGET",
+    "AUTONOMOUS_PRICE_TARGET_UNITS",
+    "AUTONOMOUS_RAW_PRICE_TARGET_UNITS",
+    "AUTONOMOUS_ACTIONS",
+    "AUTONOMOUS_ACTION_TO_INDEX",
+    "AUTONOMOUS_INDEX_TO_ACTION",
+    "AUTONOMOUS_PRICE_FIELDS",
+    "AUTONOMOUS_OUTCOME_UNKNOWN",
     "PATTERN_HASH_BUCKETS",
     "EVENT_HASH_BUCKETS",
     "DatasetError",
@@ -1887,6 +3056,7 @@ __all__ = [
     "DatasetDependencyError",
     "parse_timestamp",
     "build_training_dataset",
+    "build_legacy_training_dataset",
     "make_negative_times",
     "validate_training_dataset",
     "dataset_to_serializable",

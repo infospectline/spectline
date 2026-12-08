@@ -291,7 +291,13 @@
 
             <label class="market-selector-label">Testing the generated AI model for a specific market</label>
 
-            <button id="testingButton" class="testing-button">
+            <button
+                id="openTestingViewButton"
+                class="testing-button"
+                type="button"
+                aria-controls="testingView"
+                aria-expanded="false"
+            >
                 TESTING
             </button>
 
@@ -302,6 +308,73 @@
             <button id="updateDataButton" class="update-data-button">
                 UPDATE DATA
             </button>
+
+            </div>
+
+            <!-- TESTING VIEW -->
+            <div id="testingView" style="display: none;">
+
+                <div id="testingMainView">
+
+                    <button
+                        id="testingAnalysisButton"
+                        class="testing-button"
+                        type="button"
+                        disabled
+                        aria-describedby="testingStatus"
+                    >
+                        <span id="testingAnalysisButtonLabel">ANALYSIS</span>
+                    </button>
+
+                    <div class="learning-market-info">
+                        <label class="market-selector-label">MARKET</label>
+                        <div id="testingMarket" class="learning-market-value">
+                            EURUSD
+                        </div>
+                    </div>
+
+                    <div class="learning-market-info">
+                        <label class="market-selector-label">MODEL</label>
+                        <div id="testingSelectedModel" class="learning-market-value">
+                            -
+                        </div>
+                    </div>
+
+                    <div
+                        id="testingModelList"
+                        class="learning-trade-list testing-model-list"
+                        role="listbox"
+                        aria-label="Models available for the active market"
+                        aria-multiselectable="false"
+                    ></div>
+
+                    <div
+                        id="testingEmptyState"
+                        class="learning-geometry-summary"
+                        role="status"
+                        hidden
+                    >
+                        NO MODELS AVAILABLE
+                    </div>
+
+                    <div
+                        id="testingStatus"
+                        class="learning-geometry-summary"
+                        role="status"
+                        aria-live="polite"
+                    ></div>
+
+                    <button
+                        id="testingBackButton"
+                        class="learning-accordion-expand"
+                        type="button"
+                        title="Back to LEARNING"
+                        aria-label="Back to LEARNING"
+                    >
+                        ←
+                    </button>
+
+                </div>
 
             </div>
 
@@ -359,6 +432,9 @@
             <div id="learningDetailView" style="display: none;">
 
                 <div class="learning-detail">
+                    
+                    <!-- DISPLAY FILTERS SLOT -->
+                    <div id="learningDetailDisplayFiltersSlot"></div>
 
                     <div class="learning-detail-title">
                         TRADE #<span id="learningDetailTradeNumber">1</span>

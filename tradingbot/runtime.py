@@ -10,6 +10,7 @@ import asyncio
 import copy
 import hashlib
 import math
+import re
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -70,6 +71,23 @@ def _copy_mapping(value: Any, field_name: str) -> Dict[str, Any]:
     if not isinstance(value, Mapping):
         raise TypeError(f"{field_name} must be a mapping.")
     return copy.deepcopy(dict(value))
+
+
+def _normalize_model_filename(value: Any) -> str:
+    """Validate a model filename without accepting an arbitrary filesystem path."""
+    if value is None:
+        raise ValueError("A model filename is required.")
+    filename = str(value).strip()
+    if (
+        not filename
+        or filename in {".", ".."}
+        or "/" in filename
+        or "\\" in filename
+        or "\x00" in filename
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,240}\.pth", filename, re.IGNORECASE)
+    ):
+        raise ValueError("model_filename must be a safe .pth filename, not a path.")
+    return filename
 
 
 def _validate_identity_match(
@@ -320,6 +338,315 @@ class ManualAnalysisState:
 
 
 # ============================================================================
+# AI TESTING ANALYSIS STATE
+# ============================================================================
+
+@dataclass
+class TestingAnalysisState:
+    """Autonomous AI backtest state, kept separate from manual Learning results."""
+
+    selected_model: Optional[str] = None
+    market: Optional[str] = None
+    model_version: Optional[str] = None
+    run_id: Optional[str] = None
+
+    analysis_status: str = DEFAULT_RUNTIME_STATUS
+    analysis_started: bool = False
+    analysis_completed: bool = False
+    analysis_phase: str = DEFAULT_RUNTIME_STATUS
+    progress: int = 0
+    current_index: int = 0
+    total_candles: int = 0
+    processed_candles: int = 0
+
+    message: str = ""
+    error: Optional[str] = None
+    started_at: Optional[float] = None
+    completed_at: Optional[float] = None
+
+    results: Dict[str, Any] = field(default_factory=dict)
+    current_trades: List[Dict[str, Any]] = field(default_factory=list)
+    prediction_count: int = 0
+    last_prediction_time: Optional[int] = None
+
+    @property
+    def selected_model_filename(self) -> Optional[str]:
+        """Return the selected model filename using the frontend-facing name."""
+        return self.selected_model
+
+    @selected_model_filename.setter
+    def selected_model_filename(self, value: Optional[str]) -> None:
+        if value is None:
+            self.selected_model = None
+        else:
+            self.selected_model = _normalize_model_filename(value)
+
+    @property
+    def ai_results(self) -> Dict[str, Any]:
+        """Return the last completed AI analysis result snapshot."""
+        return copy.deepcopy(self.results)
+
+    def select_model(
+        self,
+        model_filename: str,
+        market: Optional[str] = None,
+    ) -> str:
+        """Select one safe model filename for the requested market."""
+        filename = _normalize_model_filename(model_filename)
+        normalized_market = str(market).strip().upper() if market is not None else self.market
+        if normalized_market is not None and not normalized_market:
+            raise ValueError("market must not be empty.")
+        if self.market is not None and normalized_market is not None:
+            if normalized_market != str(self.market).strip().upper():
+                raise ValueError("The selected model market does not match this runtime.")
+        if filename != self.selected_model:
+            self.model_version = None
+        self.selected_model = filename
+        if normalized_market is not None:
+            self.market = normalized_market
+        return filename
+
+    def reset(
+        self,
+        *,
+        preserve_results: bool = True,
+        preserve_selection: bool = True,
+    ) -> None:
+        """Reset the active AI replay without deleting completed AI results by default."""
+        preserved_results = copy.deepcopy(self.results) if preserve_results else {}
+        preserved_model = self.selected_model if preserve_selection else None
+        preserved_market = self.market if preserve_selection else self.market
+        preserved_version = self.model_version if preserve_selection else None
+
+        self.selected_model = preserved_model
+        self.market = preserved_market
+        self.model_version = preserved_version
+        self.run_id = None
+        self.analysis_status = DEFAULT_RUNTIME_STATUS
+        self.analysis_started = False
+        self.analysis_completed = False
+        self.analysis_phase = DEFAULT_RUNTIME_STATUS
+        self.progress = 0
+        self.current_index = 0
+        self.total_candles = 0
+        self.processed_candles = 0
+        self.message = ""
+        self.error = None
+        self.started_at = None
+        self.completed_at = None
+        self.results = preserved_results
+        self.current_trades = []
+        self.prediction_count = 0
+        self.last_prediction_time = None
+
+    def start(
+        self,
+        *,
+        total_candles: int,
+        model_filename: Optional[str] = None,
+        market: Optional[str] = None,
+        model_version: Optional[str] = None,
+        run_id: Optional[str] = None,
+    ) -> None:
+        """Start a new chart replay while retaining the last completed result."""
+        if model_filename is not None:
+            self.select_model(model_filename, market)
+        elif market is not None:
+            normalized_market = str(market).strip().upper()
+            if self.market is not None and normalized_market != self.market:
+                raise ValueError("The testing market does not match the selected runtime market.")
+            self.market = normalized_market
+        if not self.selected_model:
+            raise ValueError("Select a model before starting AI testing.")
+        if isinstance(total_candles, bool) or int(total_candles) < 2:
+            raise ValueError("At least two chart candles are required for AI testing.")
+
+        self.run_id = str(run_id).strip() if run_id is not None else None
+        self.model_version = str(model_version).strip() if model_version is not None else self.model_version
+        self.analysis_status = "running"
+        self.analysis_started = True
+        self.analysis_completed = False
+        self.analysis_phase = "backtest"
+        self.progress = 0
+        self.current_index = 0
+        self.total_candles = int(total_candles)
+        self.processed_candles = 0
+        self.message = "AI backtest started."
+        self.error = None
+        self.started_at = time.time()
+        self.completed_at = None
+        self.current_trades = []
+        self.prediction_count = 0
+        self.last_prediction_time = None
+
+    def set_analysis_state(
+        self,
+        status: str,
+        phase: Optional[str] = None,
+        *,
+        started: Optional[bool] = None,
+        completed: Optional[bool] = None,
+        message: Optional[str] = None,
+    ) -> None:
+        """Update the AI testing lifecycle fields together."""
+        normalized_status = str(status).strip().lower()
+        if not normalized_status:
+            raise ValueError("Analysis status must not be empty.")
+        self.analysis_status = normalized_status
+        self.analysis_phase = str(phase if phase is not None else normalized_status).strip().lower()
+        if started is not None:
+            self.analysis_started = bool(started)
+        if completed is not None:
+            self.analysis_completed = bool(completed)
+        if message is not None:
+            self.message = str(message)
+        if self.analysis_completed:
+            self.progress = 100
+            self.completed_at = self.completed_at or time.time()
+
+    def update_progress(
+        self,
+        progress: Optional[int] = None,
+        *,
+        current_index: Optional[int] = None,
+        total_candles: Optional[int] = None,
+        message: Optional[str] = None,
+    ) -> int:
+        """Update progress from chart position, not from the number of trades."""
+        if total_candles is not None:
+            if isinstance(total_candles, bool) or int(total_candles) < 0:
+                raise ValueError("total_candles must be a non-negative integer.")
+            self.total_candles = int(total_candles)
+        if current_index is not None:
+            if isinstance(current_index, bool) or int(current_index) < 0:
+                raise ValueError("current_index must be a non-negative integer.")
+            self.current_index = int(current_index)
+
+        if self.total_candles > 0:
+            self.processed_candles = min(self.total_candles, max(0, self.current_index + 1))
+
+        if progress is None:
+            if self.total_candles <= 1:
+                computed = 0 if self.total_candles == 0 else 100
+            else:
+                computed = int(
+                    round(
+                        min(max(self.current_index, 0), self.total_candles - 1)
+                        / (self.total_candles - 1)
+                        * MAX_STARTUP_PROGRESS
+                    )
+                )
+        else:
+            if isinstance(progress, bool):
+                raise TypeError("progress must be an integer between 0 and 100.")
+            computed = int(progress)
+
+        bounded = max(0, min(MAX_STARTUP_PROGRESS, computed))
+        if self.analysis_status == "running":
+            bounded = max(self.progress, bounded)
+        self.progress = bounded
+        if message is not None:
+            self.message = str(message)
+        return self.progress
+
+    def record_prediction(self, prediction: Mapping[str, Any]) -> None:
+        """Record one model decision while enforcing chronological timestamps."""
+        payload = _copy_mapping(prediction, "prediction")
+        decision_time = _timestamp_seconds(
+            payload.get("predicted_at", payload.get("decision_time", payload.get("prediction_time")))
+        )
+        if decision_time is None:
+            raise ValueError("A prediction must contain a valid prediction timestamp.")
+        if self.last_prediction_time is not None and decision_time < self.last_prediction_time:
+            raise ValueError("AI prediction timestamps cannot move backwards within a run.")
+        self.last_prediction_time = decision_time
+        self.prediction_count += 1
+
+    def record_trade(self, trade: Mapping[str, Any]) -> Dict[str, Any]:
+        """Append one AI-generated trade without touching manual Learning trades."""
+        payload = _copy_mapping(trade, "trade")
+        _validate_identity_market = payload.get("market", payload.get("symbol"))
+        if _validate_identity_market is not None and self.market is not None:
+            if str(_validate_identity_market).strip().upper() != self.market:
+                raise ValueError("AI trade market does not match the active testing market.")
+        self.current_trades.append(payload)
+        return copy.deepcopy(payload)
+
+    def complete(self, results: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        """Store the completed AI result independently from MANUAL results."""
+        payload = _copy_mapping(results, "results") if results is not None else {}
+        if "trades" not in payload:
+            payload["trades"] = copy.deepcopy(self.current_trades)
+        payload.setdefault("symbol", self.market)
+        payload.setdefault("model_filename", self.selected_model)
+        payload.setdefault("model_version", self.model_version)
+        payload.setdefault("prediction_count", self.prediction_count)
+        payload.setdefault("processed_candles", self.processed_candles)
+        payload.setdefault("total_candles", self.total_candles)
+        self.results = payload
+        self.analysis_status = "completed"
+        self.analysis_started = True
+        self.analysis_completed = True
+        self.analysis_phase = "completed"
+        self.progress = 100
+        if self.total_candles > 0:
+            self.current_index = self.total_candles - 1
+            self.processed_candles = self.total_candles
+        self.message = str(payload.get("message", "AI backtest completed."))
+        self.error = None
+        self.completed_at = time.time()
+        return copy.deepcopy(self.results)
+
+    def fail(self, error: Any) -> None:
+        """Record a failed AI analysis without discarding the previous completed result."""
+        self.analysis_status = "error"
+        self.analysis_phase = "error"
+        self.analysis_started = True
+        self.analysis_completed = False
+        self.error = str(error)
+        self.message = self.error
+        self.completed_at = time.time()
+
+    def pause(self, message: str = "AI backtest paused.") -> None:
+        """Pause an interrupted AI backtest while preserving completed results."""
+        if self.analysis_status == "running":
+            self.analysis_status = "paused"
+            self.analysis_phase = "paused"
+            self.analysis_completed = False
+            self.message = str(message)
+
+    def clear_results(self) -> None:
+        """Explicitly clear the previous completed AI result snapshot."""
+        self.results = {}
+
+    def as_dict(self) -> Dict[str, Any]:
+        """Return frontend-safe AI testing metadata and a copy of completed results."""
+        return {
+            "selected_model_filename": self.selected_model,
+            "testing_market": self.market,
+            "testing_model_version": self.model_version,
+            "testing_run_id": self.run_id,
+            "testing_analysis_status": self.analysis_status,
+            "testing_analysis_started": self.analysis_started,
+            "testing_analysis_completed": self.analysis_completed,
+            "testing_analysis_phase": self.analysis_phase,
+            "testing_analysis_progress": self.progress,
+            "testing_progress": self.progress,
+            "testing_current_index": self.current_index,
+            "testing_total_candles": self.total_candles,
+            "testing_processed_candles": self.processed_candles,
+            "testing_analysis_message": self.message,
+            "testing_analysis_error": self.error,
+            "testing_analysis_results": copy.deepcopy(self.results),
+            "ai_analysis_results": copy.deepcopy(self.results),
+            "testing_current_trades": copy.deepcopy(self.current_trades),
+            "testing_prediction_count": self.prediction_count,
+            "testing_started_at": self.started_at,
+            "testing_completed_at": self.completed_at,
+        }
+
+
+# ============================================================================
 # TRADINGBOT RUNTIME CONTEXT
 # ============================================================================
 
@@ -355,12 +682,18 @@ class RuntimeContext:
     startup_progress: int = 0
     startup_message: str = "Starting backend..."
 
+    # Operation source is retained for legacy backend compatibility.
     results_source: str = "testing"
     manual_analysis: ManualAnalysisState = field(default_factory=ManualAnalysisState)
 
     training_progress: int = 0
     training_stage: str = "idle"
     training_message: str = ""
+
+    # UPDATE DATA lifecycle state
+    update_data_status: str = field(default="idle", kw_only=True)
+    update_data_result: Optional[Dict[str, Any]] = field(default=None, kw_only=True)
+    update_data_request_id: Optional[str] = field(default=None, kw_only=True)
 
     websocket_clients: Set[Any] = field(default_factory=set)
     tasks: Dict[str, Any] = field(default_factory=dict)
@@ -374,6 +707,13 @@ class RuntimeContext:
         compare=False,
     )
 
+    # These fields are keyword-only so existing positional construction remains compatible.
+    testing_analysis: TestingAnalysisState = field(
+        default_factory=TestingAnalysisState,
+        kw_only=True,
+    )
+    trade_display_source: str = field(default="ai", kw_only=True)
+
     def __post_init__(self) -> None:
         if not isinstance(self.identity, ClientIdentity):
             raise TypeError("identity must be a ClientIdentity instance.")
@@ -381,6 +721,11 @@ class RuntimeContext:
         if not isinstance(self.ai_checkpoint, dict):
             raise TypeError("ai_checkpoint must be a dictionary.")
         self.startup_progress = max(0, min(MAX_STARTUP_PROGRESS, int(self.startup_progress)))
+        if self.testing_analysis.market is None:
+            self.testing_analysis.market = self.market
+        elif str(self.testing_analysis.market).strip().upper() != self.market:
+            raise ValueError("Testing analysis market does not match runtime identity.")
+        self.trade_display_source = self._normalize_trade_display_source(self.trade_display_source)
         self.get_session(self.active_timeframe)
 
     @property
@@ -579,6 +924,130 @@ class RuntimeContext:
                 self.get_session(normalized).pending_setup = None
             self.last_activity_at = time.time()
 
+    @staticmethod
+    def _normalize_trade_display_source(source: Any) -> str:
+        """Normalize the chart/result selector to MANUAL or AI."""
+        normalized = str(source).strip().lower()
+        aliases = {
+            "manual": "manual",
+            "manual_trade": "manual",
+            "manual_trades": "manual",
+            "learning": "manual",
+            "ai": "ai",
+            "ai_trade": "ai",
+            "ai_trades": "ai",
+            "testing": "ai",
+        }
+        if normalized not in aliases:
+            raise ValueError("trade display source must be 'manual' or 'ai'.")
+        return aliases[normalized]
+
+    def set_trade_display_source(self, source: str) -> str:
+        """Switch the visible trade and result source without changing either analysis."""
+        normalized = self._normalize_trade_display_source(source)
+        with self.lock:
+            self.trade_display_source = normalized
+            self.last_activity_at = time.time()
+        return normalized
+
+    def select_testing_model(self, model_filename: str) -> str:
+        """Select one model filename for this runtime's market-specific testing view."""
+        with self.lock:
+            selected = self.testing_analysis.select_model(model_filename, self.market)
+            self.last_activity_at = time.time()
+            return selected
+
+    def start_testing_analysis(
+        self,
+        total_candles: int,
+        *,
+        model_filename: Optional[str] = None,
+        model_version: Optional[str] = None,
+        run_id: Optional[str] = None,
+    ) -> None:
+        """Start AI chart testing without resetting MANUAL analysis or trade state."""
+        with self.lock:
+            self.testing_analysis.start(
+                total_candles=total_candles,
+                model_filename=model_filename,
+                market=self.market,
+                model_version=model_version,
+                run_id=run_id,
+            )
+            self.last_activity_at = time.time()
+
+    def update_testing_progress(
+        self,
+        current_index: int,
+        total_candles: Optional[int] = None,
+        *,
+        message: Optional[str] = None,
+    ) -> int:
+        """Update AI progress according to the chart position, independent of trade count."""
+        with self.lock:
+            progress = self.testing_analysis.update_progress(
+                current_index=current_index,
+                total_candles=(
+                    total_candles
+                    if total_candles is not None
+                    else self.testing_analysis.total_candles
+                ),
+                message=message,
+            )
+            self.last_activity_at = time.time()
+            return progress
+
+    def record_ai_testing_trade(self, trade: Mapping[str, Any]) -> Dict[str, Any]:
+        """Store one AI testing trade separately from the active manual session."""
+        _validate_identity_match(trade, self.identity)
+        with self.lock:
+            payload = self.testing_analysis.record_trade(trade)
+            self.last_activity_at = time.time()
+            return payload
+
+    def complete_testing_analysis(
+        self,
+        results: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Commit completed AI results without modifying MANUAL analysis results."""
+        with self.lock:
+            payload = self.testing_analysis.complete(results)
+            self.last_activity_at = time.time()
+            return payload
+
+    def fail_testing_analysis(self, error: Any) -> None:
+        """Mark the AI backtest as failed while keeping its last completed results."""
+        with self.lock:
+            self.testing_analysis.fail(error)
+            self.last_activity_at = time.time()
+
+    def pause_testing_analysis(self, message: str = "AI backtest paused.") -> None:
+        """Pause the active AI backtest without changing MANUAL analysis."""
+        with self.lock:
+            self.testing_analysis.pause(message)
+            self.last_activity_at = time.time()
+
+    def reset_testing_analysis(
+        self,
+        *,
+        preserve_results: bool = True,
+        preserve_selection: bool = True,
+    ) -> None:
+        """Reset AI testing lifecycle state without resetting MANUAL analysis."""
+        with self.lock:
+            self.testing_analysis.reset(
+                preserve_results=preserve_results,
+                preserve_selection=preserve_selection,
+            )
+            self.last_activity_at = time.time()
+
+    def get_visible_analysis_results(self) -> Dict[str, Any]:
+        """Return a copy of the result set selected by the chart trade display switch."""
+        with self.lock:
+            if self.trade_display_source == "manual":
+                return copy.deepcopy(self.manual_analysis.results)
+            return copy.deepcopy(self.testing_analysis.results)
+
     def set_ai_artifacts(
         self,
         model: Any,
@@ -664,6 +1133,50 @@ class RuntimeContext:
             if message is not None:
                 self.training_message = str(message)
 
+            self.last_activity_at = time.time()
+
+    def set_update_data_state(
+        self,
+        status: str,
+        *,
+        request_id: Optional[str] = None,
+        result: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        """Store the UPDATE DATA lifecycle state for this runtime."""
+
+        normalized_status = str(status).strip().lower()
+
+        allowed_statuses = {
+            "idle",
+            "running",
+            "completed",
+            "failed",
+        }
+
+        if normalized_status not in allowed_statuses:
+            raise ValueError(
+                f"Invalid update data status: {normalized_status}"
+            )
+
+        normalized_request_id = (
+            str(request_id).strip()
+            if request_id is not None
+            else None
+        )
+
+        if not normalized_request_id:
+            normalized_request_id = None
+
+        result_payload = (
+            _copy_mapping(result, "update_data_result")
+            if result is not None
+            else None
+        )
+
+        with self.lock:
+            self.update_data_status = normalized_status
+            self.update_data_request_id = normalized_request_id
+            self.update_data_result = result_payload
             self.last_activity_at = time.time()
 
     def set_task(self, task_name: str, task: Any) -> None:
@@ -753,10 +1266,18 @@ class RuntimeContext:
                 "training_progress": self.training_progress,
                 "training_stage": self.training_stage,
                 "training_message": self.training_message,
+                "update_data_status": self.update_data_status,
+                "update_data_result": copy.deepcopy(self.update_data_result),
+                "update_data_request_id": self.update_data_request_id,
                 "connected_clients": len(self.websocket_clients),
                 "active_tasks": sorted(self.tasks),
                 "candles_loaded": len(self.get_chart_data()),
                 "pending_setup": self.get_pending_setup() is not None,
+                "results_source": self.results_source,
+                "trade_display_source": self.trade_display_source,
+                "manual_analysis": self.manual_analysis.as_dict(),
+                "manual_analysis_results": copy.deepcopy(self.manual_analysis.results),
+                **self.testing_analysis.as_dict(),
                 "created_at": self.created_at,
                 "last_activity_at": self.last_activity_at,
             }
@@ -894,6 +1415,8 @@ async def cancel_runtime_tasks(runtime: RuntimeContext) -> None:
             session.running = False
             if session.analysis_status == "running":
                 session.pause_if_running()
+        if any(name in {"testing", "ai_testing", "testing_analysis"} for name, _ in task_items):
+            runtime.testing_analysis.pause("AI backtest was cancelled.")
         runtime.last_activity_at = time.time()
 
 
@@ -937,6 +1460,7 @@ __all__ = [
     "DEFAULT_LAST_MODEL_ENTRY_INDEX",
     "TradingSessionState",
     "ManualAnalysisState",
+    "TestingAnalysisState",
     "RuntimeContext",
     "RuntimeRegistry",
     "RUNTIME_REGISTRY",

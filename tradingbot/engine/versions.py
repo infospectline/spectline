@@ -319,6 +319,390 @@ def _validate_checksum(value: Any) -> str:
     return normalized
 
 
+def _autonomous_model_contract() -> Dict[str, Any]:
+    """Load the active autonomous model contract from engine settings."""
+    try:
+        from .settings import (
+            ACTION_CLASSES,
+            ACTION_TO_INDEX,
+            MODEL_FORMAT_VERSION,
+            MODEL_OUTPUT_HEADS,
+            MODEL_TARGET_SCHEMA,
+            PRICE_PARAMETERIZATION,
+            PRICE_TARGET_FIELDS,
+            PRICE_TARGET_UNITS,
+            MODEL_INPUT_TIMEFRAME_ORDER,
+        )
+    except ImportError:
+        try:
+            from engine.settings import (
+                ACTION_CLASSES,
+                ACTION_TO_INDEX,
+                MODEL_FORMAT_VERSION,
+                MODEL_OUTPUT_HEADS,
+                MODEL_TARGET_SCHEMA,
+                PRICE_PARAMETERIZATION,
+                PRICE_TARGET_FIELDS,
+                PRICE_TARGET_UNITS,
+                MODEL_INPUT_TIMEFRAME_ORDER,
+            )
+        except ImportError as error:
+            raise VersionValidationError(
+                "The autonomous model contract is unavailable from engine.settings."
+            ) from error
+
+    return {
+        "model_format_version": int(MODEL_FORMAT_VERSION),
+        "model_target_schema": str(MODEL_TARGET_SCHEMA),
+        "action_classes": list(ACTION_CLASSES),
+        "action_to_index": {str(key): int(value) for key, value in ACTION_TO_INDEX.items()},
+        "price_target_fields": list(PRICE_TARGET_FIELDS),
+        "price_target_units": str(PRICE_TARGET_UNITS),
+        "price_parameterization": str(PRICE_PARAMETERIZATION),
+        "model_output_heads": list(MODEL_OUTPUT_HEADS),
+        "timeframe_order": [str(item).strip().upper() for item in MODEL_INPUT_TIMEFRAME_ORDER],
+    }
+
+
+def _load_torch_checkpoint(path: Path) -> Mapping[str, Any]:
+    """Load a tensor-only checkpoint without allowing arbitrary pickle globals."""
+    try:
+        import torch
+    except ImportError as error:
+        raise VersionValidationError(
+            "PyTorch is required to register an autonomous .pth model."
+        ) from error
+
+    try:
+        checkpoint = torch.load(
+            str(path),
+            map_location="cpu",
+            weights_only=True,
+        )
+    except TypeError as error:
+        raise VersionValidationError(
+            "This PyTorch version does not support safe weights_only checkpoint loading. "
+            "Upgrade PyTorch before registering autonomous models."
+        ) from error
+    except Exception as error:
+        raise VersionValidationError(
+            "The model checkpoint could not be safely loaded."
+        ) from error
+
+    if not isinstance(checkpoint, Mapping):
+        raise VersionValidationError("The model checkpoint must contain a mapping.")
+    return checkpoint
+
+
+def _require_sequence(value: Any, field_name: str) -> List[Any]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        raise VersionValidationError(f"Checkpoint {field_name} must be a sequence.")
+    return list(value)
+
+
+def _validate_autonomous_model_artifact(
+    artifact_path: Path,
+    *,
+    identity: Mapping[str, str],
+    market: str,
+    metadata: Optional[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """Validate the actual checkpoint and registry metadata before registration."""
+    if artifact_path.suffix.lower() != ".pth":
+        raise VersionValidationError("Autonomous model artifacts must use the .pth extension.")
+    if artifact_path.is_symlink() or not artifact_path.is_file():
+        raise VersionValidationError("Model artifact must be a regular, non-symlink file.")
+    if not isinstance(metadata, Mapping):
+        raise VersionValidationError("Autonomous model registration requires checkpoint metadata.")
+
+    contract = _autonomous_model_contract()
+    checkpoint = _load_torch_checkpoint(artifact_path)
+
+    expected_format = contract["model_format_version"]
+    expected_target = contract["model_target_schema"]
+    for key in ("format_version", "model_format_version"):
+        try:
+            actual = int(checkpoint.get(key, -1))
+        except (TypeError, ValueError, OverflowError) as error:
+            raise VersionValidationError(f"Checkpoint {key} is missing or invalid.") from error
+        if actual != expected_format:
+            raise VersionValidationError(
+                f"Checkpoint {key}={actual} is incompatible with model format {expected_format}."
+            )
+
+    target_values = (
+        checkpoint.get("model_target_schema"),
+        checkpoint.get("target_schema"),
+    )
+    summary = checkpoint.get("training_summary")
+    inference = checkpoint.get("inference_metadata")
+    architecture = checkpoint.get("model_architecture")
+    scaler = checkpoint.get("scaler")
+    model_state = checkpoint.get("model_state")
+    for name, value in (
+        ("training_summary", summary),
+        ("inference_metadata", inference),
+        ("model_architecture", architecture),
+        ("scaler", scaler),
+        ("model_state", model_state),
+    ):
+        if not isinstance(value, Mapping):
+            raise VersionValidationError(f"Checkpoint {name} is missing or malformed.")
+
+    target_values += (
+        summary.get("model_target_schema"),
+        inference.get("model_target_schema"),
+    )
+    if any(str(value or "").strip().upper() != expected_target for value in target_values):
+        raise VersionValidationError("Checkpoint target schema is not the active autonomous schema.")
+
+    checkpoint_identity = checkpoint.get("identity")
+    if not isinstance(checkpoint_identity, Mapping):
+        raise VersionValidationError("Checkpoint identity is missing or malformed.")
+    normalized_checkpoint_identity = _identity_mapping(checkpoint_identity)
+    if normalized_checkpoint_identity != dict(identity):
+        raise VersionValidationError("Checkpoint identity does not match the requested TradingBot.")
+    checkpoint_market = _normalize_market(checkpoint.get("market", ""))
+    if checkpoint_market != _normalize_market(market) or checkpoint_market != identity["market"]:
+        raise VersionValidationError("Checkpoint market does not match the requested market.")
+
+    try:
+        input_size = int(checkpoint.get("input_size", 0))
+        checkpoint_schema_version = int(checkpoint.get("checkpoint_schema_version", 0))
+        inference_schema_version = int(checkpoint.get("inference_metadata_version", 0))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise VersionValidationError("Checkpoint schema or input dimensions are invalid.") from error
+    if input_size <= 0 or checkpoint_schema_version <= 0 or inference_schema_version <= 0:
+        raise VersionValidationError("Checkpoint schema versions and input_size must be positive.")
+
+    action_classes = _require_sequence(checkpoint.get("action_classes"), "action_classes")
+    price_fields = _require_sequence(checkpoint.get("price_target_fields"), "price_target_fields")
+    output_heads = _require_sequence(checkpoint.get("model_output_heads"), "model_output_heads")
+    if action_classes != contract["action_classes"]:
+        raise VersionValidationError("Checkpoint action classes do not match the active model contract.")
+    if price_fields != contract["price_target_fields"]:
+        raise VersionValidationError("Checkpoint price target fields do not match the active model contract.")
+    if output_heads != contract["model_output_heads"]:
+        raise VersionValidationError("Checkpoint output heads do not match the active model contract.")
+    if checkpoint.get("action_to_index") != contract["action_to_index"]:
+        raise VersionValidationError("Checkpoint action index mapping is incompatible.")
+    for key in ("price_target_units", "price_parameterization"):
+        if str(checkpoint.get(key, "")) != contract[key]:
+            raise VersionValidationError(f"Checkpoint {key} is incompatible.")
+
+    expected_architecture_heads = {
+        "action": contract["action_classes"],
+        "price": contract["price_target_fields"],
+        "outcome": "TP_BEFORE_SL_AUXILIARY",
+    }
+    if int(architecture.get("architecture_version", -1)) != expected_format:
+        raise VersionValidationError("Nested model architecture version is incompatible.")
+    if architecture.get("heads") != expected_architecture_heads:
+        raise VersionValidationError("Nested model output head contract is incompatible.")
+
+    for key in (
+        "action_classes",
+        "action_to_index",
+        "price_target_fields",
+        "price_target_units",
+        "price_parameterization",
+        "outcome_target",
+        "model_output_heads",
+    ):
+        expected = (
+            "TP_BEFORE_SL_AUXILIARY"
+            if key == "outcome_target"
+            else contract[key]
+        )
+        if inference.get(key) != expected:
+            raise VersionValidationError(f"Inference metadata {key} is incompatible.")
+
+    try:
+        if int(inference.get("schema_version", -1)) != inference_schema_version:
+            raise VersionValidationError("Inference metadata schema version is inconsistent.")
+    except (TypeError, ValueError, OverflowError) as error:
+        raise VersionValidationError("Inference metadata schema version is invalid.") from error
+
+    feature_names = _require_sequence(checkpoint.get("feature_names"), "feature_names")
+    feature_names = [str(item).strip() for item in feature_names]
+    if len(feature_names) != input_size or any(not item for item in feature_names):
+        raise VersionValidationError("Checkpoint feature names do not match input_size.")
+    if len(set(feature_names)) != len(feature_names):
+        raise VersionValidationError("Checkpoint feature names contain duplicates.")
+
+    scaler_names = _require_sequence(scaler.get("feature_names"), "scaler.feature_names")
+    scaler_names = [str(item).strip() for item in scaler_names]
+    if scaler_names != feature_names:
+        raise VersionValidationError("Embedded scaler feature order does not match the checkpoint.")
+    timeframe_order = _require_sequence(scaler.get("timeframe_order"), "scaler.timeframe_order")
+    normalized_timeframes = [str(item).strip().upper() for item in timeframe_order]
+    if normalized_timeframes != contract["timeframe_order"]:
+        raise VersionValidationError("Embedded scaler timeframe order does not match the active contract.")
+    if str(scaler.get("fit_scope", "")).strip().upper() != "TRAIN_SPLIT_ONLY":
+        raise VersionValidationError("Autonomous model scaler must be fitted on TRAIN rows only.")
+    try:
+        fit_sample_count = int(scaler.get("fit_sample_count", 0))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise VersionValidationError("Embedded scaler TRAIN sample count is invalid.") from error
+    if fit_sample_count <= 0:
+        raise VersionValidationError("Embedded scaler has no TRAIN samples.")
+
+    mean = np.asarray(scaler.get("mean", []), dtype=np.float64).reshape(-1)
+    std = np.asarray(scaler.get("std", []), dtype=np.float64).reshape(-1)
+    if mean.size != input_size or std.size != input_size:
+        raise VersionValidationError("Embedded scaler dimensions do not match model input_size.")
+    if not np.all(np.isfinite(mean)) or not np.all(np.isfinite(std)) or np.any(std <= 0.0):
+        raise VersionValidationError("Embedded scaler contains invalid normalization values.")
+
+    calculated_feature_hash = _sha256_bytes("\n".join(feature_names).encode("utf-8"))
+    declared_hashes = (
+        checkpoint.get("feature_schema_hash"),
+        scaler.get("feature_schema_hash"),
+        inference.get("feature_schema_hash"),
+    )
+    normalized_hashes = [str(value or "").strip().lower() for value in declared_hashes]
+    if any(not _SHA256_PATTERN.fullmatch(value) for value in normalized_hashes):
+        raise VersionValidationError("Checkpoint feature schema SHA-256 is missing or invalid.")
+    if len(set(normalized_hashes)) != 1 or normalized_hashes[0] != calculated_feature_hash:
+        raise VersionValidationError("Checkpoint feature names and schema hashes do not match.")
+
+    required_head_prefixes = tuple(f"{name}." for name in contract["model_output_heads"])
+    state_keys = [str(key) for key in model_state.keys()]
+    missing_heads = [prefix[:-1] for prefix in required_head_prefixes if not any(key.startswith(prefix) for key in state_keys)]
+    if missing_heads:
+        raise VersionValidationError(
+            "Checkpoint model_state is missing output heads: " + ", ".join(missing_heads)
+        )
+
+    model_class_module = str(checkpoint.get("model_class_module", "")).strip()
+    model_class_name = str(checkpoint.get("model_class_name", "")).strip()
+    if not model_class_module or model_class_name != "TradingMicroModel":
+        raise VersionValidationError("Checkpoint model class is not the autonomous TradingMicroModel.")
+
+    supplied_metadata = dict(metadata)
+    expected_metadata = {
+        "model_format_version": expected_format,
+        "model_target_schema": expected_target,
+        "action_classes": contract["action_classes"],
+        "action_to_index": contract["action_to_index"],
+        "price_target_fields": contract["price_target_fields"],
+        "price_target_units": contract["price_target_units"],
+        "price_parameterization": contract["price_parameterization"],
+        "model_output_heads": contract["model_output_heads"],
+        "input_size": input_size,
+        "feature_schema_hash": calculated_feature_hash,
+        "scaler_format": "engine_scaling",
+        "scaler_version_id": checkpoint.get("scaler_version_id"),
+        "dataset_version_id": checkpoint.get("dataset_version_id"),
+        "model_class": {
+            "model_class_module": model_class_module,
+            "model_class_name": model_class_name,
+        },
+    }
+    optional_metadata_fields = {"action_to_index"}
+    for key, expected in expected_metadata.items():
+        if key not in supplied_metadata and key in optional_metadata_fields:
+            continue
+        actual = supplied_metadata.get(key)
+        if actual != expected:
+            raise VersionValidationError(f"Registry metadata {key} does not match the checkpoint.")
+    for key in optional_metadata_fields:
+        if key in expected_metadata:
+            supplied_metadata.setdefault(key, expected_metadata[key])
+    try:
+        metadata_hidden = [int(value) for value in supplied_metadata.get("hidden_sizes", [])]
+        checkpoint_hidden = [int(value) for value in checkpoint.get("hidden_sizes", [])]
+    except (TypeError, ValueError, OverflowError) as error:
+        raise VersionValidationError("Model hidden sizes are invalid.") from error
+    if not metadata_hidden or metadata_hidden != checkpoint_hidden:
+        raise VersionValidationError("Registry hidden_sizes do not match the checkpoint.")
+
+    if not supplied_metadata.get("scaler_version_id") or not supplied_metadata.get("dataset_version_id"):
+        raise VersionValidationError("Autonomous models must reference immutable dataset and scaler versions.")
+
+    supplied_metadata.update(
+        {
+            "checkpoint_schema_version": checkpoint_schema_version,
+            "inference_metadata_version": inference_schema_version,
+            "feature_count": input_size,
+            "feature_names": feature_names,
+            "timeframe_order": normalized_timeframes,
+            "feature_schema_version": int(scaler.get("feature_schema_version", 0)),
+            "feature_schema_kind": str(scaler.get("feature_schema_kind", "")),
+            "scaler_fit_scope": "TRAIN_SPLIT_ONLY",
+            "scaler_fit_sample_count": fit_sample_count,
+            "market": _normalize_market(market),
+        }
+    )
+    return supplied_metadata
+
+
+def _validate_model_registry_metadata(metadata: Mapping[str, Any]) -> None:
+    """Ensure a registered model still declares the current autonomous contract."""
+    contract = _autonomous_model_contract()
+    if not isinstance(metadata, Mapping):
+        raise VersionValidationError("Model registry metadata is malformed.")
+    try:
+        version = int(metadata.get("model_format_version", -1))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise VersionValidationError("Model registry format version is invalid.") from error
+    if version != contract["model_format_version"]:
+        raise VersionValidationError("Model registry format version is not supported.")
+    if str(metadata.get("model_target_schema", "")).strip().upper() != contract["model_target_schema"]:
+        raise VersionValidationError("Model registry target schema is not supported.")
+    for key in (
+        "action_classes",
+        "action_to_index",
+        "price_target_fields",
+        "price_target_units",
+        "price_parameterization",
+        "model_output_heads",
+    ):
+        if metadata.get(key) != contract[key]:
+            raise VersionValidationError(f"Model registry {key} contract is incompatible.")
+
+
+def _validate_model_approval_evidence(validation_metadata: Mapping[str, Any]) -> None:
+    """Require held-out evaluation and an independent execution backtest before approval."""
+    if not isinstance(validation_metadata, Mapping):
+        raise VersionValidationError("Model approval requires explicit evaluation evidence.")
+    if validation_metadata.get("passed") is not True or validation_metadata.get("evaluation_passed") is not True:
+        raise VersionValidationError("Model evaluation did not explicitly pass.")
+    if str(validation_metadata.get("evaluated_split", "")).strip().lower() != "test":
+        raise VersionValidationError("Model approval requires the held-out TEST split.")
+    contract = _autonomous_model_contract()
+    if str(validation_metadata.get("model_target_schema", "")).strip().upper() != contract["model_target_schema"]:
+        raise VersionValidationError("Evaluation evidence uses an incompatible target schema.")
+
+    for key in ("evaluation_artifact_sha256", "model_artifact_sha256"):
+        if not _SHA256_PATTERN.fullmatch(str(validation_metadata.get(key, "")).strip().lower()):
+            raise VersionValidationError(f"Model approval evidence has an invalid {key}.")
+    if not str(validation_metadata.get("evaluation_version_id", "")).strip():
+        raise VersionValidationError("Model approval evidence is missing evaluation_version_id.")
+
+    metrics = validation_metadata.get("metrics")
+    if not isinstance(metrics, Mapping):
+        raise VersionValidationError("Model approval evidence is missing evaluation metrics.")
+    if not isinstance(metrics.get("action"), Mapping) or not isinstance(metrics.get("price_levels"), Mapping):
+        raise VersionValidationError("Model approval requires action and price-level evaluation metrics.")
+    trade = metrics.get("trade_performance")
+    if not isinstance(trade, Mapping):
+        raise VersionValidationError("Model approval requires independent trade-performance metrics.")
+    if trade.get("available") is not True or trade.get("scope_verified") is not True:
+        raise VersionValidationError("Model approval requires a verified historical execution backtest.")
+    if str(trade.get("value_unit", "")).upper() != "R_MULTIPLE":
+        raise VersionValidationError("Model approval requires trade results in R multiples.")
+    try:
+        trade_count = int(trade.get("trade_count", 0))
+        profit_factor = float(trade.get("profit_factor"))
+        expectancy_r = float(trade.get("expectancy_r"))
+        drawdown_r = float(trade.get("maximum_drawdown_r"))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise VersionValidationError("Model approval trade metrics are incomplete.") from error
+    if trade_count <= 0 or not all(np.isfinite(value) for value in (profit_factor, expectancy_r, drawdown_r)):
+        raise VersionValidationError("Model approval trade metrics must be finite and include trades.")
+
+
 def _validate_catalog_payload(payload: Mapping[str, Any], market: str, version_id: str) -> Dict[str, Any]:
     if int(payload.get("catalog_schema_version", -1)) != 1:
         raise VersionValidationError("Unsupported pattern catalog schema version.")
@@ -641,49 +1025,60 @@ def _next_model_artifact_path(
     market: str,
     *,
     timeout: float,
+    registry_root: Optional[Path] = None,
 ) -> Iterator[Path]:
-    """Reserve the next market model filename without overwriting old models."""
+    """Reserve the next immutable model filename inside MODELS/<MARKET>."""
+    normalized_market = _normalize_market(market)
+    market_stem = normalized_market.lower()
 
-    paths = _client_paths_for_identity(identity)
+    if registry_root is None:
+        paths = _client_paths_for_identity(identity)
+        models_directory = Path(paths.models_root).expanduser().resolve()
+        runtime_directory = Path(paths.runtime_root).expanduser().resolve()
+    else:
+        models_directory = (
+            Path(registry_root).expanduser().resolve()
+            / "MODELS"
+            / normalized_market
+        )
+        runtime_directory = models_directory / "RUNTIME"
 
-    models_directory = Path(paths.models_root).expanduser().resolve()
-    runtime_directory = Path(paths.runtime_root).expanduser().resolve()
+    if models_directory.name.upper() != normalized_market:
+        raise VersionValidationError(
+            "Resolved model directory does not match MODELS/<MARKET>."
+        )
+    if runtime_directory != models_directory / "RUNTIME":
+        raise VersionValidationError(
+            "Model runtime directory must be inside MODELS/<MARKET>/RUNTIME."
+        )
 
     models_directory.mkdir(parents=True, exist_ok=True)
     runtime_directory.mkdir(parents=True, exist_ok=True)
-
-    market_stem = _normalize_market(market).lower()
 
     filename_pattern = re.compile(
         rf"^{re.escape(market_stem)}(?:_(\d+))?\.pth$",
         re.IGNORECASE,
     )
-
     lock_path = runtime_directory / ".model-version-sequence.lock"
 
     with _file_lock(lock_path, timeout=timeout):
-        used_indices = []
-
+        used_indices = set()
         for candidate in models_directory.iterdir():
-            if not candidate.is_file():
+            if candidate.is_symlink() or not candidate.is_file():
                 continue
-
             match = filename_pattern.fullmatch(candidate.name)
-
             if match:
-                used_indices.append(
-                    int(match.group(1)) if match.group(1) else 0
-                )
+                used_indices.add(int(match.group(1)) if match.group(1) else 0)
 
-        next_index = max(used_indices, default=-1) + 1
-
-        filename = (
-            f"{market_stem}.pth"
-            if next_index == 0
-            else f"{market_stem}_{next_index}.pth"
-        )
-
-        yield models_directory / filename
+        # Numbered versions start at 1. The unsuffixed market.pth remains a legacy/default slot.
+        next_index = max(used_indices, default=0) + 1
+        filename = f"{market_stem}_{next_index}.pth"
+        destination = models_directory / filename
+        if destination.exists():
+            raise VersionConflictError(
+                f"The next model version path is unexpectedly occupied: {destination}"
+            )
+        yield destination
 
 
 def _append_jsonl(path: Path, record: Mapping[str, Any]) -> None:
@@ -784,64 +1179,6 @@ class VersionRegistry:
             raise VersionValidationError(
                 "lock_timeout must be positive."
             )
-
-        def _remember_scope_runtime_root(
-            self,
-            scope_key: str,
-            runtime_root: Path,
-        ) -> None:
-            """
-            Remember the runtime directory that owns one registry scope.
-            """
-
-            if self._explicit_root:
-                return
-
-            safe_scope_key = _safe_component(
-                scope_key,
-                "scope_key",
-            )
-
-            resolved_root = Path(runtime_root).expanduser().resolve()
-
-            with self._scope_runtime_roots_lock:
-
-                existing = self._scope_runtime_roots.get(safe_scope_key)
-
-                if existing is not None and existing != resolved_root:
-
-                    raise VersionValidationError(
-                        "A version scope cannot be mapped to multiple runtime directories."
-                    )
-
-                self._scope_runtime_roots[safe_scope_key] = resolved_root
-
-
-        def _registry_root_for_scope(self, scope_key: str) -> Path:
-            """
-            Resolve registry metadata storage inside the owning runtime directory.
-            """
-
-            if self._explicit_root:
-                return self.root
-
-            safe_scope_key = _safe_component(
-                scope_key,
-                "scope_key",
-            )
-
-            with self._scope_runtime_roots_lock:
-
-                runtime_root = self._scope_runtime_roots.get(safe_scope_key)
-
-            if runtime_root is None:
-
-                raise VersionValidationError(
-                    "Cannot resolve the runtime directory for this version scope. "
-                    "Resolve the scope with its customer identity or market first."
-                )
-
-            return runtime_root / DEFAULT_REGISTRY_DIRECTORY
 
     def _remember_scope_runtime_root(
         self,
@@ -1179,6 +1516,19 @@ class VersionRegistry:
             scope_type=scope_type,
         )
 
+        validated_model_metadata: Optional[Dict[str, Any]] = None
+        if kind == ARTIFACT_MODEL:
+            if artifact_path is None:
+                raise VersionValidationError("Model artifacts must be registered from a .pth checkpoint file.")
+            if normalized_identity is None or normalized_market is None:
+                raise VersionValidationError("A model artifact requires a complete customer identity and market.")
+            validated_model_metadata = _validate_autonomous_model_artifact(
+                Path(artifact_path).expanduser().resolve(),
+                identity=normalized_identity,
+                market=normalized_market,
+                metadata=metadata,
+            )
+
         if artifact_path is not None:
             resolved_artifact_path = Path(artifact_path).expanduser().resolve()
 
@@ -1194,14 +1544,18 @@ class VersionRegistry:
                     )
 
                 with _next_model_artifact_path(
-                    identity,
+                    normalized_identity,
                     normalized_market,
                     timeout=self.lock_timeout,
+                    registry_root=self.root if self._explicit_root else None,
                 ) as snapshot_path:
 
-                    runtime_directory = Path(
-                        _client_paths_for_identity(identity).runtime_root
-                    ).expanduser().resolve()
+                    if self._explicit_root:
+                        runtime_directory = snapshot_path.parent / "RUNTIME"
+                    else:
+                        runtime_directory = Path(
+                            _client_paths_for_identity(normalized_identity).runtime_root
+                        ).expanduser().resolve()
 
                     artifact_hash, artifact_size, _ = _copy_immutable_artifact(
                         resolved_artifact_path,
@@ -1244,10 +1598,19 @@ class VersionRegistry:
             artifact_uri = str(snapshot_path.resolve())
             artifact_hash, artifact_size = _sha256_file(snapshot_path)
 
-        normalized_metadata = _to_json_value(dict(metadata or {}))
+        normalized_metadata = _to_json_value(
+            validated_model_metadata if validated_model_metadata is not None else dict(metadata or {})
+        )
 
         if kind == ARTIFACT_MODEL and artifact_path is not None:
             normalized_metadata["model_filename"] = snapshot_path.name
+            normalized_metadata["model_market_directory"] = normalized_market
+            filename_match = re.fullmatch(
+                rf"{re.escape(str(normalized_market).lower())}_(\d+)\.pth",
+                snapshot_path.name,
+                flags=re.IGNORECASE,
+            )
+            normalized_metadata["model_sequence"] = int(filename_match.group(1)) if filename_match else None
 
         parent_id = (
             _safe_component(parent_version_id, "parent_version_id")
@@ -1577,6 +1940,16 @@ class VersionRegistry:
             scope_key=scope_key,
         )
         path = Path(record.artifact_uri)
+        if record.artifact_type == ARTIFACT_MODEL:
+            declared_target = str(record.metadata.get("model_target_schema", "")).strip().upper()
+            if declared_target:
+                _validate_model_registry_metadata(record.metadata)
+                if path.is_symlink() or path.suffix.lower() != ".pth":
+                    raise VersionIntegrityError("Registered autonomous model path is not a regular .pth artifact.")
+                if record.market is None or path.parent.name.upper() != _normalize_market(record.market):
+                    raise VersionIntegrityError("Registered autonomous model is outside its MODELS/<MARKET> directory.")
+                if record.metadata.get("model_filename") != path.name:
+                    raise VersionIntegrityError("Registered model filename does not match its immutable manifest.")
         actual_hash, actual_size = _sha256_file(path)
         valid = actual_hash == record.artifact_sha256 and (
             record.artifact_size_bytes is None or actual_size == record.artifact_size_bytes
@@ -1632,6 +2005,9 @@ class VersionRegistry:
             record.version_id,
             scope_key=record.scope_key,
         )
+        if record.artifact_type == ARTIFACT_MODEL:
+            _validate_model_registry_metadata(record.metadata)
+            _validate_model_approval_evidence(validation_metadata or {})
         dependency_reports = self._check_dependencies(record, minimum_states={
             STATUS_VALIDATED,
             STATUS_APPROVED,
@@ -1725,6 +2101,17 @@ class VersionRegistry:
             raise VersionStateError("Only a validated version can be approved.")
 
         self.verify_artifact(record.artifact_type, record.version_id, scope_key=record.scope_key)
+        if record.artifact_type == ARTIFACT_MODEL:
+            _validate_model_registry_metadata(record.metadata)
+            validation_events = [
+                event
+                for event in self._status_events(record.scope_key, record.artifact_type)
+                if event.get("version_id") == record.version_id
+                and event.get("to_status") == STATUS_VALIDATED
+            ]
+            if not validation_events:
+                raise VersionStateError("Autonomous model has no persisted validation evidence.")
+            _validate_model_approval_evidence(validation_events[-1].get("validation_metadata", {}))
         dependency_reports = self._check_dependencies(
             record,
             minimum_states={STATUS_VALIDATED, STATUS_APPROVED, STATUS_DEPRECATED},
@@ -1923,6 +2310,7 @@ class VersionRegistry:
             {
                 "dataset_id": str(dataset.get("dataset_id", dataset_id)),
                 "target": dataset.get("target"),
+                "dataset_schema_version": dataset.get("schema_version"),
                 "feature_schema_hash": (
                     dataset.get("feature_schema", {}).get("sha256")
                     if isinstance(dataset.get("feature_schema"), Mapping)

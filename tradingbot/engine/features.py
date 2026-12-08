@@ -7,6 +7,7 @@ from __future__ import annotations
 # ============================================================================
 
 import math
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -110,6 +111,42 @@ PIVOT_FEATURE_FIELDS = (
 )
 PATTERN_GEOMETRY_FEATURE_SIZE = len(PIVOT_FEATURE_FIELDS)
 
+MARKET_FEATURE_SCHEMA_VERSION = 1
+TIMEFRAME_FEATURE_NAMES = (
+    "return_1",
+    "return_3",
+    "return_5",
+    "return_10",
+    "normalized_slope",
+    "return_volatility",
+    "candle_range_atr",
+    "body_ratio",
+    "upper_wick_ratio",
+    "lower_wick_ratio",
+    "close_position",
+    "close_open_return",
+    "mean_range_atr",
+    "range_compression",
+    "volume_ratio",
+    "breakout_up",
+    "breakout_down",
+    "distance_from_recent_high_atr",
+    "distance_from_recent_low_atr",
+    "history_fill_ratio",
+)
+CALENDAR_FEATURE_NAMES = (
+    "calendar.day_sin",
+    "calendar.day_cos",
+    "calendar.weekday_sin",
+    "calendar.weekday_cos",
+)
+MARKET_STATE_FEATURE_NAMES = tuple(
+    f"market.{timeframe}.feature_{index:02d}"
+    for timeframe in SUPPORTED_TIMEFRAMES
+    for index in range(TIMEFRAME_FEATURE_SIZE)
+) + CALENDAR_FEATURE_NAMES
+MARKET_STATE_FEATURE_SIZE = len(MARKET_STATE_FEATURE_NAMES)
+
 
 # ============================================================================
 # BASIC NUMERICAL HELPERS
@@ -191,13 +228,17 @@ def _candle_record(candle: Any) -> Optional[Dict[str, float | int]]:
     if low_value > min(open_value, close_value):
         return None
 
+    volume_value = _finite_float(volume)
+    if volume_value is None or volume_value < 0.0:
+        volume_value = 0.0
+
     return {
         "time": int(timestamp),
         "open": open_value,
         "high": high_value,
         "low": low_value,
         "close": close_value,
-        "volume": max(float(volume or 0.0), 0.0),
+        "volume": float(volume_value),
     }
 
 
@@ -221,12 +262,49 @@ def _ordered_timeframes(
 
 def _normalized_frame_map(
     candles_by_timeframe: Mapping[str, Sequence[Candle]],
-) -> Dict[str, Sequence[Candle]]:
-    """Return a timeframe mapping with normalized uppercase keys."""
-    return {
-        str(key).strip().upper(): value
-        for key, value in candles_by_timeframe.items()
-    }
+) -> Dict[str, List[Candle]]:
+    """Normalize timeframe keys and return validated chronological candles.
+
+    Missing supported timeframes are intentionally left absent here. Callers
+    that build model inputs must still emit a fixed-size feature block for each
+    configured timeframe.
+    """
+    if not isinstance(candles_by_timeframe, Mapping):
+        raise TypeError("candles_by_timeframe must be a mapping.")
+
+    normalized: Dict[str, List[Candle]] = {}
+    for raw_timeframe, raw_candles in candles_by_timeframe.items():
+        timeframe = _validate_timeframe(raw_timeframe)
+        if timeframe in normalized:
+            raise ValueError(
+                f"Multiple candle histories resolve to timeframe {timeframe}."
+            )
+
+        if raw_candles is None:
+            normalized[timeframe] = []
+            continue
+        if isinstance(raw_candles, (str, bytes)) or not isinstance(raw_candles, Sequence):
+            raise TypeError(f"Candles for {timeframe} must be a sequence.")
+
+        by_time: Dict[int, Candle] = {}
+        for raw_candle in raw_candles:
+            record = _candle_record(raw_candle)
+            if record is None:
+                continue
+
+            timestamp = int(record["time"])
+            by_time[timestamp] = Candle(
+                time=timestamp,
+                open=float(record["open"]),
+                high=float(record["high"]),
+                low=float(record["low"]),
+                close=float(record["close"]),
+                volume=float(record["volume"]),
+            )
+
+        normalized[timeframe] = [by_time[key] for key in sorted(by_time)]
+
+    return normalized
 
 
 def _normalised_direction(direction: Any) -> str:
@@ -241,12 +319,27 @@ def _normalised_direction(direction: Any) -> str:
 
 def _validate_timeframe(timeframe: str) -> str:
     """Normalize and validate a timeframe for the current runtime mode."""
+    if timeframe is None:
+        raise ValueError("timeframe cannot be None.")
+
     normalized = str(timeframe).strip().upper()
+    if not normalized:
+        raise ValueError("timeframe cannot be empty.")
     if normalized not in TIMEFRAME_SECONDS:
         raise ValueError(f"Unsupported timeframe: {normalized}")
     if normalized not in SUPPORTED_TIMEFRAMES:
-        raise ValueError(f"Timeframe is not available in the current runtime: {normalized}")
+        raise ValueError(
+            f"Timeframe is not available in the current runtime: {normalized}"
+        )
     return normalized
+
+
+def _target_timestamp(value: Any, field_name: str = "target_time") -> int:
+    """Validate and normalize a point-in-time UTC Unix timestamp."""
+    timestamp = _finite_int(value)
+    if timestamp is None:
+        raise ValueError(f"{field_name} must be a finite Unix timestamp.")
+    return timestamp
 
 
 def _atr_series(candles: Sequence[Mapping[str, Any]], period: int = 14) -> List[float]:
@@ -285,14 +378,22 @@ def timeframe_features(
     candles: Sequence[Candle],
     timeframe: str,
 ) -> List[float]:
-    """Convert a closed candle window into the stable 20-value feature vector.
+    """Convert a candle window into the stable 20-value feature vector.
 
-    The feature order is intentionally unchanged so existing model input
-    dimensions and scalers remain compatible. The caller must pass only candles
-    that were fully closed at the decision timestamp.
+    This public wrapper accepts arbitrary candle-like sequences. PreparedMarketHistory
+    uses the normalized implementation directly to avoid sorting and validating
+    the same candle window repeatedly.
     """
     normalized_timeframe = _validate_timeframe(timeframe)
     recent = _ordered_candles(candles)
+    return _timeframe_features_from_normalized(recent, normalized_timeframe)
+
+
+def _timeframe_features_from_normalized(
+    recent: Sequence[Mapping[str, Any]],
+    normalized_timeframe: str,
+) -> List[float]:
+    """Calculate features from an already validated chronological candle window."""
     if not recent:
         return [0.0] * TIMEFRAME_FEATURE_SIZE
 
@@ -408,27 +509,381 @@ def timeframe_features(
 
 
 # ============================================================================
-# MULTI-TIMEFRAME MARKET STATE
+# PREPARED MARKET HISTORY AND MULTI-TIMEFRAME MARKET STATE
 # ============================================================================
 
+class PreparedMarketHistory:
+    """Immutable, point-in-time market history prepared once for repeated queries.
+
+    Candle validation, de-duplication, chronological sorting, close-time indexes
+    and ATR series are computed once during construction. Feature blocks are
+    cached by the latest closed candle index for each timeframe. Repeated queries
+    that fall inside the same higher-timeframe candle therefore reuse the exact
+    same feature block.
+
+    The object is intended to live for one dataset build or one backtest run and
+    must not be shared between markets or mutated candle archives. It stores a
+    compact normalized record set, timestamp arrays and precomputed ATR series;
+    compatibility Candle objects are materialized only when explicitly requested.
+    """
+
+    def __init__(
+        self,
+        candles_by_timeframe: Mapping[str, Sequence[Candle]],
+        *,
+        max_feature_cache_entries: int = 4096,
+    ) -> None:
+        if isinstance(candles_by_timeframe, PreparedMarketHistory):
+            raise TypeError(
+                "Pass an existing PreparedMarketHistory directly instead of wrapping it again."
+            )
+        if not isinstance(candles_by_timeframe, Mapping):
+            raise TypeError("candles_by_timeframe must be a mapping.")
+        if isinstance(max_feature_cache_entries, bool):
+            raise TypeError("max_feature_cache_entries must be a positive integer.")
+        try:
+            cache_limit = int(max_feature_cache_entries)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("max_feature_cache_entries must be a positive integer.") from error
+        if cache_limit < 1:
+            raise ValueError("max_feature_cache_entries must be a positive integer.")
+
+        normalized_frames = _normalized_frame_map(candles_by_timeframe)
+        self._records: Dict[str, Tuple[Dict[str, float | int], ...]] = {}
+        self._open_times: Dict[str, np.ndarray] = {}
+        self._close_times: Dict[str, np.ndarray] = {}
+        self._atr_values: Dict[str, np.ndarray] = {}
+        self._feature_cache: Dict[str, OrderedDict[int, Tuple[float, ...]]] = {}
+        self._cache_limit = cache_limit
+        self._cache_hits = 0
+        self._cache_misses = 0
+        self._queries = 0
+        self._normalization_passes = 1
+
+        for timeframe in SUPPORTED_TIMEFRAMES:
+            candles = normalized_frames.get(timeframe, ())
+            records = tuple(
+                {
+                    "time": int(candle.time),
+                    "open": float(candle.open),
+                    "high": float(candle.high),
+                    "low": float(candle.low),
+                    "close": float(candle.close),
+                    "volume": float(candle.volume),
+                }
+                for candle in candles
+            )
+            self._records[timeframe] = records
+
+            if records:
+                open_times = np.fromiter(
+                    (int(item["time"]) for item in records),
+                    dtype=np.int64,
+                    count=len(records),
+                )
+                close_times = open_times + int(TIMEFRAME_SECONDS[timeframe])
+                atr_values = self._build_atr_series(records)
+            else:
+                open_times = np.empty(0, dtype=np.int64)
+                close_times = np.empty(0, dtype=np.int64)
+                atr_values = np.empty(0, dtype=np.float64)
+
+            open_times.setflags(write=False)
+            close_times.setflags(write=False)
+            atr_values.setflags(write=False)
+            self._open_times[timeframe] = open_times
+            self._close_times[timeframe] = close_times
+            self._atr_values[timeframe] = atr_values
+            self._feature_cache[timeframe] = OrderedDict()
+
+        self._loaded_timeframes = tuple(
+            timeframe
+            for timeframe in SUPPORTED_TIMEFRAMES
+            if self._records[timeframe]
+        )
+
+    @staticmethod
+    def _build_atr_series(
+        records: Sequence[Mapping[str, Any]],
+        period: int = 14,
+    ) -> np.ndarray:
+        """Precompute the rolling simple ATR used by atr_at()."""
+        count = len(records)
+        if count == 0:
+            return np.empty(0, dtype=np.float64)
+
+        highs = np.fromiter((float(item["high"]) for item in records), dtype=np.float64, count=count)
+        lows = np.fromiter((float(item["low"]) for item in records), dtype=np.float64, count=count)
+        closes = np.fromiter((float(item["close"]) for item in records), dtype=np.float64, count=count)
+        true_ranges = np.empty(count, dtype=np.float64)
+        true_ranges[0] = max(float(highs[0] - lows[0]), 0.0)
+        if count > 1:
+            intrabar = highs[1:] - lows[1:]
+            high_gap = np.abs(highs[1:] - closes[:-1])
+            low_gap = np.abs(lows[1:] - closes[:-1])
+            true_ranges[1:] = np.maximum(np.maximum(intrabar, high_gap), low_gap)
+
+        # A prefix sum makes each rolling ATR lookup constant-time.
+        prefix = np.cumsum(true_ranges, dtype=np.float64)
+        window = max(int(period), 1)
+        indexes = np.arange(count, dtype=np.int64)
+        starts = np.maximum(0, indexes - window + 1)
+        previous_indexes = starts - 1
+        previous_sums = np.zeros(count, dtype=np.float64)
+        has_previous = previous_indexes >= 0
+        previous_sums[has_previous] = prefix[previous_indexes[has_previous]]
+        totals = prefix - previous_sums
+        counts = indexes - starts + 1
+        result = np.maximum(totals / counts.astype(np.float64), 0.0)
+        return result
+
+    @property
+    def timeframe_order(self) -> Tuple[str, ...]:
+        """Return the stable configured timeframe order."""
+        return tuple(SUPPORTED_TIMEFRAMES)
+
+    @property
+    def loaded_timeframes(self) -> Tuple[str, ...]:
+        """Return the supported timeframes that contain validated candles."""
+        return self._loaded_timeframes
+
+    @property
+    def candles_by_timeframe(self) -> Dict[str, Tuple[Candle, ...]]:
+        """Materialize immutable Candle tuples for compatibility consumers."""
+        return {
+            timeframe: tuple(
+                Candle(
+                    time=int(item["time"]),
+                    open=float(item["open"]),
+                    high=float(item["high"]),
+                    low=float(item["low"]),
+                    close=float(item["close"]),
+                    volume=float(item["volume"]),
+                )
+                for item in self._records[timeframe]
+            )
+            for timeframe in SUPPORTED_TIMEFRAMES
+        }
+
+    @property
+    def candle_count_by_timeframe(self) -> Dict[str, int]:
+        """Return the number of validated candles in each timeframe."""
+        return {
+            timeframe: len(self._records[timeframe])
+            for timeframe in SUPPORTED_TIMEFRAMES
+        }
+
+    def _validate_query_time(self, target_time: Any) -> int:
+        return _target_timestamp(target_time)
+
+    def _last_closed_index(self, timeframe: str, target_timestamp: int) -> int:
+        normalized_timeframe = _validate_timeframe(timeframe)
+        close_times = self._close_times[normalized_timeframe]
+        if close_times.size == 0:
+            return -1
+        return int(np.searchsorted(close_times, int(target_timestamp), side="right") - 1)
+
+    def _feature_block(self, timeframe: str, last_index: int) -> Tuple[float, ...]:
+        if last_index < 0:
+            return (0.0,) * TIMEFRAME_FEATURE_SIZE
+
+        cache = self._feature_cache[timeframe]
+        cached = cache.get(last_index)
+        if cached is not None:
+            cache.move_to_end(last_index)
+            self._cache_hits += 1
+            return cached
+
+        self._cache_misses += 1
+        lookback = max(int(LOOKBACK_BY_TIMEFRAME[timeframe]), 1)
+        first_index = max(0, last_index - lookback + 1)
+        block = _timeframe_features_from_normalized(
+            self._records[timeframe][first_index:last_index + 1],
+            timeframe,
+        )
+        cached_block = tuple(float(value) for value in block)
+        cache[last_index] = cached_block
+        cache.move_to_end(last_index)
+        if len(cache) > self._cache_limit:
+            cache.popitem(last=False)
+        return cached_block
+
+    def market_state_at(self, target_time: int) -> np.ndarray:
+        """Build the fixed-width market vector using prepared indexes and cached blocks."""
+        target_timestamp = self._validate_query_time(target_time)
+        self._queries += 1
+        vector: List[float] = []
+
+        for timeframe in SUPPORTED_TIMEFRAMES:
+            last_index = self._last_closed_index(timeframe, target_timestamp)
+            vector.extend(self._feature_block(timeframe, last_index))
+
+        timestamp = datetime.fromtimestamp(target_timestamp, tz=timezone.utc)
+        minute_of_day = timestamp.hour * 60 + timestamp.minute
+        day_fraction = minute_of_day / (24.0 * 60.0)
+        weekday_fraction = timestamp.weekday() / 7.0
+        vector.extend(
+            [
+                math.sin(2.0 * math.pi * day_fraction),
+                math.cos(2.0 * math.pi * day_fraction),
+                math.sin(2.0 * math.pi * weekday_fraction),
+                math.cos(2.0 * math.pi * weekday_fraction),
+            ]
+        )
+
+        result = np.asarray(vector, dtype=np.float32)
+        if result.shape != (MARKET_STATE_FEATURE_SIZE,):
+            raise RuntimeError(
+                f"Market-state vector has shape {result.shape}; "
+                f"expected ({MARKET_STATE_FEATURE_SIZE},)."
+            )
+        if not np.all(np.isfinite(result)):
+            raise ValueError("Market-state features contain NaN or infinity.")
+        return result
+
+    def market_state_metadata_at(self, target_time: int) -> Dict[str, Any]:
+        """Return point-in-time availability metadata without re-normalizing candles."""
+        target_timestamp = self._validate_query_time(target_time)
+        metadata: Dict[str, Any] = {
+            "target_time": target_timestamp,
+            "timeframe_order": list(SUPPORTED_TIMEFRAMES),
+            "timeframes": {},
+        }
+        for timeframe in SUPPORTED_TIMEFRAMES:
+            index = self._last_closed_index(timeframe, target_timestamp)
+            latest_time = int(self._open_times[timeframe][index]) if index >= 0 else None
+            count = min(index + 1, LOOKBACK_BY_TIMEFRAME[timeframe]) if index >= 0 else 0
+            metadata["timeframes"][timeframe] = {
+                "latest_closed_candle_time": latest_time,
+                "closed_candle_count": max(int(count), 0),
+                "configured_lookback": LOOKBACK_BY_TIMEFRAME[timeframe],
+                "available": index >= 0,
+            }
+        return metadata
+
+    def current_price_at(self, target_time: int) -> Optional[float]:
+        """Return the newest known close using the finest loaded timeframe first."""
+        target_timestamp = self._validate_query_time(target_time)
+        for timeframe in PRICE_TIMEFRAME_PRIORITY:
+            if timeframe not in self._loaded_timeframes:
+                continue
+            index = self._last_closed_index(timeframe, target_timestamp)
+            if index < 0:
+                continue
+            price = float(self._records[timeframe][index]["close"])
+            if math.isfinite(price) and price > 0.0:
+                return price
+        return None
+
+    def atr_at(self, target_time: int) -> float:
+        """Return a precomputed point-in-time ATR estimate."""
+        target_timestamp = self._validate_query_time(target_time)
+        for timeframe in ATR_TIMEFRAME_PRIORITY:
+            if timeframe not in self._loaded_timeframes:
+                continue
+            index = self._last_closed_index(timeframe, target_timestamp)
+            if index < 2:
+                continue
+            estimate = float(self._atr_values[timeframe][index])
+            if estimate > 0.0 and math.isfinite(estimate):
+                return estimate
+
+        price = self.current_price_at(target_timestamp)
+        return max(abs(price or 1.0) * 1e-4, 1e-8)
+
+    def closed_candles_at(
+        self,
+        target_time: int,
+        *,
+        lookbacks: Optional[Mapping[str, int]] = None,
+    ) -> Dict[str, List[Candle]]:
+        """Return point-in-time candle slices from prepared histories.
+
+        This compatibility helper is useful for consumers that still need a
+        materialized mapping. Core feature queries should use the prepared object
+        directly to avoid copying and re-normalizing these lists.
+        """
+        target_timestamp = self._validate_query_time(target_time)
+        result: Dict[str, List[Candle]] = {}
+        for timeframe in SUPPORTED_TIMEFRAMES:
+            requested = (
+                lookbacks.get(timeframe, LOOKBACK_BY_TIMEFRAME[timeframe])
+                if isinstance(lookbacks, Mapping)
+                else LOOKBACK_BY_TIMEFRAME[timeframe]
+            )
+            if isinstance(requested, bool):
+                raise TypeError(f"Lookback for {timeframe} must be a positive integer.")
+            try:
+                count = max(int(requested), 0)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError(f"Lookback for {timeframe} must be a non-negative integer.") from error
+            index = self._last_closed_index(timeframe, target_timestamp)
+            if index < 0 or count == 0:
+                result[timeframe] = []
+                continue
+            start = max(0, index - count + 1)
+            result[timeframe] = [
+                Candle(
+                    time=int(item["time"]),
+                    open=float(item["open"]),
+                    high=float(item["high"]),
+                    low=float(item["low"]),
+                    close=float(item["close"]),
+                    volume=float(item["volume"]),
+                )
+                for item in self._records[timeframe][start:index + 1]
+            ]
+        return result
+
+    def cache_info(self) -> Dict[str, Any]:
+        """Return cache and preparation counters for diagnostics and progress reporting."""
+        return {
+            "normalization_passes": self._normalization_passes,
+            "queries": self._queries,
+            "feature_cache_hits": self._cache_hits,
+            "feature_cache_misses": self._cache_misses,
+            "feature_cache_size_by_timeframe": {
+                timeframe: len(self._feature_cache[timeframe])
+                for timeframe in SUPPORTED_TIMEFRAMES
+            },
+            "feature_cache_limit_per_timeframe": self._cache_limit,
+            "loaded_timeframes": list(self._loaded_timeframes),
+            "candle_count_by_timeframe": self.candle_count_by_timeframe,
+        }
+
+
+def prepare_market_history(
+    candles_by_timeframe: Mapping[str, Sequence[Candle]] | PreparedMarketHistory,
+    *,
+    max_feature_cache_entries: int = 4096,
+) -> PreparedMarketHistory:
+    """Prepare a market history once, or return an already prepared instance."""
+    if isinstance(candles_by_timeframe, PreparedMarketHistory):
+        return candles_by_timeframe
+    return PreparedMarketHistory(
+        candles_by_timeframe,
+        max_feature_cache_entries=max_feature_cache_entries,
+    )
+
+
 def market_state_at(
-    candles_by_timeframe: Dict[str, List[Candle]],
+    candles_by_timeframe: Mapping[str, Sequence[Candle]] | PreparedMarketHistory,
     target_time: int,
 ) -> np.ndarray:
-    """Build a point-in-time market vector from the supplied timeframe archives.
+    """Build a fixed-width point-in-time market vector.
 
-    Only fully closed candles are used. The vector contains one fixed-size
-    candle feature block for every loaded supported timeframe, followed by
-    four cyclical UTC time features.
+    PreparedMarketHistory reuses validated candle data, close-time indexes and
+    cached timeframe feature blocks. Plain mappings retain the original one-shot
+    behavior until the caller explicitly prepares and reuses a history object.
     """
-    if not isinstance(candles_by_timeframe, Mapping):
-        raise TypeError("candles_by_timeframe must be a mapping.")
+    if isinstance(candles_by_timeframe, PreparedMarketHistory):
+        return candles_by_timeframe.market_state_at(target_time)
 
-    target_timestamp = int(target_time)
     normalized_frames = _normalized_frame_map(candles_by_timeframe)
+    target_timestamp = _target_timestamp(target_time)
     vector: List[float] = []
 
-    for timeframe in _ordered_timeframes(normalized_frames):
+    for timeframe in SUPPORTED_TIMEFRAMES:
         candles = normalized_frames.get(timeframe, [])
         window = slice_closed_history(
             candles=candles,
@@ -436,13 +891,18 @@ def market_state_at(
             timeframe=timeframe,
             max_count=LOOKBACK_BY_TIMEFRAME[timeframe],
         )
-        vector.extend(timeframe_features(window, timeframe))
+        block = timeframe_features(window, timeframe)
+        if len(block) != TIMEFRAME_FEATURE_SIZE:
+            raise RuntimeError(
+                f"{timeframe} produced {len(block)} features; "
+                f"expected {TIMEFRAME_FEATURE_SIZE}."
+            )
+        vector.extend(block)
 
     timestamp = datetime.fromtimestamp(target_timestamp, tz=timezone.utc)
     minute_of_day = timestamp.hour * 60 + timestamp.minute
     day_fraction = minute_of_day / (24.0 * 60.0)
     weekday_fraction = timestamp.weekday() / 7.0
-
     vector.extend(
         [
             math.sin(2.0 * math.pi * day_fraction),
@@ -452,28 +912,38 @@ def market_state_at(
         ]
     )
 
-    return np.asarray(vector, dtype=np.float32)
+    result = np.asarray(vector, dtype=np.float32)
+    if result.shape != (MARKET_STATE_FEATURE_SIZE,):
+        raise RuntimeError(
+            f"Market-state vector has shape {result.shape}; "
+            f"expected ({MARKET_STATE_FEATURE_SIZE},)."
+        )
+    if not np.all(np.isfinite(result)):
+        raise ValueError("Market-state features contain NaN or infinity.")
+    return result
 
 
 def market_state_metadata_at(
-    candles_by_timeframe: Mapping[str, Sequence[Candle]],
+    candles_by_timeframe: Mapping[str, Sequence[Candle]] | PreparedMarketHistory,
     target_time: int,
 ) -> Dict[str, Any]:
-    """Return the timeframe availability metadata used by market_state_at."""
-    target_timestamp = int(target_time)
+    """Return fixed-order timeframe availability metadata."""
+    if isinstance(candles_by_timeframe, PreparedMarketHistory):
+        return candles_by_timeframe.market_state_metadata_at(target_time)
+
+    target_timestamp = _target_timestamp(target_time)
     normalized_frames = _normalized_frame_map(candles_by_timeframe)
     metadata: Dict[str, Any] = {
         "target_time": target_timestamp,
-        "timeframe_order": [],
+        "timeframe_order": list(SUPPORTED_TIMEFRAMES),
         "timeframes": {},
     }
 
-    for timeframe in _ordered_timeframes(normalized_frames):
+    for timeframe in SUPPORTED_TIMEFRAMES:
         candles = normalized_frames.get(timeframe, [])
         index = last_closed_index(candles, target_timestamp, timeframe)
         latest_time = _candle_time(candles[index]) if index >= 0 else None
         count = min(index + 1, LOOKBACK_BY_TIMEFRAME[timeframe]) if index >= 0 else 0
-        metadata["timeframe_order"].append(timeframe)
         metadata["timeframes"][timeframe] = {
             "latest_closed_candle_time": latest_time,
             "closed_candle_count": max(count, 0),
@@ -489,20 +959,23 @@ def market_state_metadata_at(
 # ============================================================================
 
 def current_price_at(
-    candles_by_timeframe: Dict[str, List[Candle]],
+    candles_by_timeframe: Mapping[str, Sequence[Candle]] | PreparedMarketHistory,
     target_time: int,
 ) -> Optional[float]:
     """Return the newest known close using the finest loaded timeframe first."""
+    if isinstance(candles_by_timeframe, PreparedMarketHistory):
+        return candles_by_timeframe.current_price_at(target_time)
     if not isinstance(candles_by_timeframe, Mapping):
-        raise TypeError("candles_by_timeframe must be a mapping.")
+        raise TypeError("candles_by_timeframe must be a mapping or PreparedMarketHistory.")
 
+    target_timestamp = _target_timestamp(target_time)
     normalized_frames = _normalized_frame_map(candles_by_timeframe)
     available = set(_ordered_timeframes(normalized_frames))
     priorities = [frame for frame in PRICE_TIMEFRAME_PRIORITY if frame in available]
 
     for timeframe in priorities:
         candles = normalized_frames.get(timeframe, [])
-        index = last_closed_index(candles, int(target_time), timeframe)
+        index = last_closed_index(candles, target_timestamp, timeframe)
         if index >= 0:
             price = _candle_value(candles[index], "close")
             if price is not None and price > 0.0:
@@ -511,13 +984,16 @@ def current_price_at(
 
 
 def atr_at(
-    candles_by_timeframe: Dict[str, List[Candle]],
+    candles_by_timeframe: Mapping[str, Sequence[Candle]] | PreparedMarketHistory,
     target_time: int,
 ) -> float:
     """Return an ATR estimate using the best available loaded timeframe."""
+    if isinstance(candles_by_timeframe, PreparedMarketHistory):
+        return candles_by_timeframe.atr_at(target_time)
     if not isinstance(candles_by_timeframe, Mapping):
-        raise TypeError("candles_by_timeframe must be a mapping.")
+        raise TypeError("candles_by_timeframe must be a mapping or PreparedMarketHistory.")
 
+    target_timestamp = _target_timestamp(target_time)
     normalized_frames = _normalized_frame_map(candles_by_timeframe)
     available = set(_ordered_timeframes(normalized_frames))
     for timeframe in ATR_TIMEFRAME_PRIORITY:
@@ -526,7 +1002,7 @@ def atr_at(
         candles = normalized_frames.get(timeframe, [])
         window = slice_closed_history(
             candles=candles,
-            target_time=int(target_time),
+            target_time=target_timestamp,
             timeframe=timeframe,
             max_count=30,
         )
@@ -542,7 +1018,7 @@ def atr_at(
         if estimate > 0.0 and math.isfinite(estimate):
             return float(estimate)
 
-    price = current_price_at(normalized_frames, target_time)
+    price = current_price_at(normalized_frames, target_timestamp)
     return max(abs(price or 1.0) * 1e-4, 1e-8)
 
 
@@ -566,7 +1042,7 @@ def _setup_timeframe_index(setup: Optional[UserSetup], field_name: str) -> int:
 
 def setup_target_vector(
     setup: Optional[UserSetup],
-    candles_by_timeframe: Dict[str, List[Candle]],
+    candles_by_timeframe: Mapping[str, Sequence[Candle]] | PreparedMarketHistory,
     target_time: int,
 ) -> Tuple[int, np.ndarray, np.ndarray, np.ndarray, int, int]:
     """Build direction, quality, price targets and timeframe labels.
@@ -575,6 +1051,7 @@ def setup_target_vector(
     breakout, entry, stop loss and take profit. Actual outcome labels do not
     belong in this feature vector.
     """
+    target_timestamp = _target_timestamp(target_time)
     target_prices = np.zeros(SETUP_PRICE_TARGET_SIZE, dtype=np.float32)
     target_masks = np.zeros(SETUP_PRICE_TARGET_SIZE, dtype=np.float32)
 
@@ -596,7 +1073,8 @@ def setup_target_vector(
     direction_index = DIRECTION_TO_INDEX[direction]
 
     quality = np.asarray([1.0], dtype=np.float32)
-    current_price = current_price_at(candles_by_timeframe, int(target_time))
+    prepared = prepare_market_history(candles_by_timeframe)
+    current_price = prepared.current_price_at(target_timestamp)
     if current_price is None:
         current_price = (
             _finite_float(setup.entry)
@@ -604,7 +1082,7 @@ def setup_target_vector(
             or 1.0
         )
 
-    atr = max(atr_at(candles_by_timeframe, int(target_time)), 1e-12)
+    atr = max(prepared.atr_at(target_timestamp), 1e-12)
     raw_prices = (
         _finite_float(setup.anchor_price),
         _finite_float(setup.breakout),
@@ -656,12 +1134,17 @@ def detect_pivots(
         raise ValueError("left_bars and right_bars must be at least 1.")
 
     normalized = _ordered_candles(candles)
-    if calculated_at is not None:
+    calculation_timestamp = (
+        _target_timestamp(calculated_at, "calculated_at")
+        if calculated_at is not None
+        else None
+    )
+    if calculation_timestamp is not None:
         normalized = [
             candle
             for candle in normalized
             if int(candle["time"]) + TIMEFRAME_SECONDS[normalized_timeframe]
-            <= int(calculated_at)
+            <= calculation_timestamp
         ]
 
     required = left + right + 1
@@ -689,7 +1172,7 @@ def detect_pivots(
         confirmation_index = index + right
         confirmation_candle = normalized[confirmation_index]
         confirmed_at = int(confirmation_candle["time"]) + duration
-        if calculated_at is not None and confirmed_at > int(calculated_at):
+        if calculation_timestamp is not None and confirmed_at > calculation_timestamp:
             continue
 
         atr = max(float(atr_values[index]), 1e-12)
@@ -820,11 +1303,16 @@ def build_zigzag(
 
     normalized = _ordered_candles(candles)
     duration = TIMEFRAME_SECONDS[normalized_timeframe]
-    if calculated_at is not None:
+    calculation_timestamp = (
+        _target_timestamp(calculated_at, "calculated_at")
+        if calculated_at is not None
+        else None
+    )
+    if calculation_timestamp is not None:
         normalized = [
             candle
             for candle in normalized
-            if int(candle["time"]) + duration <= int(calculated_at)
+            if int(candle["time"]) + duration <= calculation_timestamp
         ]
     if len(normalized) < 3:
         return []
@@ -1117,12 +1605,17 @@ def pattern_geometry(
     normalized_timeframe = _validate_timeframe(timeframe)
     normalized = _ordered_candles(candles)
     duration = TIMEFRAME_SECONDS[normalized_timeframe]
+    calculation_timestamp = (
+        _target_timestamp(calculated_at, "calculated_at")
+        if calculated_at is not None
+        else None
+    )
 
-    if calculated_at is not None:
+    if calculation_timestamp is not None:
         normalized = [
             candle
             for candle in normalized
-            if int(candle["time"]) + duration <= int(calculated_at)
+            if int(candle["time"]) + duration <= calculation_timestamp
         ]
 
     if not normalized:
@@ -1157,7 +1650,7 @@ def pattern_geometry(
         timeframe=normalized_timeframe,
         left_bars=left_bars,
         right_bars=right_bars,
-        calculated_at=calculated_at,
+        calculated_at=calculation_timestamp,
     )
     pivot_geometry = calculate_pivot_geometry(pivots, timeframe=normalized_timeframe, atr=atr)
 
@@ -1177,7 +1670,7 @@ def pattern_geometry(
             if item.get("recognition_time") is not None
         ]
     )
-    if calculated_at is not None and recognized_at > int(calculated_at):
+    if calculation_timestamp is not None and recognized_at > calculation_timestamp:
         raise ValueError("Pattern geometry includes information beyond calculated_at.")
 
     features = {
@@ -1445,13 +1938,16 @@ def find_ai_major_levels(
 ) -> List[Dict[str, Any]]:
     """Find selected automatic levels using only candles closed by calculated_at."""
     normalized_timeframe = _validate_timeframe(timeframe)
+    calculation_timestamp = _target_timestamp(calculated_at, "calculated_at")
+    if isinstance(lookback_candles, bool):
+        raise TypeError("lookback_candles must be an integer.")
     lookback = int(lookback_candles)
     if lookback < 30:
         raise ValueError("lookback_candles must be at least 30.")
 
     historical_window = slice_closed_history(
         candles=candles,
-        target_time=int(calculated_at),
+        target_time=calculation_timestamp,
         timeframe=normalized_timeframe,
         max_count=lookback,
     )
@@ -1466,8 +1962,8 @@ def find_ai_major_levels(
         level.update(
             {
                 "timeframe": normalized_timeframe,
-                "calculated_at": int(calculated_at),
-                "strength_calculated_at": int(calculated_at),
+                "calculated_at": calculation_timestamp,
+                "strength_calculated_at": calculation_timestamp,
                 "candidate_recognition_time": int(level["recognition_time"]),
                 "history_candle_count": len(historical_window),
                 "history_start_time": window_start,
@@ -1503,14 +1999,16 @@ def _manual_zone_match(level_price: float, setup: UserSetup) -> List[Dict[str, A
 
 
 def build_auto_levels_for_setups(
-    candles_by_timeframe: Dict[str, List[Candle]],
+    candles_by_timeframe: Mapping[str, Sequence[Candle]] | PreparedMarketHistory,
     setups: Sequence[UserSetup],
 ) -> Dict[int, List[Dict[str, Any]]]:
-    """Build automatic levels for each setup from its point-in-time history."""
-    if not isinstance(candles_by_timeframe, Mapping):
-        raise TypeError("candles_by_timeframe must be a mapping.")
-
-    normalized_frames = _normalized_frame_map(candles_by_timeframe)
+    """Build automatic levels for each setup from validated chronological history."""
+    if isinstance(candles_by_timeframe, PreparedMarketHistory):
+        normalized_frames = candles_by_timeframe.candles_by_timeframe
+    else:
+        if not isinstance(candles_by_timeframe, Mapping):
+            raise TypeError("candles_by_timeframe must be a mapping.")
+        normalized_frames = _normalized_frame_map(candles_by_timeframe)
     results: Dict[int, List[Dict[str, Any]]] = {}
     for setup in setups:
         setup_id = int(setup.id)
@@ -1561,12 +2059,19 @@ def build_auto_levels_for_setups(
 __all__ = [
     "AI_LEVEL_LOOKBACK_CANDLES",
     "TIMEFRAME_FEATURE_SIZE",
+    "MARKET_FEATURE_SCHEMA_VERSION",
+    "TIMEFRAME_FEATURE_NAMES",
+    "CALENDAR_FEATURE_NAMES",
+    "MARKET_STATE_FEATURE_NAMES",
+    "MARKET_STATE_FEATURE_SIZE",
     "SETUP_PRICE_TARGET_FIELDS",
     "SETUP_PRICE_TARGET_SIZE",
     "PIVOT_FEATURE_FIELDS",
     "PATTERN_GEOMETRY_FEATURE_SIZE",
     "sigmoid",
     "timeframe_features",
+    "PreparedMarketHistory",
+    "prepare_market_history",
     "market_state_at",
     "market_state_metadata_at",
     "current_price_at",

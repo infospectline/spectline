@@ -19,7 +19,8 @@ import numpy as np
 # MODULE CONFIGURATION
 # ============================================================================
 
-SCALING_SCHEMA_VERSION = 1
+SCALING_SCHEMA_VERSION = 2
+LEGACY_SCALING_SCHEMA_VERSION = 1
 DEFAULT_SCALING_METHOD = "standard"
 SUPPORTED_SCALING_METHODS = ("standard", "robust")
 DEFAULT_CLIP_VALUE = 10.0
@@ -54,6 +55,10 @@ class FeatureScaler:
     fit_sample_count: int = 0
     fit_indices_hash: Optional[str] = None
     fit_scope: str = "TRAIN_SPLIT_ONLY"
+    feature_schema_version: Optional[int] = None
+    feature_schema_kind: Optional[str] = None
+    timeframe_order: Tuple[str, ...] = ()
+    feature_dtype: str = "float32"
     schema_version: int = SCALING_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -68,7 +73,9 @@ class FeatureScaler:
         if np.any(self.std <= 0.0):
             raise ScalingValidationError("Every scaler scale value must be positive.")
 
-        self.feature_names = tuple(str(item) for item in self.feature_names)
+        if isinstance(self.feature_names, (str, bytes)):
+            raise ScalingValidationError("feature_names must be a sequence of names.")
+        self.feature_names = tuple(str(item).strip() for item in self.feature_names)
         if self.feature_names and len(self.feature_names) != self.mean.size:
             raise ScalingValidationError("Feature name count does not match scaler width.")
 
@@ -96,7 +103,39 @@ class FeatureScaler:
         self.fit_sample_count = int(self.fit_sample_count)
         if self.fit_sample_count < 0:
             raise ScalingValidationError("fit_sample_count cannot be negative.")
+        self.fit_scope = str(self.fit_scope).strip().upper()
+        if self.fit_scope not in {"TRAIN_SPLIT_ONLY", "CALLER_SUPPLIED_ROWS"}:
+            raise ScalingValidationError("Unsupported scaler fit_scope.")
+        if self.feature_schema_hash is not None:
+            self.feature_schema_hash = str(self.feature_schema_hash).strip().lower()
+            if self.feature_schema_hash and (
+                len(self.feature_schema_hash) != 64
+                or any(character not in "0123456789abcdef" for character in self.feature_schema_hash)
+            ):
+                raise ScalingValidationError("feature_schema_hash must be a SHA-256 hexadecimal digest.")
+            if not self.feature_schema_hash:
+                self.feature_schema_hash = None
+        if self.feature_names and self.feature_schema_hash:
+            expected_hash = _feature_schema_hash(self.feature_names)
+            if expected_hash != self.feature_schema_hash:
+                raise ScalingValidationError("Feature names do not match feature_schema_hash.")
+        if self.feature_schema_version is not None:
+            self.feature_schema_version = int(self.feature_schema_version)
+            if self.feature_schema_version <= 0:
+                raise ScalingValidationError("feature_schema_version must be positive.")
+        if self.feature_schema_kind is not None:
+            self.feature_schema_kind = str(self.feature_schema_kind).strip().upper() or None
+        if isinstance(self.timeframe_order, (str, bytes)):
+            raise ScalingValidationError("timeframe_order must be a sequence of timeframe names.")
+        self.timeframe_order = tuple(str(item).strip().upper() for item in (self.timeframe_order or ()))
+        if any(not item for item in self.timeframe_order) or len(set(self.timeframe_order)) != len(self.timeframe_order):
+            raise ScalingValidationError("timeframe_order contains an empty or duplicate value.")
+        self.feature_dtype = str(self.feature_dtype).strip().lower()
+        if self.feature_dtype not in {"float32", "float64"}:
+            raise ScalingValidationError("feature_dtype must be float32 or float64.")
         self.schema_version = int(self.schema_version)
+        if self.schema_version <= 0:
+            raise ScalingValidationError("schema_version must be positive.")
 
     @property
     def scale(self) -> np.ndarray:
@@ -124,6 +163,10 @@ class FeatureScaler:
             "fit_sample_count": self.fit_sample_count,
             "fit_indices_hash": self.fit_indices_hash,
             "fit_scope": self.fit_scope,
+            "feature_schema_version": self.feature_schema_version,
+            "feature_schema_kind": self.feature_schema_kind,
+            "timeframe_order": list(self.timeframe_order),
+            "feature_dtype": self.feature_dtype,
         }
 
     @classmethod
@@ -148,7 +191,11 @@ class FeatureScaler:
             fit_sample_count=int(value.get("fit_sample_count", 0)),
             fit_indices_hash=value.get("fit_indices_hash"),
             fit_scope=str(value.get("fit_scope", "TRAIN_SPLIT_ONLY")),
-            schema_version=int(value.get("schema_version", SCALING_SCHEMA_VERSION)),
+            feature_schema_version=value.get("feature_schema_version"),
+            feature_schema_kind=value.get("feature_schema_kind"),
+            timeframe_order=tuple(value.get("timeframe_order") or ()),
+            feature_dtype=str(value.get("feature_dtype", "float32")),
+            schema_version=int(value.get("schema_version", LEGACY_SCALING_SCHEMA_VERSION)),
         )
 
 
@@ -216,7 +263,7 @@ def _normalize_feature_names(
         return ()
     if isinstance(feature_names, (str, bytes)):
         raise ScalingValidationError("feature_names must be a sequence of strings.")
-    names = tuple(str(item) for item in feature_names)
+    names = tuple(str(item).strip() for item in feature_names)
     if len(names) != feature_count:
         raise ScalingValidationError(
             f"Feature name count {len(names)} does not match matrix width {feature_count}."
@@ -331,48 +378,271 @@ def fit_scaler(
     )
 
 
+def _normalize_split_indices(
+    splits: Mapping[str, Any],
+    split_name: str,
+    sample_count: int,
+) -> np.ndarray:
+    raw_values = splits.get(split_name + "_indices", [])
+    if isinstance(raw_values, (str, bytes)) or not isinstance(raw_values, (Sequence, np.ndarray)):
+        raise ScalingValidationError(f"Dataset splits.{split_name}_indices must be a sequence.")
+
+    indices: list[int] = []
+    for raw_index in raw_values:
+        if isinstance(raw_index, (bool, np.bool_)):
+            raise ScalingValidationError(f"Dataset splits.{split_name}_indices contains a boolean index.")
+        try:
+            index = int(raw_index)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ScalingValidationError(
+                f"Dataset splits.{split_name}_indices contains a non-integer index."
+            ) from error
+        if isinstance(raw_index, (float, np.floating)) and not float(raw_index).is_integer():
+            raise ScalingValidationError(f"Dataset splits.{split_name}_indices contains a fractional index.")
+        if index < 0 or index >= sample_count:
+            raise ScalingValidationError(f"Dataset splits.{split_name}_indices contains an out-of-range index.")
+        indices.append(index)
+
+    if len(indices) != len(set(indices)):
+        raise ScalingValidationError(f"Dataset splits.{split_name}_indices contains duplicate indices.")
+    return np.asarray(indices, dtype=np.int64)
+
+
+def _timestamp_value(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, (bool, np.bool_)):
+        return None
+    if isinstance(value, np.datetime64):
+        try:
+            return float(value.astype("datetime64[ns]").astype(np.int64)) / 1_000_000_000.0
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if hasattr(value, "timestamp") and callable(getattr(value, "timestamp")):
+        try:
+            number = float(value.timestamp())
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+        return number if math.isfinite(number) else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            number = float(text)
+        except (TypeError, ValueError, OverflowError):
+            try:
+                from datetime import datetime, timezone
+                normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+                parsed = datetime.fromisoformat(normalized)
+                if parsed.tzinfo is None or parsed.utcoffset() is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                number = parsed.timestamp()
+            except (TypeError, ValueError, OverflowError, OSError):
+                return None
+    else:
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if not math.isfinite(number):
+        return None
+    if abs(number) >= 100_000_000_000:
+        number /= 1000.0
+    return number
+
+
+def _validate_split_chronology(
+    dataset: Mapping[str, Any],
+    train_indices: np.ndarray,
+    validation_indices: np.ndarray,
+    test_indices: np.ndarray,
+    *,
+    require_label_availability: bool = False,
+) -> None:
+    sample_metadata = dataset.get("sample_metadata")
+    label_metadata = dataset.get("label_metadata")
+    if not isinstance(sample_metadata, Sequence) or isinstance(sample_metadata, (str, bytes)):
+        if require_label_availability:
+            raise ScalingValidationError("Point-in-time dataset is missing sample_metadata.")
+        return
+    if not sample_metadata:
+        if require_label_availability:
+            raise ScalingValidationError("Point-in-time dataset has empty sample_metadata.")
+        return
+
+    metadata_count = len(sample_metadata)
+    all_indices = np.concatenate((train_indices, validation_indices, test_indices))
+    if all_indices.size and int(np.max(all_indices)) >= metadata_count:
+        raise ScalingValidationError("Sample metadata does not cover the dataset split indices.")
+
+    def decision_time(index: int) -> Optional[float]:
+        item = sample_metadata[index]
+        if not isinstance(item, Mapping):
+            return None
+        return _timestamp_value(item.get("decision_time"))
+
+    split_values = {
+        "train": train_indices,
+        "validation": validation_indices,
+        "test": test_indices,
+    }
+    split_times: Dict[str, list[float]] = {}
+    for name, indices in split_values.items():
+        times = [decision_time(int(index)) for index in indices]
+        if times and any(value is None for value in times):
+            raise ScalingValidationError(f"Sample metadata contains an invalid {name} decision_time.")
+        resolved = [float(value) for value in times if value is not None]
+        if resolved != sorted(resolved):
+            raise ScalingValidationError(f"Dataset {name} rows are not chronological.")
+        split_times[name] = resolved
+
+    ordered_names = [name for name in ("train", "validation", "test") if split_times[name]]
+    for previous, current in zip(ordered_names, ordered_names[1:]):
+        if max(split_times[previous]) >= min(split_times[current]):
+            raise ScalingValidationError(
+                f"Dataset {previous} and {current} decisions are not chronologically separated."
+            )
+
+    if not isinstance(label_metadata, Sequence) or isinstance(label_metadata, (str, bytes)):
+        if require_label_availability:
+            raise ScalingValidationError("Point-in-time dataset is missing label_metadata.")
+        return
+    if len(label_metadata) != metadata_count:
+        raise ScalingValidationError("Label metadata does not align with sample metadata.")
+
+    next_train_boundary = (
+        min(split_times["validation"])
+        if split_times["validation"]
+        else min(split_times["test"]) if split_times["test"] else None
+    )
+    boundaries = {
+        "train": next_train_boundary,
+        "validation": min(split_times["test"]) if split_times["test"] else None,
+    }
+    for split_name, boundary in boundaries.items():
+        indices = split_values[split_name]
+        if boundary is None or indices.size == 0:
+            continue
+        for index in indices:
+            sample = sample_metadata[int(index)]
+            label = label_metadata[int(index)]
+            available_at = None
+            if isinstance(sample, Mapping):
+                available_at = _timestamp_value(sample.get("label_available_at"))
+            if available_at is None and isinstance(label, Mapping):
+                for key in ("outcome_known_at", "target_available_at", "label_available_at"):
+                    available_at = _timestamp_value(label.get(key))
+                    if available_at is not None:
+                        break
+            if available_at is None and require_label_availability:
+                raise ScalingValidationError(
+                    f"A {split_name} sample is missing label availability time required for leakage checks."
+                )
+            if available_at is not None and available_at >= boundary:
+                raise ScalingValidationError(
+                    f"A {split_name} label uses outcome information available at or after the next split boundary."
+                )
+
+
 def _training_indices(dataset: Mapping[str, Any], sample_count: int) -> np.ndarray:
     splits = dataset.get("splits")
     if not isinstance(splits, Mapping):
         raise ScalingValidationError("Dataset must contain chronological split metadata.")
-    raw_train = splits.get("train_indices")
-    if not isinstance(raw_train, Sequence) or isinstance(raw_train, (str, bytes)):
-        raise ScalingValidationError("Dataset splits must contain train_indices.")
 
-    train: list[int] = []
-    for raw_index in raw_train:
-        if isinstance(raw_index, bool):
-            raise ScalingValidationError("Training split contains a boolean index.")
-        try:
-            index = int(raw_index)
-        except (TypeError, ValueError, OverflowError) as error:
-            raise ScalingValidationError("Training split contains a non-integer index.") from error
-        if index < 0 or index >= sample_count:
-            raise ScalingValidationError("Training split contains an out-of-range index.")
-        train.append(index)
+    train = _normalize_split_indices(splits, "train", sample_count)
+    validation = _normalize_split_indices(splits, "validation", sample_count)
+    test = _normalize_split_indices(splits, "test", sample_count)
 
-    if not train:
+    all_indices = np.concatenate((train, validation, test))
+    if all_indices.size != np.unique(all_indices).size:
+        raise ScalingValidationError("Chronological train, validation and test splits overlap.")
+    if train.size == 0:
         raise ScalingValidationError("Training split is empty; refusing to fit a scaler.")
-    if len(train) != len(set(train)):
-        raise ScalingValidationError("Training split contains duplicate indices.")
 
-    other_indices: list[int] = []
-    for split_name in ("validation_indices", "test_indices"):
-        values = splits.get(split_name, [])
-        if not isinstance(values, Sequence) or isinstance(values, (str, bytes)):
-            raise ScalingValidationError(f"Dataset splits.{split_name} must be a sequence.")
-        for raw_index in values:
-            try:
-                index = int(raw_index)
-            except (TypeError, ValueError, OverflowError) as error:
-                raise ScalingValidationError(f"Dataset splits.{split_name} contains an invalid index.") from error
-            if index < 0 or index >= sample_count:
-                raise ScalingValidationError(f"Dataset splits.{split_name} contains an out-of-range index.")
-            other_indices.append(index)
+    schema = dataset.get("feature_schema")
+    schema_kind = str(schema.get("kind", "")).strip().upper() if isinstance(schema, Mapping) else ""
+    _validate_split_chronology(
+        dataset,
+        train,
+        validation,
+        test,
+        require_label_availability=(schema_kind == "MARKET_ONLY_POINT_IN_TIME"),
+    )
+    return train
 
-    if set(train).intersection(other_indices):
-        raise ScalingValidationError("Training rows overlap validation or test rows.")
-    return np.asarray(train, dtype=np.int64)
+
+def _resolve_feature_schema(
+    dataset: Mapping[str, Any],
+    feature_names: Tuple[str, ...],
+    feature_count: int,
+) -> Dict[str, Any]:
+    calculated_hash = _feature_schema_hash(feature_names)
+    declared = dataset.get("feature_schema")
+    declared = declared if isinstance(declared, Mapping) else {}
+
+    declared_names = declared.get("feature_names")
+    if declared_names is not None:
+        normalized_declared = _normalize_feature_names(declared_names, feature_count)
+        if normalized_declared != feature_names:
+            raise ScalingValidationError("feature_schema.feature_names do not match the dataset feature order.")
+
+    declared_count = declared.get("feature_count")
+    if declared_count is not None:
+        try:
+            normalized_count = int(declared_count)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ScalingValidationError("feature_schema.feature_count must be an integer.") from error
+        if normalized_count != feature_count:
+            raise ScalingValidationError("feature_schema.feature_count does not match the feature matrix width.")
+
+    declared_hashes = [
+        value
+        for value in (declared.get("sha256"), dataset.get("feature_schema_hash"))
+        if value is not None
+    ]
+    for declared_hash in declared_hashes:
+        if str(declared_hash).strip().lower() != calculated_hash:
+            raise ScalingValidationError("Declared feature schema hash does not match the ordered feature names.")
+
+    version = declared.get("version")
+    if version is not None:
+        try:
+            version = int(version)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ScalingValidationError("feature_schema.version must be a positive integer.") from error
+        if version <= 0:
+            raise ScalingValidationError("feature_schema.version must be a positive integer.")
+
+    kind = declared.get("kind")
+    kind = str(kind).strip().upper() if kind is not None else None
+    if kind == "":
+        kind = None
+
+    timeframe_order = declared.get("timeframe_order", ())
+    if not isinstance(timeframe_order, Sequence) or isinstance(timeframe_order, (str, bytes)):
+        raise ScalingValidationError("feature_schema.timeframe_order must be a sequence.")
+    normalized_timeframes = tuple(str(item).strip().upper() for item in timeframe_order)
+    if any(not item for item in normalized_timeframes) or len(set(normalized_timeframes)) != len(normalized_timeframes):
+        raise ScalingValidationError("feature_schema.timeframe_order contains an empty or duplicate timeframe.")
+
+    if kind == "MARKET_ONLY_POINT_IN_TIME" and normalized_timeframes:
+        observed_timeframes: list[str] = []
+        for name in feature_names:
+            parts = name.split(".")
+            if len(parts) == 3 and parts[0].lower() == "market" and parts[2].startswith("feature_"):
+                timeframe = parts[1].upper()
+                if not observed_timeframes or observed_timeframes[-1] != timeframe:
+                    observed_timeframes.append(timeframe)
+        if tuple(observed_timeframes) != normalized_timeframes:
+            raise ScalingValidationError(
+                "Feature names do not follow the declared market timeframe order."
+            )
+
+    return {
+        "version": version,
+        "kind": kind,
+        "timeframe_order": normalized_timeframes,
+        "sha256": calculated_hash,
+    }
 
 
 def fit_dataset_scaler(
@@ -381,7 +651,7 @@ def fit_dataset_scaler(
     method: str = DEFAULT_SCALING_METHOD,
     clip_value: Optional[float] = DEFAULT_CLIP_VALUE,
 ) -> FeatureScaler:
-    """Fit scaling statistics from the dataset's train split and nothing else."""
+    """Fit scaling statistics from chronological TRAIN rows only."""
     if not isinstance(dataset, Mapping):
         raise ScalingValidationError("dataset must be a mapping.")
     if "features" not in dataset:
@@ -389,25 +659,25 @@ def fit_dataset_scaler(
 
     matrix = _finite_matrix(dataset["features"])
     indices = _training_indices(dataset, matrix.shape[0])
-    train_matrix = matrix[indices]
     names = _normalize_feature_names(dataset.get("feature_names"), matrix.shape[1])
-
-    feature_schema = dataset.get("feature_schema", {})
-    schema_hash = None
-    if isinstance(feature_schema, Mapping):
-        schema_hash = feature_schema.get("sha256")
-    schema_hash = schema_hash or dataset.get("feature_schema_hash") or _feature_schema_hash(names)
+    if not names:
+        raise ScalingValidationError("A trainable dataset must declare its ordered feature_names.")
+    schema = _resolve_feature_schema(dataset, names, matrix.shape[1])
 
     scaler = fit_scaler(
-        train_matrix,
-        feature_names=names or None,
+        matrix[indices],
+        feature_names=names,
         method=method,
         clip_value=clip_value,
         dataset_id=str(dataset.get("dataset_id")) if dataset.get("dataset_id") is not None else None,
         fit_indices=indices.tolist(),
     )
-    scaler.feature_schema_hash = str(schema_hash) if schema_hash else None
+    scaler.feature_schema_hash = schema["sha256"]
     scaler.fit_scope = "TRAIN_SPLIT_ONLY"
+    scaler.feature_schema_version = schema["version"]
+    scaler.feature_schema_kind = schema["kind"]
+    scaler.timeframe_order = schema["timeframe_order"]
+    scaler.feature_dtype = "float32"
     return scaler
 
 
@@ -432,19 +702,61 @@ def _check_feature_schema(
     scaler: FeatureScaler,
     feature_names: Optional[Sequence[str]],
     feature_count: int,
+    feature_schema: Optional[Mapping[str, Any]] = None,
 ) -> None:
     if scaler.feature_count != feature_count:
         raise ScalingValidationError(
             f"Feature width {feature_count} does not match scaler width {scaler.feature_count}."
         )
     if feature_names is None:
-        return
-    names = _normalize_feature_names(feature_names, feature_count)
-    if scaler.feature_names and names != scaler.feature_names:
+        names = ()
+    else:
+        names = _normalize_feature_names(feature_names, feature_count)
+    if names and scaler.feature_names and names != scaler.feature_names:
         raise ScalingValidationError("Feature names do not match the fitted scaler schema.")
-    current_hash = _feature_schema_hash(names)
+    current_hash = _feature_schema_hash(names) if names else None
     if scaler.feature_schema_hash and current_hash and scaler.feature_schema_hash != current_hash:
         raise ScalingValidationError("Feature schema hash does not match the fitted scaler.")
+
+    if feature_schema is not None:
+        if not isinstance(feature_schema, Mapping):
+            raise ScalingValidationError("feature_schema must be a mapping.")
+        supplied_version = feature_schema.get("version")
+        if supplied_version is not None and scaler.feature_schema_version is not None:
+            try:
+                normalized_version = int(supplied_version)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ScalingValidationError("Supplied feature schema version is invalid.") from error
+            if normalized_version != scaler.feature_schema_version:
+                raise ScalingValidationError("Feature schema version does not match the fitted scaler.")
+        supplied_count = feature_schema.get("feature_count")
+        if supplied_count is not None:
+            try:
+                normalized_count = int(supplied_count)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ScalingValidationError("Supplied feature schema feature_count is invalid.") from error
+            if normalized_count != scaler.feature_count:
+                raise ScalingValidationError("Feature schema feature_count does not match the fitted scaler.")
+        supplied_hash = feature_schema.get("sha256")
+        if supplied_hash is not None and scaler.feature_schema_hash is not None:
+            if str(supplied_hash).strip().lower() != scaler.feature_schema_hash:
+                raise ScalingValidationError("Feature schema hash does not match the fitted scaler.")
+        supplied_names = feature_schema.get("feature_names")
+        if supplied_names is not None and scaler.feature_names:
+            normalized_names = _normalize_feature_names(supplied_names, scaler.feature_count)
+            if normalized_names != scaler.feature_names:
+                raise ScalingValidationError("Feature schema order does not match the fitted scaler.")
+        supplied_kind = feature_schema.get("kind")
+        if supplied_kind is not None and scaler.feature_schema_kind is not None:
+            if str(supplied_kind).strip().upper() != scaler.feature_schema_kind.upper():
+                raise ScalingValidationError("Feature schema kind does not match the fitted scaler.")
+        supplied_timeframes = feature_schema.get("timeframe_order")
+        if supplied_timeframes is not None and scaler.timeframe_order:
+            if isinstance(supplied_timeframes, (str, bytes)) or not isinstance(supplied_timeframes, (Sequence, np.ndarray)):
+                raise ScalingValidationError("Supplied feature timeframe order is invalid.")
+            normalized = tuple(str(item).strip().upper() for item in supplied_timeframes)
+            if normalized != scaler.timeframe_order:
+                raise ScalingValidationError("Feature timeframe order does not match the fitted scaler.")
 
 
 def apply_scaler(
@@ -452,11 +764,12 @@ def apply_scaler(
     scaler: Any,
     *,
     feature_names: Optional[Sequence[str]] = None,
+    feature_schema: Optional[Mapping[str, Any]] = None,
 ) -> np.ndarray:
     """Apply a previously fitted scaler without changing its stored statistics."""
     fitted = _coerce_scaler(scaler)
     matrix = _finite_matrix(features, allow_empty_rows=True)
-    _check_feature_schema(fitted, feature_names, matrix.shape[1])
+    _check_feature_schema(fitted, feature_names, matrix.shape[1], feature_schema)
 
     transformed = (matrix - fitted.mean) / fitted.std
     preserve = fitted.passthrough_mask
@@ -470,7 +783,7 @@ def apply_scaler(
     transformed[:, preserve] = matrix[:, preserve]
     if not np.all(np.isfinite(transformed)):
         raise ScalingValidationError("Scaled feature matrix contains NaN or infinity.")
-    return transformed.astype(np.float32, copy=False)
+    return transformed.astype(np.dtype(fitted.feature_dtype), copy=False)
 
 
 def inverse_scaler(
@@ -478,17 +791,18 @@ def inverse_scaler(
     scaler: Any,
     *,
     feature_names: Optional[Sequence[str]] = None,
+    feature_schema: Optional[Mapping[str, Any]] = None,
 ) -> np.ndarray:
     """Reverse standard or robust scaling for continuous feature columns."""
     fitted = _coerce_scaler(scaler)
     matrix = _finite_matrix(scaled_features, allow_empty_rows=True)
-    _check_feature_schema(fitted, feature_names, matrix.shape[1])
+    _check_feature_schema(fitted, feature_names, matrix.shape[1], feature_schema)
     restored = matrix * fitted.std + fitted.mean
     preserve = fitted.passthrough_mask
     restored[:, preserve] = matrix[:, preserve]
     if not np.all(np.isfinite(restored)):
         raise ScalingValidationError("Inverse-scaled matrix contains NaN or infinity.")
-    return restored.astype(np.float32, copy=False)
+    return restored.astype(np.dtype(fitted.feature_dtype), copy=False)
 
 
 # ============================================================================
@@ -508,14 +822,22 @@ def _transform_optional_matrix(
     target_key: str,
     scaler: FeatureScaler,
     feature_names: Optional[Sequence[str]],
+    feature_schema: Optional[Mapping[str, Any]] = None,
 ) -> Optional[np.ndarray]:
     value = dataset.get(source_key)
     if value is None:
         return None
     matrix = _finite_matrix(value, allow_empty_rows=True)
-    if matrix.shape[0] == 0:
-        return np.empty((0, scaler.feature_count), dtype=np.float32)
-    return apply_scaler(matrix, scaler, feature_names=feature_names)
+    if matrix.shape[1] != scaler.feature_count:
+        raise ScalingValidationError(
+            f"{source_key} feature width does not match the fitted scaler."
+        )
+    return apply_scaler(
+        matrix,
+        scaler,
+        feature_names=feature_names,
+        feature_schema=feature_schema,
+    )
 
 
 def transform_dataset(
@@ -538,9 +860,16 @@ def transform_dataset(
     fitted = _coerce_scaler(scaler)
     result = dict(dataset)
     feature_names = _dataset_feature_names(dataset)
+    raw_schema = dataset.get("feature_schema")
+    feature_schema = raw_schema if isinstance(raw_schema, Mapping) else None
 
     raw_features = _finite_matrix(dataset.get("features"), allow_empty_rows=True)
-    scaled_features = apply_scaler(raw_features, fitted, feature_names=feature_names)
+    scaled_features = apply_scaler(
+        raw_features,
+        fitted,
+        feature_names=feature_names,
+        feature_schema=feature_schema,
+    )
     result["scaled_features"] = scaled_features
     if replace_features:
         result["raw_features"] = raw_features.copy()
@@ -553,6 +882,7 @@ def transform_dataset(
             "scaled_candidate_features",
             fitted,
             feature_names,
+            feature_schema,
         )
         if scaled_candidates is not None:
             result["scaled_candidate_features"] = scaled_candidates
@@ -569,6 +899,7 @@ def transform_dataset(
             "scaled_all_setup_features",
             fitted,
             feature_names,
+            feature_schema,
         )
         if scaled_all is not None:
             result["scaled_all_setup_features"] = scaled_all
@@ -578,14 +909,36 @@ def transform_dataset(
                 ).copy()
                 result["all_setup_features"] = scaled_all
 
+    scaled_all_samples = _transform_optional_matrix(
+        dataset,
+        "all_sample_features",
+        "scaled_all_sample_features",
+        fitted,
+        feature_names,
+        feature_schema,
+    )
+    if scaled_all_samples is not None:
+        result["scaled_all_sample_features"] = scaled_all_samples
+        if replace_features:
+            result["raw_all_sample_features"] = np.asarray(
+                dataset.get("all_sample_features"), dtype=np.float32
+            ).copy()
+            result["all_sample_features"] = scaled_all_samples
+
     result["scaling"] = {
         "schema_version": SCALING_SCHEMA_VERSION,
         "status": "FITTED",
         "method": fitted.method,
         "fit_scope": fitted.fit_scope,
         "fit_sample_count": fitted.fit_sample_count,
+        "fit_dataset_id": fitted.fit_dataset_id,
+        "fit_indices_hash": fitted.fit_indices_hash,
         "feature_count": fitted.feature_count,
         "feature_schema_hash": fitted.feature_schema_hash,
+        "feature_schema_version": fitted.feature_schema_version,
+        "feature_schema_kind": fitted.feature_schema_kind,
+        "timeframe_order": list(fitted.timeframe_order),
+        "feature_dtype": fitted.feature_dtype,
         "clip_value": fitted.clip_value,
     }
     result["scaler"] = fitted.to_dict()
@@ -619,21 +972,33 @@ def transform_splits(
     fitted = _coerce_scaler(scaler)
     matrix = _finite_matrix(dataset.get("features"), allow_empty_rows=True)
     names = _dataset_feature_names(dataset)
-    scaled = apply_scaler(matrix, fitted, feature_names=names)
+    schema = dataset.get("feature_schema")
+    schema = schema if isinstance(schema, Mapping) else None
+    scaled = apply_scaler(matrix, fitted, feature_names=names, feature_schema=schema)
     splits = dataset.get("splits", {})
     if not isinstance(splits, Mapping):
         raise ScalingValidationError("dataset.splits must be a mapping.")
 
-    result: Dict[str, np.ndarray] = {}
-    for split_name in ("train", "validation", "test"):
-        raw_indices = splits.get(split_name + "_indices", [])
-        if not isinstance(raw_indices, Sequence) or isinstance(raw_indices, (str, bytes)):
-            raise ScalingValidationError(f"splits.{split_name}_indices must be a sequence.")
-        indices = np.asarray([int(item) for item in raw_indices], dtype=np.int64)
-        if indices.size and (np.any(indices < 0) or np.any(indices >= matrix.shape[0])):
-            raise ScalingValidationError(f"splits.{split_name}_indices contains an invalid index.")
-        result[split_name] = scaled[indices]
-    return result
+    train_indices = _normalize_split_indices(splits, "train", matrix.shape[0])
+    validation_indices = _normalize_split_indices(splits, "validation", matrix.shape[0])
+    test_indices = _normalize_split_indices(splits, "test", matrix.shape[0])
+    combined = np.concatenate((train_indices, validation_indices, test_indices))
+    if combined.size != np.unique(combined).size:
+        raise ScalingValidationError("Chronological split indices overlap.")
+    schema_kind = str(schema.get("kind", "")).strip().upper() if isinstance(schema, Mapping) else ""
+    _validate_split_chronology(
+        dataset,
+        train_indices,
+        validation_indices,
+        test_indices,
+        require_label_availability=(schema_kind == "MARKET_ONLY_POINT_IN_TIME"),
+    )
+
+    return {
+        "train": scaled[train_indices],
+        "validation": scaled[validation_indices],
+        "test": scaled[test_indices],
+    }
 
 
 # ============================================================================
@@ -653,6 +1018,12 @@ def validate_scaler(scaler: Any) -> Dict[str, Any]:
         warnings.append("Scaler does not record a positive fitting sample count.")
     if fitted.fit_scope != "TRAIN_SPLIT_ONLY":
         warnings.append("Scaler was not proven to be fitted exclusively on the training split.")
+    if not fitted.feature_schema_hash:
+        warnings.append("Scaler has no feature schema hash.")
+    if fitted.schema_version < SCALING_SCHEMA_VERSION:
+        warnings.append("Scaler uses a legacy serialization schema.")
+    if fitted.feature_schema_version is None:
+        warnings.append("Scaler does not record the source feature schema version.")
     if not fitted.feature_names:
         warnings.append("Scaler has no feature names; only feature width can be checked.")
     if np.any(fitted.constant_mask):
@@ -679,6 +1050,7 @@ def scaler_to_serializable(scaler: Any) -> Dict[str, Any]:
 def scaler_from_serializable(value: Mapping[str, Any]) -> FeatureScaler:
     """Restore a scaler from a JSON-compatible dictionary."""
     return FeatureScaler.from_dict(value)
+
 
 def scaler_from_checkpoint(
     checkpoint: Mapping[str, Any],
@@ -731,6 +1103,46 @@ def scaler_from_checkpoint(
                 f"Embedded scaler does not match {checkpoint_key}."
             )
 
+    checkpoint_schema_hash = checkpoint.get("feature_schema_hash")
+    if checkpoint_schema_hash is not None and scaler.feature_schema_hash is not None:
+        if str(checkpoint_schema_hash) != scaler.feature_schema_hash:
+            raise ScalingValidationError("Embedded scaler does not match checkpoint feature_schema_hash.")
+
+    checkpoint_feature_names = checkpoint.get("feature_names")
+    if checkpoint_feature_names is not None and scaler.feature_names:
+        if tuple(str(item) for item in checkpoint_feature_names) != scaler.feature_names:
+            raise ScalingValidationError("Embedded scaler feature order does not match checkpoint feature_names.")
+
+    checkpoint_feature_count = checkpoint.get("input_size")
+    if checkpoint_feature_count is not None:
+        try:
+            normalized_count = int(checkpoint_feature_count)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ScalingValidationError("Checkpoint input_size is invalid.") from error
+        if normalized_count != scaler.feature_count:
+            raise ScalingValidationError("Embedded scaler width does not match checkpoint input_size.")
+
+    checkpoint_schema_version = checkpoint.get("feature_schema_version")
+    if checkpoint_schema_version is not None and scaler.feature_schema_version is not None:
+        try:
+            normalized_version = int(checkpoint_schema_version)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ScalingValidationError("Checkpoint feature_schema_version is invalid.") from error
+        if normalized_version != scaler.feature_schema_version:
+            raise ScalingValidationError("Embedded scaler feature schema version does not match checkpoint.")
+
+    checkpoint_schema_kind = checkpoint.get("feature_schema_kind")
+    if checkpoint_schema_kind is not None and scaler.feature_schema_kind is not None:
+        if str(checkpoint_schema_kind) != scaler.feature_schema_kind:
+            raise ScalingValidationError("Embedded scaler feature schema kind does not match checkpoint.")
+
+    checkpoint_timeframes = checkpoint.get("timeframe_order")
+    if checkpoint_timeframes is not None and scaler.timeframe_order:
+        if isinstance(checkpoint_timeframes, (str, bytes)) or not isinstance(checkpoint_timeframes, (Sequence, np.ndarray)):
+            raise ScalingValidationError("Checkpoint timeframe_order is invalid.")
+        if tuple(str(item).strip().upper() for item in checkpoint_timeframes) != scaler.timeframe_order:
+            raise ScalingValidationError("Embedded scaler timeframe order does not match checkpoint.")
+
     return scaler
 
 
@@ -739,22 +1151,44 @@ def dataset_scaling_report(dataset: Mapping[str, Any], scaler: Any) -> Dict[str,
     fitted = _coerce_scaler(scaler)
     matrix = _finite_matrix(dataset.get("features"), allow_empty_rows=True)
     names = _dataset_feature_names(dataset)
-    _check_feature_schema(fitted, names, matrix.shape[1])
+    feature_schema = dataset.get("feature_schema")
+    _check_feature_schema(
+        fitted,
+        names,
+        matrix.shape[1],
+        feature_schema if isinstance(feature_schema, Mapping) else None,
+    )
+    train_indices = _training_indices(dataset, matrix.shape[0])
     splits = dataset.get("splits", {})
-    train_count = len(splits.get("train_indices", [])) if isinstance(splits, Mapping) else 0
     validation_count = len(splits.get("validation_indices", [])) if isinstance(splits, Mapping) else 0
     test_count = len(splits.get("test_indices", [])) if isinstance(splits, Mapping) else 0
+    expected_indices_hash = hashlib.sha256(
+        json.dumps(train_indices.tolist(), separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    if fitted.fit_scope == "TRAIN_SPLIT_ONLY":
+        if fitted.fit_sample_count != int(train_indices.size):
+            raise ScalingValidationError("Scaler fit sample count does not match the current TRAIN split.")
+        if fitted.fit_indices_hash and fitted.fit_indices_hash != expected_indices_hash:
+            raise ScalingValidationError("Scaler fit indices do not match the current TRAIN split.")
+        dataset_id = dataset.get("dataset_id")
+        if fitted.fit_dataset_id and dataset_id is not None and str(fitted.fit_dataset_id) != str(dataset_id):
+            raise ScalingValidationError("Scaler was fitted on a different dataset_id.")
     return {
         "valid": True,
         "dataset_id": dataset.get("dataset_id"),
         "fit_dataset_id": fitted.fit_dataset_id,
         "feature_schema_hash": fitted.feature_schema_hash,
         "feature_count": fitted.feature_count,
-        "train_count": train_count,
+        "train_count": int(train_indices.size),
         "validation_count": validation_count,
         "test_count": test_count,
         "fit_sample_count": fitted.fit_sample_count,
         "fit_scope": fitted.fit_scope,
+        "fit_indices_hash": fitted.fit_indices_hash,
+        "feature_schema_version": fitted.feature_schema_version,
+        "feature_schema_kind": fitted.feature_schema_kind,
+        "timeframe_order": list(fitted.timeframe_order),
+        "feature_dtype": fitted.feature_dtype,
         "method": fitted.method,
     }
 
@@ -765,6 +1199,7 @@ def dataset_scaling_report(dataset: Mapping[str, Any], scaler: Any) -> Dict[str,
 
 __all__ = [
     "SCALING_SCHEMA_VERSION",
+    "LEGACY_SCALING_SCHEMA_VERSION",
     "DEFAULT_SCALING_METHOD",
     "SUPPORTED_SCALING_METHODS",
     "DEFAULT_CLIP_VALUE",

@@ -58,14 +58,24 @@ import {
 
 const elements = {};
 
+let displayFiltersHomeAnchor = null;
+let displayFiltersObserver = null;
+
 let uiController = null;
 let initialized = false;
 let initializationPromise = null;
 let overlayFrame = null;
-let updateDataResetTimer = null;
+let updateDataRequestPending = false;
+let updateDataRequestId = null;
+let updateDataLastTerminalRequestId = null;
 let trainingProgress = 0;
 let trainingRequestPending = false;
 let trainingObservedRunning = false;
+let testingModule = null;
+let testingModuleLoadPromise = null;
+let testingModuleLoadError = null;
+// Tracks whether initial Learning trades were loaded from backend.
+let learningTradesInitialized = false;
 
 
 // ============================================================================
@@ -86,8 +96,11 @@ function cacheElements() {
         "marketSelect",
         "timeframeSelect",
         "trainingButton",
-        "testingButton",
         "learningButton",
+        "resultsTabButton",
+        "learningTabButton",
+        "openTestingViewButton",
+        "testingAnalysisButton",
         "updateDataButton",
         "manualAnalysisButton",
         "logoutButton",
@@ -108,6 +121,7 @@ function cacheElements() {
         "learningMainView",
         "learningListView",
         "learningDetailView",
+        "learningDetailDisplayFiltersSlot",
         "sidebar",
         "sidebarToggle",
         "learningAddButton"
@@ -117,7 +131,103 @@ function cacheElements() {
         elements[id] = document.getElementById(id);
     }
 
+    // Keep a reference to the single existing toolbar.
+    elements.displayFilters = document.querySelector(".display-filters");
+
     return Boolean(elements.chart && elements.overlay);
+}
+
+function restoreDisplayFiltersHome() {
+    const filters = elements.displayFilters;
+    const anchor = displayFiltersHomeAnchor;
+
+    if (!filters || !anchor?.parentNode) {
+        return false;
+    }
+
+    // Restore the toolbar to its exact original position.
+    anchor.parentNode.insertBefore(
+        filters,
+        anchor.nextSibling
+    );
+
+    return true;
+}
+
+
+function syncDisplayFiltersLocation() {
+    const filters = elements.displayFilters;
+    const slot = elements.learningDetailDisplayFiltersSlot;
+    const detailView = elements.learningDetailView;
+
+    if (!filters || !slot || !detailView) {
+        return false;
+    }
+
+    const isDetailOpen =
+        detailView.style.display !== "none";
+
+    if (isDetailOpen) {
+
+        // Move the existing toolbar into EDIT mode.
+        // This preserves all existing event listeners and button states.
+        if (filters.parentNode !== slot) {
+            slot.appendChild(filters);
+        }
+
+    } else {
+
+        // Return the same toolbar to the original location.
+        restoreDisplayFiltersHome();
+    }
+
+    return true;
+}
+
+
+function initializeDisplayFiltersRelocation() {
+    const filters = elements.displayFilters;
+    const slot = elements.learningDetailDisplayFiltersSlot;
+    const detailView = elements.learningDetailView;
+
+    if (!filters || !slot || !detailView) {
+        console.warn(
+            "Display filters relocation could not be initialized."
+        );
+        return false;
+    }
+
+    // Create a permanent placeholder at the original toolbar location.
+    if (!displayFiltersHomeAnchor && filters.parentNode) {
+        displayFiltersHomeAnchor = document.createComment(
+            "display-filters-home"
+        );
+
+        filters.parentNode.insertBefore(
+            displayFiltersHomeAnchor,
+            filters
+        );
+    }
+
+    // Avoid registering multiple observers.
+    if (displayFiltersObserver) {
+        displayFiltersObserver.disconnect();
+    }
+
+    displayFiltersObserver = new MutationObserver(() => {
+        syncDisplayFiltersLocation();
+    });
+
+    // Watch EDIT view visibility.
+    displayFiltersObserver.observe(detailView, {
+        attributes: true,
+        attributeFilter: ["style"]
+    });
+
+    // Synchronize the initial position.
+    syncDisplayFiltersLocation();
+
+    return true;
 }
 
 function bindEvent(element, eventName, handler, options = {}) {
@@ -399,9 +509,33 @@ function renderManualSetupOverlay(trade, index) {
 }
 
 function renderManualSetupsOverlay() {
-    elements.overlay.replaceChildren();
+
+    // Remove only static Manual Setup overlays.
+    // Never remove active editable geometry.
+    clearManualSetupOverlays();
+
+    // Detect whether a trade is currently being edited.
+    const detailVisible =
+        state.learning.mode &&
+        elements.learningDetailView?.style.display !== "none" &&
+        state.learning.selectedTradeId !== null;
+
+    const activeTradeId = detailVisible
+        ? state.learning.selectedTradeId
+        : null;
 
     state.learning.trades.forEach((trade, index) => {
+
+        // The currently edited trade must remain interactive.
+        // It will be rendered separately by renderLearningGeometry().
+        if (
+            activeTradeId !== null &&
+            trade?.id === activeTradeId
+        ) {
+            return;
+        }
+
+        // All other Manual Setups remain view-only.
         renderManualSetupOverlay(trade, index);
     });
 }
@@ -656,18 +790,29 @@ function handleTradeSourceToggle() {
         return;
     }
 
-    state.tradeDisplay.source =
-        state.tradeDisplay.source === "manual"
-            ? "ai"
-            : "manual";
+    const previousSource = state.tradeDisplay.source === "manual"
+        ? "manual"
+        : "ai";
+    const nextSource = previousSource === "manual" ? "ai" : "manual";
 
+    if (!isSocketConnected()) {
+        setStatus("Backend is not connected. Trade source was not changed.");
+        return;
+    }
+
+    if (!sendSocketAction("trade_display_source", { source: nextSource })) {
+        setStatus("Trade source change could not be sent.");
+        return;
+    }
+
+    state.tradeDisplay.source = nextSource;
     syncTradeSourceControl();
     syncTradeSourceContext();
 
     // Clear trade details belonging to the previous source.
     closeTradeDetail();
 
-    // Redraw trade overlays only.
+    // Redraw chart trades immediately. The backend snapshot refreshes RESULT BAR values.
     requestOverlayRender();
 }
 
@@ -679,42 +824,61 @@ function renderOverlay() {
         return false;
     }
 
-    // Manual setup overlays are available only in MANUAL mode.
+    // Determine the active trade display source.
     const isManualSource =
         state.tradeDisplay?.source === "manual";
 
     const showManualSetups =
         elements.showManualSetups?.classList.contains("active");
 
-    if (isManualSource && showManualSetups) {
-        renderManualSetupsOverlay();
-        return true;
-    }
-
-    // Always remove manual setup geometry before rendering trade results.
-    clearManualSetupOverlays();
-
-    clearManualSetupOverlays();
-
-    // Select the trades belonging to the active display source.
-    const displayData = {
-        ...data,
-        trades: getTradesForCurrentSource(data),
-        trade: null
-    };
-
-    renderResultsOverlay(displayData, {
-        showLevels: Boolean(elements.showLevels?.classList.contains("active")),
-        showWinningTrades: Boolean(elements.showWinningTrades?.classList.contains("active")),
-        showLosingTrades: Boolean(elements.showLosingTrades?.classList.contains("active"))
-    });
-
-
+    // Detect whether a trade is currently being edited.
     const detailVisible =
         state.learning.mode &&
         elements.learningDetailView?.style.display !== "none" &&
         state.learning.selectedTradeId !== null;
 
+    // =====================================================
+    // MANUAL SETUPS VIEW
+    // =====================================================
+
+    if (isManualSource && showManualSetups) {
+
+        // Render all other Manual Setups as view-only.
+        renderManualSetupsOverlay();
+
+    } else {
+
+        // Remove static Manual Setup overlays when switching
+        // back to the regular trade results view.
+        clearManualSetupOverlays();
+
+        // Select trades belonging to the active display source.
+        const displayData = {
+            ...data,
+            trades: getTradesForCurrentSource(data),
+            trade: null
+        };
+
+        renderResultsOverlay(displayData, {
+            showLevels: Boolean(
+                elements.showLevels?.classList.contains("active")
+            ),
+            showWinningTrades: Boolean(
+                elements.showWinningTrades?.classList.contains("active")
+            ),
+            showLosingTrades: Boolean(
+                elements.showLosingTrades?.classList.contains("active")
+            )
+        });
+    }
+
+    // =====================================================
+    // ACTIVE LEARNING EDIT GEOMETRY
+    // =====================================================
+
+    // This must execute even when Show All Manual Setups is active.
+    // The active trade is rendered as interactive geometry
+    // above the static Manual Setup overlays.
     if (detailVisible) {
         renderLearningAnchor();
         renderLearningGeometry();
@@ -810,6 +974,7 @@ function getStatusText(data) {
     const levels = Array.isArray(data?.levels) ? data.levels.length : 0;
     const trades = Array.isArray(data?.trades) ? data.trades.length : 0;
     const analysisStatus = data?.analysis_status || "idle";
+    const testingStatus = String(data?.testing_analysis_status || "").toLowerCase();
 
     let status = "Waiting for analysis";
 
@@ -817,15 +982,21 @@ function getStatusText(data) {
         status = "Loading market data";
     } else if (analysisStatus === "training") {
         status = "TRAINING running";
-    } else if (analysisStatus === "testing") {
+    } else if (analysisStatus === "testing" || testingStatus === "running") {
         status = "TESTING running";
     } else if (data?.analysis_phase === "training_completed") {
         status = "TRAINING completed";
-    } else if (data?.analysis_phase === "testing_completed") {
+    } else if (
+        data?.analysis_phase === "testing_completed" ||
+        data?.testing_analysis_phase === "completed"
+    ) {
         status = "TESTING completed";
     } else if (data?.analysis_phase === "training_error") {
         status = "TRAINING error";
-    } else if (data?.analysis_phase === "testing_error") {
+    } else if (
+        data?.analysis_phase === "testing_error" ||
+        data?.testing_analysis_status === "error"
+    ) {
         status = "TESTING error";
     } else if (analysisStatus === "manual_analysis") {
         status = "MANUAL ANALYSIS running";
@@ -846,13 +1017,150 @@ function getStatusText(data) {
     return `${symbol} | ${timeframe} | ${status} | Price ${safePrice.toFixed(5)} | Levels ${levels} | Trades ${trades}`;
 }
 
+function syncUpdateDataButton(data) {
+    const button = elements.updateDataButton;
+
+    if (!button || !data || typeof data !== "object") {
+        return;
+    }
+
+    const status = String(
+        data.update_data_status || ""
+    ).trim().toLowerCase();
+
+    if (!["running", "completed", "failed"].includes(status)) {
+        return;
+    }
+
+    const incomingRequestId =
+        data.update_data_request_id != null
+            ? String(data.update_data_request_id)
+            : null;
+
+    // =====================================================
+    // UPDATE IS RUNNING
+    // =====================================================
+
+    if (status === "running") {
+
+        // Ignore an outdated running response for an
+        // update that has already finished.
+        if (
+            incomingRequestId &&
+            incomingRequestId === updateDataLastTerminalRequestId
+        ) {
+            return;
+        }
+
+        // If another update is already running, adopt its
+        // ID only when the backend explicitly reports a conflict.
+        if (
+            updateDataRequestPending &&
+            updateDataRequestId &&
+            incomingRequestId &&
+            incomingRequestId !== updateDataRequestId
+        ) {
+            const isDuplicateRequestResponse =
+                data.success === false &&
+                typeof data.error === "string" &&
+                data.error.toLowerCase().includes("already running");
+
+            if (!isDuplicateRequestResponse) {
+                return;
+            }
+
+            updateDataRequestId = incomingRequestId;
+
+        } else if (!updateDataRequestId || !updateDataRequestPending) {
+            updateDataRequestId =
+                incomingRequestId || updateDataRequestId;
+        }
+
+        updateDataRequestPending = true;
+        button.disabled = true;
+
+        return;
+    }
+
+    // =====================================================
+    // UPDATE COMPLETED OR FAILED
+    // =====================================================
+
+    // Ignore results belonging to another request.
+    if (
+        updateDataRequestId &&
+        incomingRequestId &&
+        incomingRequestId !== updateDataRequestId
+    ) {
+        return;
+    }
+
+    // Do not accept terminal responses without an ID
+    // while waiting for a specific request.
+    if (updateDataRequestId && !incomingRequestId) {
+        return;
+    }
+
+    if (incomingRequestId) {
+        updateDataRequestId = incomingRequestId;
+    }
+
+    updateDataLastTerminalRequestId =
+        incomingRequestId || updateDataRequestId;
+
+    updateDataRequestPending = false;
+    button.disabled = false;
+}
+
 function processBackendData(data) {
     if (!data || typeof data !== "object") {
         return false;
     }
 
+    // =====================================================
+    // INITIAL LEARNING TRADES SYNCHRONIZATION
+    // =====================================================
+
+    if (!learningTradesInitialized) {
+
+        const initialLearningTrades =
+            Array.isArray(data.learning_trades)
+                ? data.learning_trades
+                : Array.isArray(data.manual_trades)
+                    ? data.manual_trades
+                    : null;
+
+        if (initialLearningTrades !== null) {
+
+            const initialized = setLearningTrades(
+                initialLearningTrades
+            );
+
+            if (initialized) {
+                learningTradesInitialized = true;
+
+                // Refresh Manual Setups on the chart.
+                requestOverlayRender();
+            }
+        }
+    }
+
+    syncUpdateDataButton(data);
     updateTrainingButton(data);
     updateLoading(data);
+    syncSelectorsFromBackend(data);
+
+    if (Object.prototype.hasOwnProperty.call(data, "trade_display_source")) {
+        const source = String(data.trade_display_source || "").toLowerCase();
+        if (source === "manual" || source === "ai") {
+            state.tradeDisplay.source = source;
+        }
+    }
+
+    // TESTING consumes every backend snapshot, including model-list and lifecycle responses.
+    if (testingModule && typeof testingModule.handleTestingMessage === "function") {
+        testingModule.handleTestingMessage(data);
+    }
 
     const isLoading =
         data?.startup_stage === "Loading market data" ||
@@ -860,11 +1168,13 @@ function processBackendData(data) {
         data?.loading === true;
 
     if (isLoading) {
+        updateResultsContext(data);
+        syncTradeSourceControl();
+        syncTradeSourceContext(data);
         setStatus(data?.startup_message || "Loading market data...");
         return true;
     }
 
-    syncSelectorsFromBackend(data);
     updateResultsContext(data);
 
     // Keep the result label synchronized with the selected trade source.
@@ -909,12 +1219,18 @@ function processBackendData(data) {
         }
     }
 
+    // Re-evaluate TESTING controls after the chart session becomes ready.
+    if (testingModule && typeof testingModule.handleTestingMessage === "function") {
+        testingModule.handleTestingMessage(data);
+    }
+
     updateResultSummary(data);
     setStatus(getStatusText(data));
     requestOverlayRender();
 
     return true;
 }
+
 
 function updateManualAnalysisButton(data) {
     const button = elements.manualAnalysisButton;
@@ -967,9 +1283,6 @@ function updateTrainingButton(data) {
         button.disabled = true;
         button.textContent = `TRAINING ${trainingProgress}%`;
 
-        if (elements.testingButton) {
-            elements.testingButton.disabled = true;
-        }
 
         return;
     }
@@ -1006,9 +1319,6 @@ function updateTrainingButton(data) {
     button.textContent = "TRAINING";
     button.disabled = false;
 
-    if (elements.testingButton) {
-        elements.testingButton.disabled = false;
-    }
 }
 
 function handleAnalysisFinished(data) {
@@ -1035,9 +1345,6 @@ function handleAnalysisFinished(data) {
         elements.trainingButton.disabled = false;
     }
 
-    if (elements.testingButton) {
-        elements.testingButton.disabled = false;
-    }
 
     if (elements.manualAnalysisButton) {
         elements.manualAnalysisButton.disabled = false;
@@ -1071,6 +1378,11 @@ function handleTraining() {
         return;
     }
 
+    if (state.testing?.analysisStatus === "running") {
+        setStatus("Stop AI TESTING before starting TRAINING.");
+        return;
+    }
+
     elements.trainingButton.disabled = true;
 
     trainingRequestPending = true;
@@ -1078,9 +1390,6 @@ function handleTraining() {
     trainingProgress = 0;
     elements.trainingButton.textContent = "TRAINING 0%";
 
-    if (elements.testingButton) {
-        elements.testingButton.disabled = true;
-    }
 
     if (!sendSocketAction("training")) {
         trainingRequestPending = false;
@@ -1092,25 +1401,6 @@ function handleTraining() {
     }
 
     setStatus(`Training ${elements.marketSelect?.value || ""} ${elements.timeframeSelect?.value || ""}...`);
-}
-
-function handleTesting() {
-    if (!ensureBackendReady()) {
-        return;
-    }
-
-    elements.testingButton.disabled = true;
-    if (elements.trainingButton) {
-        elements.trainingButton.disabled = true;
-    }
-
-    if (!sendSocketAction("testing")) {
-        handleAnalysisFinished();
-        setStatus("Testing request could not be sent.");
-        return;
-    }
-
-    setStatus(`Testing ${elements.marketSelect?.value || ""} ${elements.timeframeSelect?.value || ""}...`);
 }
 
 function handleMarketChange() {
@@ -1128,6 +1418,9 @@ function handleMarketChange() {
     }
 
     state.chart.pendingSessionId = `${symbol}|${timeframe}`;
+    if (testingModule && typeof testingModule.syncTestingMarket === "function") {
+        testingModule.syncTestingMarket(symbol, { refresh: false });
+    }
     resetChartView();
     setStatus(`Loading ${symbol} ${timeframe}...`);
     updateLearningHeader();
@@ -1172,38 +1465,59 @@ function handleTimeframeChange() {
 }
 
 function handleUpdateData() {
+
+    // Prevent multiple update requests.
+    if (updateDataRequestPending) {
+        return;
+    }
+
     if (!isSocketConnected()) {
         setStatus("Backend is not connected.");
         return;
     }
 
-    if (!sendSocketAction("update_data")) {
-        setStatus("Data update request could not be sent.");
-        return;
-    }
+    // Generate a unique ID for this update.
+    const requestId =
+        typeof crypto !== "undefined" &&
+        typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `update-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+    // Lock the button immediately.
+    updateDataRequestPending = true;
+    updateDataRequestId = requestId;
 
     if (elements.updateDataButton) {
         elements.updateDataButton.disabled = true;
     }
 
-    setStatus("Updating market data...");
+    // Send the update request together with its unique ID.
+    if (!sendSocketAction("update_data", {
+        request_id: requestId
+    })) {
 
-    if (updateDataResetTimer !== null) {
-        clearTimeout(updateDataResetTimer);
-    }
-
-    updateDataResetTimer = setTimeout(() => {
-        updateDataResetTimer = null;
+        updateDataRequestPending = false;
+        updateDataRequestId = null;
 
         if (elements.updateDataButton) {
             elements.updateDataButton.disabled = false;
         }
-    }, 1000);
+
+        setStatus("Data update request could not be sent.");
+        return;
+    }
+
+    setStatus("Updating market data...");
 }
 
 function handleManualAnalysis() {
     if (!isSocketConnected()) {
         setStatus("Backend is not connected.");
+        return;
+    }
+
+    if (state.testing?.analysisStatus === "running") {
+        setStatus("Stop AI TESTING before starting MANUAL ANALYSIS.");
         return;
     }
 
@@ -1222,9 +1536,6 @@ function handleManualAnalysis() {
         elements.trainingButton.disabled = true;
     }
 
-    if (elements.testingButton) {
-        elements.testingButton.disabled = true;
-    }
 
     if (!sendSocketAction("manual_analysis")) {
         state.analysis.manualAnalysisActive = false;
@@ -1243,6 +1554,27 @@ function handleManualAnalysis() {
 // ============================================================================
 // SIDEBAR AND NAVIGATION
 // ============================================================================
+
+function closeLearningDetailBeforeNavigation() {
+    const detailIsOpen =
+        state.learning.mode &&
+        elements.learningDetailView?.style.display !== "none" &&
+        state.learning.selectedTradeId !== null;
+
+    if (!detailIsOpen) {
+        return false;
+    }
+
+    // Cancel active drag, drawing and picker interactions.
+    // Close the current trade detail using the existing cleanup.
+    closeLearningTradeDetail();
+
+    // Remove any remaining active geometry and redraw the chart.
+    renderLearningGeometry();
+    requestOverlayRender();
+
+    return true;
+}
 
 function setSidebarIcon(source) {
     const image = elements.sidebarToggle?.querySelector("img");
@@ -1270,7 +1602,7 @@ function handleSidebarToggle() {
 
     if (state.learning.mode) {
         if (elements.learningDetailView?.style.display !== "none") {
-            closeLearningTradeDetail();
+            closeLearningDetailBeforeNavigation();
             return;
         }
 
@@ -1309,12 +1641,27 @@ function initializeUIEvents() {
         "click",
         handleTradeSourceToggle
     );
-    bindEvent(elements.testingButton, "click", handleTesting);
     bindEvent(elements.marketSelect, "change", handleMarketChange);
     bindEvent(elements.timeframeSelect, "change", handleTimeframeChange);
     bindEvent(elements.updateDataButton, "click", handleUpdateData);
     bindEvent(elements.manualAnalysisButton, "click", handleManualAnalysis);
     bindEvent(elements.sidebarToggle, "click", handleSidebarToggle);
+
+    // Close active Learning EDIT before switching top-level views.
+    // Capture phase runs before the existing Learning module handlers.
+    bindEvent(
+        elements.resultsTabButton,
+        "click",
+        closeLearningDetailBeforeNavigation,
+        { capture: true }
+    );
+
+    bindEvent(
+        elements.learningTabButton,
+        "click",
+        closeLearningDetailBeforeNavigation,
+        { capture: true }
+    );
 
     for (const id of [
         "showLevels",
@@ -1336,6 +1683,75 @@ function initializeUIEvents() {
 
     syncTradeSourceControl();
     syncTradeSourceContext(state.chart.lastData);
+}
+
+
+// ============================================================================
+// TESTING MODULE INITIALIZATION
+// ============================================================================
+
+async function initializeTestingModule() {
+    if (testingModule) {
+        return true;
+    }
+
+    if (testingModuleLoadPromise) {
+        return testingModuleLoadPromise;
+    }
+
+    testingModuleLoadPromise = (async () => {
+        try {
+            const module = await import("./testing.js");
+            const initializedTesting = module.initializeTesting({
+                getMarket: () => (
+                    elements.marketSelect?.value ||
+                    state.chart.lastData?.symbol ||
+                    state.testing?.market ||
+                    ""
+                ),
+                isChartReady: () => (
+                    state.chart.lastData?.ready === true &&
+                    !state.chart.pendingSessionId &&
+                    !trainingRequestPending &&
+                    !state.analysis.manualAnalysisActive
+                ),
+                onStatusChange: (message, type) => {
+                    if (type === "error" && message) {
+                        setStatus(message);
+                    }
+                },
+                onViewChange: () => {
+                    requestOverlayRender();
+                },
+                onSnapshot: () => {
+                    requestOverlayRender();
+                }
+            });
+
+            if (!initializedTesting) {
+                throw new Error("TESTING module could not initialize its required HTML elements.");
+            }
+
+            testingModule = module;
+            testingModuleLoadError = null;
+
+            if (state.chart.lastData) {
+                testingModule.handleTestingMessage(state.chart.lastData);
+            }
+
+            return true;
+        } catch (error) {
+            testingModuleLoadError = error;
+            testingModule = null;
+            console.error("TESTING module could not be loaded:", error);
+            setStatus("TESTING module is unavailable. The backend must allow the testing.js frontend module.");
+            return false;
+        } finally {
+            testingModuleLoadPromise = null;
+        }
+    })();
+
+    return testingModuleLoadPromise;
 }
 
 
@@ -1411,13 +1827,21 @@ function initializeSocketModule() {
         handlers: {
             onStatusChange: status => {
                 if (status === "connected") {
-                    setStatus("Connected");
+                    setStatus(testingModuleLoadError
+                        ? "Connected. TESTING is unavailable until the backend allows testing.js."
+                        : "Connected");
+                    if (testingModule && state.chart.lastData) {
+                        testingModule.handleTestingMessage(state.chart.lastData);
+                    }
                 } else if (status === "connecting") {
                     setStatus("Connecting to backend...");
                 } else if (status === "reconnecting") {
                     setStatus("Reconnecting to backend...");
                 } else if (status === "disconnected") {
                     setStatus("Disconnected");
+                    if (testingModule && state.chart.lastData) {
+                        testingModule.handleTestingMessage(state.chart.lastData);
+                    }
                 } else if (status === "error") {
                     setStatus("Connection error");
                 }
@@ -1437,8 +1861,13 @@ function initializeSocketModule() {
                 setStatus("Trade details could not be loaded.");
             },
             onLearningTrades: trades => {
-                setLearningTrades(trades);
-                requestOverlayRender();
+
+                const updated = setLearningTrades(trades);
+
+                if (updated) {
+                    learningTradesInitialized = true;
+                    requestOverlayRender();
+                }
             },
             onLearningDataRefresh: data => {
                 processBackendData(data);
@@ -1466,6 +1895,9 @@ export async function initializeApp() {
                 return false;
             }
 
+            // Initialize the shared display toolbar relocation.
+            initializeDisplayFiltersRelocation();
+
             readLaunchTicket();
 
             initializeChartModule();
@@ -1474,6 +1906,7 @@ export async function initializeApp() {
             initializeLearningModule();
             initializeGesturesModule();
             initializeUIEvents();
+            await initializeTestingModule();
 
             await loadWebMode();
             initializeSocketModule();
@@ -1498,6 +1931,22 @@ export async function initializeApp() {
 // ============================================================================
 
 export function destroyApp() {
+    if (displayFiltersObserver) {
+        displayFiltersObserver.disconnect();
+        displayFiltersObserver = null;
+    }
+
+    // Always restore the toolbar before destroying the application.
+    restoreDisplayFiltersHome();
+
+    updateDataRequestPending = false;
+    updateDataRequestId = null;
+    updateDataLastTerminalRequestId = null;
+
+    if (elements.updateDataButton) {
+        elements.updateDataButton.disabled = false;
+    }
+
     if (uiController) {
         uiController.abort();
         uiController = null;
@@ -1508,17 +1957,25 @@ export function destroyApp() {
         overlayFrame = null;
     }
 
-    if (updateDataResetTimer !== null) {
-        clearTimeout(updateDataResetTimer);
-        updateDataResetTimer = null;
+    updateDataRequestPending = false;
+
+    if (elements.updateDataButton) {
+        elements.updateDataButton.disabled = false;
     }
 
     cancelActiveGesture();
     destroyGestures();
     destroyLearning();
     destroyGeometry();
+    if (testingModule && typeof testingModule.destroyTesting === "function") {
+        testingModule.destroyTesting();
+    }
+    testingModule = null;
+    testingModuleLoadPromise = null;
+    testingModuleLoadError = null;
     destroySocket();
 
+    learningTradesInitialized = false;
     initialized = false;
     return true;
 }

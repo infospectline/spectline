@@ -43,6 +43,8 @@ const DEFAULT_CALLBACKS = Object.freeze({
     onTradeDetailError: null,
     onLearningTrades: null,
     onLearningDataRefresh: null,
+    onTestingUpdate: null,
+    onTradeDisplayUpdate: null,
     onProtocolError: null
 });
 
@@ -188,9 +190,17 @@ function isCurrentConnection(socket, generation) {
     );
 }
 
-function isAnalysisFinished(data) {
-    return COMPLETED_ANALYSIS_PHASES.has(
-        String(data?.analysis_phase || "")
+function isAnalysisFinished(data, testingFinished = false) {
+    if (testingFinished) {
+        return true;
+    }
+
+    const phase = String(data?.analysis_phase || "").toLowerCase();
+    const testingPhase = String(data?.testing_analysis_phase || "").toLowerCase();
+
+    return (
+        COMPLETED_ANALYSIS_PHASES.has(phase) ||
+        COMPLETED_ANALYSIS_PHASES.has(testingPhase)
     );
 }
 
@@ -201,6 +211,200 @@ function isLearningTradesMessage(data) {
     );
 }
 
+function hasOwn(object, key) {
+    return Object.prototype.hasOwnProperty.call(object, key);
+}
+
+function isPlainObject(value) {
+    return Boolean(
+        value &&
+        typeof value === "object" &&
+        !Array.isArray(value)
+    );
+}
+
+function clampProgress(value) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) {
+        return 0;
+    }
+    return Math.max(0, Math.min(100, Math.round(numeric)));
+}
+
+function normalizeTradeDisplaySource(value) {
+    const source = String(value || "").trim().toLowerCase();
+    if (source === "manual") {
+        return "manual";
+    }
+    if (source === "ai" || source === "testing") {
+        return "ai";
+    }
+    return null;
+}
+
+
+// ============================================================================
+// TESTING STATE SYNCHRONIZATION
+// ============================================================================
+
+function syncTestingState(data) {
+    const testing = state.testing;
+
+    if (!testing || !isPlainObject(data)) {
+        return { updated: false, finished: false };
+    }
+
+    const previousStatus = String(testing.analysisStatus || "idle").toLowerCase();
+    const previousCompleted = Boolean(testing.analysisCompleted);
+    let updated = false;
+
+    const modelList = Array.isArray(data.testing_models)
+        ? data.testing_models
+        : Array.isArray(data.available_models)
+            ? data.available_models
+            : null;
+
+    if (modelList !== null) {
+        testing.models = modelList.slice();
+        testing.modelsLoading = false;
+        testing.modelsError = null;
+        if (hasOwn(data, "symbol")) {
+            testing.modelsMarket = String(data.symbol || "").trim() || null;
+        } else if (hasOwn(data, "testing_market")) {
+            testing.modelsMarket = String(data.testing_market || "").trim() || null;
+        }
+        updated = true;
+    }
+
+    if (hasOwn(data, "selected_model_filename")) {
+        testing.selectedModelFilename =
+            typeof data.selected_model_filename === "string" && data.selected_model_filename.trim()
+                ? data.selected_model_filename.trim()
+                : null;
+        updated = true;
+    }
+
+    if (hasOwn(data, "testing_model_version")) {
+        testing.modelVersion = data.testing_model_version || null;
+        updated = true;
+    }
+
+    if (hasOwn(data, "testing_analysis_status")) {
+        testing.analysisStatus = String(data.testing_analysis_status || "idle").toLowerCase();
+        updated = true;
+    } else if (String(data.analysis_status || "").toLowerCase() === "testing") {
+        testing.analysisStatus = "running";
+        updated = true;
+    }
+
+    if (hasOwn(data, "testing_analysis_started")) {
+        testing.analysisStarted = Boolean(data.testing_analysis_started);
+        updated = true;
+    }
+
+    if (hasOwn(data, "testing_analysis_completed")) {
+        testing.analysisCompleted = Boolean(data.testing_analysis_completed);
+        updated = true;
+    }
+
+    if (hasOwn(data, "testing_analysis_phase")) {
+        testing.analysisPhase = String(data.testing_analysis_phase || "idle").toLowerCase();
+        updated = true;
+    }
+
+    if (hasOwn(data, "testing_analysis_progress")) {
+        testing.progress = clampProgress(data.testing_analysis_progress);
+        updated = true;
+    } else if (hasOwn(data, "testing_progress")) {
+        testing.progress = clampProgress(data.testing_progress);
+        updated = true;
+    }
+
+    if (hasOwn(data, "testing_current_index")) {
+        testing.currentIndex = Math.max(0, Number(data.testing_current_index) || 0);
+        updated = true;
+    }
+
+    if (hasOwn(data, "testing_total_candles")) {
+        testing.totalCandles = Math.max(0, Number(data.testing_total_candles) || 0);
+        updated = true;
+    }
+
+    if (hasOwn(data, "testing_processed_candles")) {
+        testing.processedCandles = Math.max(0, Number(data.testing_processed_candles) || 0);
+        updated = true;
+    }
+
+    if (hasOwn(data, "testing_analysis_message")) {
+        testing.message = String(data.testing_analysis_message || "");
+        updated = true;
+    }
+
+    if (hasOwn(data, "testing_analysis_error")) {
+        testing.error = data.testing_analysis_error
+            ? String(data.testing_analysis_error)
+            : null;
+        updated = true;
+    }
+
+    if (hasOwn(data, "testing_run_id")) {
+        testing.runId = data.testing_run_id || null;
+        updated = true;
+    }
+
+    if (hasOwn(data, "testing_started_at")) {
+        testing.startedAt = data.testing_started_at ?? null;
+        updated = true;
+    }
+
+    if (hasOwn(data, "testing_completed_at")) {
+        testing.completedAt = data.testing_completed_at ?? null;
+        updated = true;
+    }
+
+    if (hasOwn(data, "testing_prediction_count")) {
+        testing.predictionCount = Math.max(0, Number(data.testing_prediction_count) || 0);
+        updated = true;
+    }
+
+    if (hasOwn(data, "testing_current_trades")) {
+        testing.currentTrades = Array.isArray(data.testing_current_trades)
+            ? data.testing_current_trades
+            : [];
+        updated = true;
+    }
+
+    const results = hasOwn(data, "testing_analysis_results")
+        ? data.testing_analysis_results
+        : hasOwn(data, "ai_analysis_results")
+            ? data.ai_analysis_results
+            : undefined;
+
+    if (results !== undefined) {
+        testing.results = isPlainObject(results) ? results : null;
+        updated = true;
+    }
+
+    if (testing.analysisCompleted) {
+        testing.progress = 100;
+    }
+
+    const nextStatus = String(testing.analysisStatus || "idle").toLowerCase();
+    const isTerminal = (
+        testing.analysisCompleted ||
+        ["completed", "error", "paused", "cancelled", "canceled"].includes(nextStatus)
+    );
+    const wasTerminal = (
+        previousCompleted ||
+        ["completed", "error", "paused", "cancelled", "canceled"].includes(previousStatus)
+    );
+
+    return {
+        updated,
+        finished: Boolean(updated && isTerminal && !wasTerminal)
+    };
+}
+
 
 // ============================================================================
 // TRADE DISPLAY DATA
@@ -209,41 +413,70 @@ function isLearningTradesMessage(data) {
 function syncTradeDisplayState(data) {
     const tradeDisplay = state.tradeDisplay;
 
-    if (!tradeDisplay || !data || typeof data !== "object") {
-        return;
+    if (!tradeDisplay || !isPlainObject(data)) {
+        return false;
     }
+
+    let updated = false;
 
     // MANUAL SETUP trades
     if (Array.isArray(data.manual_trades)) {
         tradeDisplay.manualTrades = data.manual_trades;
+        updated = true;
     } else if (Array.isArray(data.learning_trades)) {
         tradeDisplay.manualTrades = data.learning_trades;
+        updated = true;
     }
 
     // AI SETUP trades
     if (Array.isArray(data.ai_trades)) {
         tradeDisplay.aiTrades = data.ai_trades;
+        updated = true;
+    }
+
+    // Keep result-bar data isolated by trade source.
+    if (hasOwn(data, "manual_analysis_results")) {
+        tradeDisplay.manualResults = isPlainObject(data.manual_analysis_results)
+            ? data.manual_analysis_results
+            : null;
+        updated = true;
+    }
+
+    const aiResults = hasOwn(data, "testing_analysis_results")
+        ? data.testing_analysis_results
+        : hasOwn(data, "ai_analysis_results")
+            ? data.ai_analysis_results
+            : undefined;
+
+    if (aiResults !== undefined) {
+        tradeDisplay.aiResults = isPlainObject(aiResults) ? aiResults : null;
+        updated = true;
+    }
+
+    if (hasOwn(data, "trade_display_source")) {
+        const source = normalizeTradeDisplaySource(data.trade_display_source);
+        if (source) {
+            tradeDisplay.source = source;
+            updated = true;
+        }
     }
 
     // Active AI model
-    if (
-        Object.prototype.hasOwnProperty.call(
-            data,
-            "active_model_filename"
-        )
-    ) {
+    if (hasOwn(data, "active_model_filename")) {
         tradeDisplay.activeModelFilename =
             typeof data.active_model_filename === "string"
                 ? data.active_model_filename
                 : null;
+        updated = true;
     }
 
     // Current chart data session
-    if (
-        Object.prototype.hasOwnProperty.call(data, "session_id")
-    ) {
+    if (hasOwn(data, "session_id")) {
         tradeDisplay.dataSessionId = data.session_id;
+        updated = true;
     }
+
+    return updated;
 }
 
 
@@ -295,14 +528,23 @@ function handleIncomingMessage(event) {
         return;
     }
 
-    // Synchronize manual and AI trade data before frontend callbacks.
-    syncTradeDisplayState(data);
+    // Synchronize testing and trade-display state before frontend callbacks.
+    const testingSync = syncTestingState(data);
+    const tradeDisplayUpdated = syncTradeDisplayState(data);
 
     invokeCallback("onMessage", data, event);
+
+    if (testingSync.updated) {
+        invokeCallback("onTestingUpdate", state.testing, data, event);
+    }
+
+    if (tradeDisplayUpdated) {
+        invokeCallback("onTradeDisplayUpdate", state.tradeDisplay, data, event);
+    }
+
     invokeCallback("onManualAnalysisUpdate", data);
 
-
-    if (isAnalysisFinished(data)) {
+    if (isAnalysisFinished(data, testingSync.finished)) {
         invokeCallback("onAnalysisFinished", data);
     }
 

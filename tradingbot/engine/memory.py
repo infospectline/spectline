@@ -94,10 +94,40 @@ except ImportError:
         return get_model_dir(identity) / "RUNTIME"
 
 try:
-    from engine.settings import LOOKBACK_BY_TIMEFRAME, MODEL_FILENAME, SUPPORTED_TIMEFRAMES
+    from engine.settings import (
+        ACTION_CLASSES,
+        ACTION_TO_INDEX,
+        DEFAULT_ACTION_CONFIDENCE_THRESHOLD,
+        LOOKBACK_BY_TIMEFRAME,
+        MODEL_FILENAME,
+        MODEL_FORMAT_VERSION,
+        MODEL_INPUT_TIMEFRAME_ORDER,
+        MODEL_OUTPUT_HEADS,
+        MODEL_TARGET_SCHEMA,
+        OUTCOME_TARGET_NAME,
+        PRICE_PARAMETERIZATION,
+        PRICE_TARGET_FIELDS,
+        PRICE_TARGET_UNITS,
+        SUPPORTED_TIMEFRAMES,
+    )
 except ImportError:
     try:
-        from .settings import LOOKBACK_BY_TIMEFRAME, MODEL_FILENAME, SUPPORTED_TIMEFRAMES
+        from .settings import (
+            ACTION_CLASSES,
+            ACTION_TO_INDEX,
+            DEFAULT_ACTION_CONFIDENCE_THRESHOLD,
+            LOOKBACK_BY_TIMEFRAME,
+            MODEL_FILENAME,
+            MODEL_FORMAT_VERSION,
+            MODEL_INPUT_TIMEFRAME_ORDER,
+            MODEL_OUTPUT_HEADS,
+            MODEL_TARGET_SCHEMA,
+            OUTCOME_TARGET_NAME,
+            PRICE_PARAMETERIZATION,
+            PRICE_TARGET_FIELDS,
+            PRICE_TARGET_UNITS,
+            SUPPORTED_TIMEFRAMES,
+        )
     except ImportError:
         LOOKBACK_BY_TIMEFRAME = {
             "M1": 32,
@@ -110,7 +140,18 @@ except ImportError:
             "W1": 12,
         }
         SUPPORTED_TIMEFRAMES = tuple(LOOKBACK_BY_TIMEFRAME)
-        MODEL_FILENAME = "model.pt"
+        MODEL_INPUT_TIMEFRAME_ORDER = SUPPORTED_TIMEFRAMES
+        MODEL_FILENAME = "model.pth"
+        MODEL_FORMAT_VERSION = 5
+        MODEL_TARGET_SCHEMA = "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1"
+        ACTION_CLASSES = ("WAIT", "BUY", "SELL")
+        ACTION_TO_INDEX = {name: index for index, name in enumerate(ACTION_CLASSES)}
+        PRICE_TARGET_FIELDS = ("entry", "stop_loss", "take_profit")
+        PRICE_TARGET_UNITS = "ATR_OFFSETS_FROM_LAST_CLOSED_CLOSE"
+        PRICE_PARAMETERIZATION = "ENTRY_OFFSET_AND_POSITIVE_SL_TP_DISTANCES_ATR"
+        OUTCOME_TARGET_NAME = "TP_BEFORE_SL_AUXILIARY"
+        MODEL_OUTPUT_HEADS = ("action_head", "price_head", "outcome_head")
+        DEFAULT_ACTION_CONFIDENCE_THRESHOLD = 0.50
 
 
 # ============================================================================
@@ -118,7 +159,9 @@ except ImportError:
 # ============================================================================
 
 STORAGE_SCHEMA_VERSION = 2
-MODEL_FORMAT_VERSION = 4
+SOURCE_FINGERPRINT_SCHEMA_VERSION = 1
+MODEL_CHECKPOINT_SCHEMA_VERSION = 2
+INFERENCE_METADATA_VERSION = 2
 BUNDLE_STORAGE_DIRECTORY = Path("AI_PREPARATION") / "TRAINING_BUNDLES"
 DATASET_STORAGE_DIRECTORY = Path("AI_PREPARATION") / "DATASETS"
 SCALER_STORAGE_DIRECTORY = Path("AI_PREPARATION") / "SCALERS"
@@ -628,6 +671,205 @@ def _read_gzip_json(path: Path) -> Dict[str, Any]:
     return payload
 
 
+def _source_file_record(
+    path: Union[str, Path],
+    role: str,
+    *,
+    include_sha256: bool = False,
+) -> Dict[str, Any]:
+    """Describe a source file without reading large history archives."""
+    resolved_path = Path(path).expanduser().resolve()
+    record: Dict[str, Any] = {
+        "role": str(role),
+        "path": str(resolved_path),
+    }
+    try:
+        stat_result = resolved_path.stat()
+    except FileNotFoundError:
+        record["exists"] = False
+        return record
+    except OSError as error:
+        raise MemoryValidationError(
+            f"Could not inspect training source file '{resolved_path}': {error}"
+        ) from error
+
+    if not resolved_path.is_file():
+        record["exists"] = False
+        return record
+
+    record.update(
+        {
+            "exists": True,
+            "size_bytes": int(stat_result.st_size),
+            "mtime_ns": int(getattr(stat_result, "st_mtime_ns", stat_result.st_mtime * 1_000_000_000)),
+            "ctime_ns": int(getattr(stat_result, "st_ctime_ns", stat_result.st_ctime * 1_000_000_000)),
+            "inode": int(getattr(stat_result, "st_ino", 0)),
+        }
+    )
+    if include_sha256:
+        try:
+            record["sha256"] = _sha256_file(resolved_path)
+        except OSError as error:
+            raise MemoryValidationError(
+                f"Could not hash training source file '{resolved_path}': {error}"
+            ) from error
+    return record
+
+
+def _training_engine_module(module_name: str) -> Any:
+    package_name = __package__ or "engine"
+    return importlib.import_module(f"{package_name}.{module_name}")
+
+
+def _build_training_source_snapshot(identity: ClientIdentity) -> Dict[str, Any]:
+    """Fingerprint every file that can affect prepare_training_data().
+
+    Small configuration/code files are content-hashed. Large CSV/JSONL history
+    files use filesystem metadata so every training start does not reread all
+    historical bytes just to decide whether a cached bundle can be reused.
+    """
+    identity_values = _identity_dict(identity)
+    market = identity_values["market"]
+
+    data_module = _training_engine_module("data")
+    history_module = _training_engine_module("history")
+    storage_module = _training_engine_module("storage")
+    settings_module = _training_engine_module("settings")
+
+    setup_path_function = getattr(data_module, "setup_path", None)
+    chart_path_function = getattr(history_module, "chart_path", None)
+    storage_class = getattr(storage_module, "HistoricalStorage", None)
+    if not callable(setup_path_function) or not callable(chart_path_function) or not callable(storage_class):
+        raise MemoryValidationError(
+            "Training source fingerprinting requires data.setup_path, "
+            "history.chart_path and storage.HistoricalStorage."
+        )
+
+    setup_path = Path(setup_path_function(market, identity=identity)).expanduser().resolve()
+    storage = storage_class()
+    timeframes = tuple(
+        str(value).strip().upper()
+        for value in getattr(settings_module, "SUPPORTED_TIMEFRAMES", SUPPORTED_TIMEFRAMES)
+    )
+
+    source_files: List[Dict[str, Any]] = [
+        _source_file_record(
+            setup_path,
+            "learning_setups_json",
+            include_sha256=True,
+        )
+    ]
+
+    # Include every runtime-supported candle archive. The current preparation
+    # pipeline may use them to select its decision timeframe; metadata checks
+    # do not parse or load the candle rows.
+    for timeframe in timeframes:
+        candle_path = chart_path_function(market, timeframe)
+        source_files.append(
+            _source_file_record(candle_path, f"candles:{timeframe}")
+        )
+
+    # data._load_market_memory() reads the annual JSONL shards below these roots.
+    jsonl_suffix = str(getattr(storage_module, "JSONL_SUFFIX", ".jsonl"))
+    pattern_dir_name = str(
+        getattr(storage_module, "PATTERN_OCCURRENCES_DIRECTORY_NAME", "OCCURRENCES")
+    )
+    event_dir_name = str(
+        getattr(storage_module, "MARKET_EVENTS_DIRECTORY_NAME", "OBSERVATIONS")
+    )
+    for timeframe in timeframes:
+        archive_directories = (
+            (
+                Path(storage.market_pattern_root)
+                / market
+                / timeframe
+                / pattern_dir_name,
+                f"market_patterns:{timeframe}",
+            ),
+            (
+                Path(storage.market_event_root)
+                / market
+                / timeframe
+                / event_dir_name,
+                f"market_events:{timeframe}",
+            ),
+        )
+        for archive_directory, role in archive_directories:
+            if not archive_directory.is_dir():
+                continue
+            try:
+                archive_paths = sorted(archive_directory.glob(f"*{jsonl_suffix}"))
+            except OSError as error:
+                raise MemoryValidationError(
+                    f"Could not inspect training source directory '{archive_directory}': {error}"
+                ) from error
+            for archive_path in archive_paths:
+                if archive_path.is_file():
+                    source_files.append(
+                        _source_file_record(archive_path, role)
+                    )
+
+    # Training preparation also depends on the logic in these modules.
+    code_modules: List[Dict[str, Any]] = []
+    for module_name in ("data", "history", "features", "dataset", "storage", "settings"):
+        try:
+            module = _training_engine_module(module_name)
+        except ModuleNotFoundError as error:
+            qualified_name = f"{__package__ or 'engine'}.{module_name}"
+            if error.name not in {qualified_name, module_name}:
+                raise
+            code_modules.append({"module": module_name, "available": False})
+            continue
+
+        module_path = getattr(module, "__file__", None)
+        code_modules.append({"module": module_name, "available": True})
+        if module_path:
+            source_files.append(
+                _source_file_record(
+                    module_path,
+                    f"engine_code:{module_name}",
+                    include_sha256=True,
+                )
+            )
+
+    # client.py controls identity-specific setup paths and shared chart paths.
+    client_module = inspect.getmodule(get_runtime_dir)
+    client_path = getattr(client_module, "__file__", None) if client_module else None
+    if client_path:
+        source_files.append(
+            _source_file_record(
+                client_path,
+                "client_path_resolution_code",
+                include_sha256=True,
+            )
+        )
+
+    source_files.sort(key=lambda item: (str(item.get("role", "")), str(item.get("path", ""))))
+
+    manifest = {
+        "fingerprint_schema_version": SOURCE_FINGERPRINT_SCHEMA_VERSION,
+        "identity": identity_values,
+        "market": market,
+        "timeframes": list(timeframes),
+        "data_bundle_schema_version": getattr(data_module, "DATA_BUNDLE_SCHEMA_VERSION", None),
+        "decision_timeline_schema_version": getattr(data_module, "DECISION_TIMELINE_SCHEMA_VERSION", None),
+        "preparation_defaults": {
+            "point_in_time_candle_limit": getattr(data_module, "DEFAULT_POINT_IN_TIME_CANDLE_LIMIT", None),
+            "no_trade_sample_every": getattr(data_module, "DEFAULT_NO_TRADE_SAMPLE_EVERY", None),
+            "no_trade_exclusion_seconds": getattr(data_module, "DEFAULT_NO_TRADE_EXCLUSION_SECONDS", None),
+        },
+        "timeframe_seconds": dict(getattr(settings_module, "TIMEFRAME_SECONDS", {})),
+        "engine_modules": code_modules,
+        "source_files": source_files,
+    }
+    fingerprint = hashlib.sha256(_canonical_json(manifest).encode("utf-8")).hexdigest()
+    return {
+        "schema_version": SOURCE_FINGERPRINT_SCHEMA_VERSION,
+        "fingerprint": fingerprint,
+        "manifest": manifest,
+    }
+
+
 # ============================================================================
 # TRAINING DATA BUNDLE STORAGE
 # ============================================================================
@@ -637,6 +879,7 @@ def save_training_data_bundle(
     *,
     identity: Optional[ClientIdentity] = None,
     bundle_id: Optional[str] = None,
+    source_snapshot: Optional[Mapping[str, Any]] = None,
 ) -> Path:
     if not isinstance(bundle, Mapping):
         raise TypeError("bundle must be a mapping.")
@@ -644,6 +887,26 @@ def save_training_data_bundle(
     payload_text = _canonical_json(dict(bundle))
     payload_encoded = json.loads(payload_text)
     payload_hash = hashlib.sha256(payload_text.encode("utf-8")).hexdigest()
+    source_metadata: Dict[str, Any] = {}
+    if source_snapshot is not None:
+        if not isinstance(source_snapshot, Mapping):
+            raise TypeError("source_snapshot must be a mapping.")
+        source_manifest = source_snapshot.get("manifest")
+        if not isinstance(source_manifest, Mapping):
+            raise MemoryValidationError("Training source manifest is invalid.")
+        source_fingerprint = hashlib.sha256(
+            _canonical_json(dict(source_manifest)).encode("utf-8")
+        ).hexdigest()
+        if (
+            int(source_snapshot.get("schema_version", -1)) != SOURCE_FINGERPRINT_SCHEMA_VERSION
+            or str(source_snapshot.get("fingerprint", "")) != source_fingerprint
+        ):
+            raise MemoryIntegrityError("Training source fingerprint is invalid.")
+        source_metadata = {
+            "source_fingerprint_schema_version": SOURCE_FINGERPRINT_SCHEMA_VERSION,
+            "source_fingerprint": source_fingerprint,
+            "source_manifest": json.loads(_canonical_json(dict(source_manifest))),
+        }
     if bundle_id is None:
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         safe_id = f"bundle_{timestamp}_{uuid.uuid4().hex[:8]}"
@@ -656,17 +919,18 @@ def save_training_data_bundle(
         "identity": _identity_dict(resolved),
         "saved_at": datetime.now(timezone.utc).isoformat(),
         "payload_sha256": payload_hash,
+        **source_metadata,
         "bundle": payload_encoded,
     }
     _atomic_write_gzip_json(target_path, envelope, immutable=True)
     return target_path
 
 
-def load_training_data_bundle(
+def _load_training_data_bundle_record(
     bundle_id: str,
     *,
     identity: ClientIdentity,
-) -> Dict[str, Any]:
+) -> Tuple[Dict[str, Any], Dict[str, Any], Path]:
     if not isinstance(identity, ClientIdentity):
         raise TypeError("identity must be a ClientIdentity instance.")
     path = training_bundle_path(identity, bundle_id)
@@ -695,7 +959,87 @@ def load_training_data_bundle(
         raise MemoryIntegrityError("Restored Training Data Bundle is not a dictionary.")
     if restored.get("identity") is not None and _identity_dict(restored["identity"]) != _identity_dict(identity):
         raise PermissionError("Restored Training Data Bundle identity does not match its storage scope.")
-    return restored
+    return restored, envelope, path
+
+
+def load_training_data_bundle(
+    bundle_id: str,
+    *,
+    identity: ClientIdentity,
+) -> Dict[str, Any]:
+    """Load a bundle and preserve its existing identity and SHA-256 checks."""
+    bundle, _, _ = _load_training_data_bundle_record(
+        bundle_id,
+        identity=identity,
+    )
+    return bundle
+
+
+def load_reusable_training_data_bundle(
+    market: str,
+    user_id: Optional[str] = None,
+    *,
+    strategy_id: Optional[str] = None,
+    tradingbot_id: Optional[str] = None,
+    identity: Optional[ClientIdentity] = None,
+) -> Optional[Tuple[Dict[str, Any], Path]]:
+    """Return the newest intact bundle only when all tracked inputs are unchanged."""
+    resolved = _resolve_memory_identity(
+        market,
+        identity=identity,
+        user_id=user_id,
+        strategy_id=strategy_id,
+        tradingbot_id=tradingbot_id,
+    )
+    current_snapshot = _build_training_source_snapshot(resolved)
+    bundle_directory = _bundle_directory(resolved)
+    if not bundle_directory.is_dir():
+        return None
+
+    try:
+        candidates = sorted(
+            bundle_directory.glob(f"*{DEFAULT_BUNDLE_SUFFIX}"),
+            key=lambda path: path.stat().st_mtime_ns,
+            reverse=True,
+        )
+    except OSError as error:
+        raise MemoryValidationError(
+            f"Could not inspect Training Data Bundle directory: {error}"
+        ) from error
+
+    # Only inspect the newest bundle. If it is stale/corrupt, a fresh bundle is
+    # safer than loading older data or decompressing every historical bundle.
+    if not candidates:
+        return None
+
+    candidate_path = candidates[0]
+    candidate_id = candidate_path.name[: -len(DEFAULT_BUNDLE_SUFFIX)]
+    try:
+        bundle, envelope, loaded_path = _load_training_data_bundle_record(
+            candidate_id,
+            identity=resolved,
+        )
+    except PermissionError:
+        raise
+    except (FileNotFoundError, MemoryIntegrityError, MemoryValidationError, OSError, ValueError):
+        return None
+
+    if envelope.get("source_fingerprint_schema_version") != SOURCE_FINGERPRINT_SCHEMA_VERSION:
+        return None
+    stored_manifest = envelope.get("source_manifest")
+    if not isinstance(stored_manifest, Mapping):
+        return None
+    stored_fingerprint = hashlib.sha256(
+        _canonical_json(dict(stored_manifest)).encode("utf-8")
+    ).hexdigest()
+    if stored_fingerprint != envelope.get("source_fingerprint"):
+        return None
+    if stored_fingerprint != current_snapshot.get("fingerprint"):
+        return None
+    if _canonical_json(dict(stored_manifest)) != _canonical_json(current_snapshot["manifest"]):
+        return None
+
+    return bundle, loaded_path
 
 
 def list_training_data_bundles(*, identity: ClientIdentity) -> List[Dict[str, Any]]:
@@ -751,13 +1095,40 @@ def prepare_and_store_training_data(
         strategy_id=strategy_id,
         tradingbot_id=tradingbot_id,
     )
+
+    # Calls without an explicit ID may reuse the latest bundle if all inputs match.
+    # Supplying bundle_id keeps the existing explicit-save behavior and forces a rebuild.
+    if bundle_id is None:
+        reusable = load_reusable_training_data_bundle(
+            resolved.market,
+            identity=resolved,
+        )
+        if reusable is not None:
+            return reusable
+
+    source_snapshot_before = _build_training_source_snapshot(resolved)
     module_name = f"{__package__}.data" if __package__ else "engine.data"
     data_module = importlib.import_module(module_name)
     prepare_function = getattr(data_module, "prepare_training_data", None)
     if not callable(prepare_function):
         raise RuntimeError("engine.data.prepare_training_data is not available.")
+
     bundle = prepare_function(resolved.market, identity=resolved)
-    stored_path = save_training_data_bundle(bundle, identity=resolved, bundle_id=bundle_id)
+
+    # Refuse to mark a bundle reusable if an input changed while it was built.
+    source_snapshot_after = _build_training_source_snapshot(resolved)
+    if source_snapshot_before.get("fingerprint") != source_snapshot_after.get("fingerprint"):
+        raise MemoryValidationError(
+            "Training source data changed while the bundle was being prepared. "
+            "Run preparation again to create a consistent bundle."
+        )
+
+    stored_path = save_training_data_bundle(
+        bundle,
+        identity=resolved,
+        bundle_id=bundle_id,
+        source_snapshot=source_snapshot_after,
+    )
     return bundle, stored_path
 
 
@@ -953,20 +1324,54 @@ def load_scaler_artifact(
 # ============================================================================
 
 def _model_architecture_metadata(model: nn.Module) -> Tuple[int, List[int]]:
+    """Read and validate the autonomous network dimensions."""
     declared_input = getattr(model, "input_size", None)
-    backbone = getattr(model, "backbone", None)
-    modules = list(backbone.modules()) if isinstance(backbone, nn.Module) else list(model.modules())
-    linear_layers = [module for module in modules if isinstance(module, nn.Linear)]
-    input_size = int(declared_input) if declared_input is not None else (
-        int(linear_layers[0].in_features) if linear_layers else 0
-    )
+    if isinstance(declared_input, bool) or declared_input is None:
+        raise MemoryValidationError("The autonomous model must expose a positive input_size.")
+    try:
+        input_size = int(declared_input)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise MemoryValidationError("The model input_size is invalid.") from error
     if input_size <= 0:
-        raise MemoryValidationError("The model must expose input_size or contain a Linear input layer.")
+        raise MemoryValidationError("The model input_size must be positive.")
+
     declared_hidden = getattr(model, "hidden_sizes", None)
-    if isinstance(declared_hidden, Sequence) and not isinstance(declared_hidden, (str, bytes)):
-        hidden_sizes = [int(item) for item in declared_hidden[:3]]
-    else:
-        hidden_sizes = [int(layer.out_features) for layer in linear_layers[1:4]]
+    if not isinstance(declared_hidden, Sequence) or isinstance(declared_hidden, (str, bytes)):
+        raise MemoryValidationError("The autonomous model must expose three hidden_sizes.")
+    hidden_sizes = [int(item) for item in declared_hidden]
+    if len(hidden_sizes) != 3 or any(item <= 0 for item in hidden_sizes):
+        raise MemoryValidationError("The autonomous model must expose exactly three positive hidden sizes.")
+
+    for head_name in MODEL_OUTPUT_HEADS:
+        head = getattr(model, head_name, None)
+        if not isinstance(head, nn.Module):
+            raise MemoryValidationError(f"The autonomous model is missing its {head_name} output head.")
+        output_layer = head if hasattr(head, "out_features") else None
+        if output_layer is None:
+            output_layer = next(
+                (layer for layer in reversed(list(head.modules())) if isinstance(layer, nn.Linear)),
+                None,
+            )
+        expected_width = {
+            "action_head": len(ACTION_CLASSES),
+            "price_head": len(PRICE_TARGET_FIELDS),
+            "outcome_head": 1,
+        }[head_name]
+        if output_layer is None or int(output_layer.out_features) != expected_width:
+            raise MemoryValidationError(f"The autonomous model {head_name} output width is incompatible.")
+
+    if tuple(getattr(model, "action_classes", ())) != tuple(ACTION_CLASSES):
+        raise MemoryValidationError("The model action classes do not match the autonomous target schema.")
+    if tuple(getattr(model, "price_target_fields", ())) != tuple(PRICE_TARGET_FIELDS):
+        raise MemoryValidationError("The model price target fields do not match the autonomous target schema.")
+    if str(getattr(model, "price_target_units", "")) != PRICE_TARGET_UNITS:
+        raise MemoryValidationError("The model price target units do not match the autonomous target schema.")
+    if str(getattr(model, "price_parameterization", "")) != PRICE_PARAMETERIZATION:
+        raise MemoryValidationError("The model price parameterization does not match the autonomous target schema.")
+    if str(getattr(model, "model_target_schema", "")).strip().upper() != MODEL_TARGET_SCHEMA:
+        raise MemoryValidationError("The model does not declare the autonomous target schema.")
+    if int(getattr(model, "architecture_version", -1)) != MODEL_FORMAT_VERSION:
+        raise MemoryValidationError("The model architecture version is incompatible.")
     return input_size, hidden_sizes
 
 
@@ -979,12 +1384,17 @@ def _model_class_metadata(model: nn.Module) -> Dict[str, Any]:
 
 
 def _scaler_for_checkpoint(scaler: Any) -> Tuple[Dict[str, Any], str]:
+    """Serialize the feature-aware scaler required by autonomous checkpoints."""
     payload = _scaler_payload(scaler)
-    if isinstance(scaler, FeatureScaler) or payload.get("method") == "standard_legacy":
-        return payload, "legacy_standard"
-    if "feature_names" in payload or "passthrough_mask" in payload:
-        return payload, "engine_scaling"
-    return payload, "legacy_standard"
+    if "feature_names" not in payload or "passthrough_mask" not in payload:
+        raise MemoryValidationError(
+            "Autonomous models require the versioned engine.scaling.FeatureScaler."
+        )
+    if str(payload.get("fit_scope", "")).strip().upper() != "TRAIN_SPLIT_ONLY":
+        raise MemoryValidationError("The embedded scaler must be fitted on TRAIN rows only.")
+    if int(payload.get("fit_sample_count", 0)) <= 0:
+        raise MemoryValidationError("The embedded scaler has no valid TRAIN sample count.")
+    return payload, "engine_scaling"
 
 
 def _checkpoint_dependencies(training_summary: Mapping[str, Any], identity: ClientIdentity) -> List[Dict[str, Any]]:
@@ -1014,107 +1424,71 @@ def _checkpoint_feature_metadata(
     input_size: int,
     metadata: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """
-    Build and validate the complete feature contract embedded in a .pth model.
-    """
-
-    def read_feature_names(
-        source: Mapping[str, Any],
-        source_name: str,
-    ) -> Tuple[str, ...]:
-
-        raw_names = source.get("feature_names")
-
-        if raw_names is None:
-            return ()
-
-        if not isinstance(raw_names, Sequence) or isinstance(raw_names, (str, bytes)):
-            raise MemoryValidationError(
-                f"{source_name} feature_names must be a sequence."
-            )
-
-        names = tuple(str(item).strip() for item in raw_names)
-
-        if not names:
-            return ()
-
-        if len(names) != input_size:
-            raise MemoryValidationError(
-                f"{source_name} feature count does not match model input_size."
-            )
-
-        if any(not name for name in names):
-            raise MemoryValidationError(
-                f"{source_name} contains an empty feature name."
-            )
-
-        if len(names) != len(set(names)):
-            raise MemoryValidationError(
-                f"{source_name} contains duplicate feature names."
-            )
-
-        return names
-
+    """Build and validate the ordered feature contract embedded in a checkpoint."""
     if metadata is not None and not isinstance(metadata, Mapping):
         raise TypeError("metadata must be a mapping.")
-
     metadata_payload = metadata or {}
 
-    scaler_names = read_feature_names(
-        scaler_payload,
-        "Scaler",
-    )
+    def read_names(source: Mapping[str, Any], source_name: str) -> Tuple[str, ...]:
+        raw_names = source.get("feature_names")
+        if not isinstance(raw_names, Sequence) or isinstance(raw_names, (str, bytes)):
+            raise MemoryValidationError(f"{source_name} feature_names must be a sequence.")
+        names = tuple(str(item).strip() for item in raw_names)
+        if len(names) != input_size:
+            raise MemoryValidationError(f"{source_name} feature count does not match model input_size.")
+        if any(not item for item in names) or len(set(names)) != len(names):
+            raise MemoryValidationError(f"{source_name} feature names are empty or duplicated.")
+        return names
 
-    summary_names = read_feature_names(
-        training_summary,
-        "Training summary",
-    )
+    scaler_names = read_names(scaler_payload, "Scaler")
+    summary_names = read_names(training_summary, "Training summary")
+    if scaler_names != summary_names:
+        raise MemoryIntegrityError("Scaler feature order does not match training summary feature order.")
 
-    if scaler_names and summary_names and scaler_names != summary_names:
-        raise MemoryIntegrityError(
-            "Scaler feature order does not match training summary feature order."
-        )
-
-    feature_names = scaler_names or summary_names
-
-    if not feature_names:
-        raise MemoryValidationError(
-            "Cannot create a standalone model without an explicit feature order."
-        )
-
-    schema_hashes = []
-
-    for source in (
-        scaler_payload,
-        training_summary,
-        metadata_payload,
-    ):
-
+    feature_hashes = []
+    for source in (scaler_payload, training_summary, metadata_payload):
         value = source.get("feature_schema_hash")
-
         if value is not None and str(value).strip():
-            schema_hashes.append(str(value).strip())
+            feature_hashes.append(str(value).strip().lower())
+    if not feature_hashes:
+        raise MemoryValidationError("The autonomous checkpoint requires a feature schema SHA-256.")
+    if len(set(feature_hashes)) != 1:
+        raise MemoryIntegrityError("Scaler, training summary and model metadata use different feature schema hashes.")
 
-    unique_hashes = set(schema_hashes)
+    calculated_hash = hashlib.sha256("\n".join(scaler_names).encode("utf-8")).hexdigest()
+    feature_schema_hash = feature_hashes[0]
+    if feature_schema_hash != calculated_hash:
+        raise MemoryIntegrityError("Feature names do not match the declared feature schema hash.")
 
-    if len(unique_hashes) > 1:
-        raise MemoryIntegrityError(
-            "Scaler, training summary and model metadata contain different feature schema hashes."
-        )
+    raw_timeframes = scaler_payload.get("timeframe_order")
+    if not isinstance(raw_timeframes, Sequence) or isinstance(raw_timeframes, (str, bytes)):
+        raise MemoryValidationError("Scaler timeframe_order must be a sequence.")
+    timeframe_order = tuple(str(item).strip().upper() for item in raw_timeframes)
+    expected_timeframes = tuple(str(item).strip().upper() for item in MODEL_INPUT_TIMEFRAME_ORDER)
+    if timeframe_order != expected_timeframes:
+        raise MemoryIntegrityError("Scaler timeframe order does not match the configured model feature order.")
 
-    feature_schema_hash = (
-        next(iter(unique_hashes))
-        if unique_hashes
-        else hashlib.sha256(
-            "\n".join(feature_names).encode("utf-8")
-        ).hexdigest()
-    )
+    feature_dtype = str(scaler_payload.get("feature_dtype", "")).strip().lower()
+    if feature_dtype != "float32":
+        raise MemoryValidationError("Autonomous model features must use float32.")
+
+    feature_schema_version = scaler_payload.get("feature_schema_version")
+    if feature_schema_version is None or int(feature_schema_version) <= 0:
+        raise MemoryValidationError("Scaler feature_schema_version is missing or invalid.")
+    feature_schema_kind = str(scaler_payload.get("feature_schema_kind", "")).strip().upper()
+    if not feature_schema_kind:
+        raise MemoryValidationError("Scaler feature_schema_kind is missing.")
 
     return {
-        "feature_names": list(feature_names),
-        "feature_order": list(feature_names),
+        "feature_names": list(scaler_names),
+        "feature_order": list(scaler_names),
         "feature_schema_hash": feature_schema_hash,
+        "feature_schema_version": int(feature_schema_version),
+        "feature_schema_kind": feature_schema_kind,
+        "timeframe_order": list(timeframe_order),
+        "feature_dtype": feature_dtype,
     }
+
 
 def _safe_torch_load(path: Path) -> Dict[str, Any]:
     try:
@@ -1145,10 +1519,14 @@ def save_model(
     scaler_version_id: Optional[str] = None,
     dataset_version_id: Optional[str] = None,
 ) -> Path:
+    """Persist one immutable autonomous model checkpoint and its dependencies."""
     if not isinstance(model, nn.Module):
         raise TypeError("model must be a torch.nn.Module instance.")
     if not isinstance(training_summary, dict):
         raise TypeError("training_summary must be a dictionary.")
+    if metadata is not None and not isinstance(metadata, Mapping):
+        raise TypeError("metadata must be a mapping.")
+
     resolved = _resolve_memory_identity(
         market,
         identity=identity,
@@ -1158,6 +1536,9 @@ def save_model(
     )
     input_size, hidden_sizes = _model_architecture_metadata(model)
     scaler_payload, scaler_format = _scaler_for_checkpoint(scaler)
+    if scaler_format != "engine_scaling":
+        raise MemoryValidationError("Autonomous checkpoints require the versioned engine scaler.")
+
     model_version_id = _validate_bundle_id(
         version_id or f"model_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:10]}"
     )
@@ -1165,55 +1546,88 @@ def save_model(
     if not isinstance(summary_payload, dict):
         raise MemoryValidationError("training_summary must serialize to a dictionary.")
 
-    # ========================================================================
-    # STANDALONE MODEL INFERENCE METADATA
-    # ========================================================================
+    supplied_metadata = dict(metadata or {})
+    summary_target = str(summary_payload.get("model_target_schema", "")).strip().upper()
+    model_target = str(getattr(model, "model_target_schema", "")).strip().upper()
+    metadata_target = str(supplied_metadata.get("model_target_schema", summary_target)).strip().upper()
+    if summary_target != MODEL_TARGET_SCHEMA or model_target != MODEL_TARGET_SCHEMA or metadata_target != MODEL_TARGET_SCHEMA:
+        raise MemoryValidationError("Only the autonomous WAIT/BUY/SELL target schema can be saved by this model writer.")
+
+    raw_format = summary_payload.get("model_format_version", MODEL_FORMAT_VERSION)
+    if isinstance(raw_format, bool):
+        raise MemoryValidationError("model_format_version must be an integer.")
+    try:
+        model_format_version = int(raw_format)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise MemoryValidationError("model_format_version must be an integer.") from error
+    if model_format_version != MODEL_FORMAT_VERSION:
+        raise MemoryValidationError("Training summary uses an incompatible model format version.")
+    if supplied_metadata.get("model_format_version", MODEL_FORMAT_VERSION) != MODEL_FORMAT_VERSION:
+        raise MemoryValidationError("Model metadata uses an incompatible model format version.")
 
     feature_metadata = _checkpoint_feature_metadata(
         scaler_payload,
         summary_payload,
         input_size,
-        metadata,
+        supplied_metadata,
     )
+    if len(feature_metadata["feature_names"]) != input_size:
+        raise MemoryValidationError("Feature width does not match the neural network input_size.")
+
+    scaler_mean = np.asarray(scaler_payload.get("mean", []), dtype=np.float64).reshape(-1)
+    scaler_std = np.asarray(scaler_payload.get("std", []), dtype=np.float64).reshape(-1)
+    if scaler_mean.size != input_size or scaler_std.size != input_size:
+        raise MemoryValidationError("Scaler dimensions do not match model input_size.")
+    if not np.all(np.isfinite(scaler_mean)) or not np.all(np.isfinite(scaler_std)) or np.any(scaler_std <= 0.0):
+        raise MemoryValidationError("Scaler statistics must be finite and strictly positive.")
+
+    action_classes = tuple(getattr(model, "action_classes", ()))
+    price_fields = tuple(getattr(model, "price_target_fields", ()))
+    if action_classes != tuple(ACTION_CLASSES) or price_fields != tuple(PRICE_TARGET_FIELDS):
+        raise MemoryValidationError("Model output labels do not match the autonomous target contract.")
 
     raw_threshold = summary_payload.get(
-        "classification_threshold",
-        0.50,
+        "action_confidence_threshold",
+        summary_payload.get("classification_threshold", DEFAULT_ACTION_CONFIDENCE_THRESHOLD),
     )
-
     if raw_threshold is None:
-        raw_threshold = 0.50
-
+        raw_threshold = DEFAULT_ACTION_CONFIDENCE_THRESHOLD
     if isinstance(raw_threshold, bool):
-        raise MemoryValidationError(
-            "classification_threshold must be a numeric value."
-        )
-
+        raise MemoryValidationError("action_confidence_threshold must be numeric.")
     try:
-        classification_threshold = float(raw_threshold)
+        confidence_threshold = float(raw_threshold)
     except (TypeError, ValueError, OverflowError) as error:
-        raise MemoryValidationError(
-            "classification_threshold must be a numeric value."
-        ) from error
-
-    if (
-        not math.isfinite(classification_threshold)
-        or not 0.0 <= classification_threshold <= 1.0
-    ):
-        raise MemoryValidationError(
-            "classification_threshold must be between 0 and 1."
-        )
+        raise MemoryValidationError("action_confidence_threshold must be numeric.") from error
+    if not math.isfinite(confidence_threshold) or not 0.0 <= confidence_threshold <= 1.0:
+        raise MemoryValidationError("action_confidence_threshold must be between 0 and 1.")
 
     model_class_metadata = _model_class_metadata(model)
-
-    model_target_schema = summary_payload.get(
-        "model_target_schema"
-    )
-
+    model_architecture = {
+        **model_class_metadata,
+        "architecture_version": MODEL_FORMAT_VERSION,
+        "input_size": input_size,
+        "hidden_sizes": list(hidden_sizes),
+        "heads": {
+            "action": list(ACTION_CLASSES),
+            "price": list(PRICE_TARGET_FIELDS),
+            "outcome": OUTCOME_TARGET_NAME,
+        },
+        "price_target_units": PRICE_TARGET_UNITS,
+        "price_parameterization": PRICE_PARAMETERIZATION,
+    }
     inference_metadata = {
-        "schema_version": 1,
-        "model_target_schema": model_target_schema,
-        "classification_threshold": classification_threshold,
+        "schema_version": INFERENCE_METADATA_VERSION,
+        "model_format_version": MODEL_FORMAT_VERSION,
+        "model_target_schema": MODEL_TARGET_SCHEMA,
+        "action_classes": list(ACTION_CLASSES),
+        "action_to_index": dict(ACTION_TO_INDEX),
+        "price_target_fields": list(PRICE_TARGET_FIELDS),
+        "price_target_units": PRICE_TARGET_UNITS,
+        "price_parameterization": PRICE_PARAMETERIZATION,
+        "outcome_target": OUTCOME_TARGET_NAME,
+        "model_output_heads": list(MODEL_OUTPUT_HEADS),
+        "action_confidence_threshold": confidence_threshold,
+        "classification_threshold": confidence_threshold,
         "input_size": input_size,
         "hidden_sizes": list(hidden_sizes),
         **model_class_metadata,
@@ -1223,14 +1637,13 @@ def save_model(
     }
 
     resolved_dataset_version = dataset_version_id or next(
-        (
-            summary_payload.get(key)
-            for key in ("dataset_version_id", "dataset_id")
-            if summary_payload.get(key)
-        ),
+        (summary_payload.get(key) for key in ("dataset_version_id", "dataset_id") if summary_payload.get(key)),
         None,
     )
     resolved_scaler_version = scaler_version_id or summary_payload.get("scaler_version_id")
+    if register_version and not resolved_dataset_version:
+        raise MemoryValidationError("Versioned autonomous models must reference their immutable training dataset.")
+
     if register_version and not resolved_scaler_version:
         resolved_scaler_version = (
             f"scaler_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:10]}"
@@ -1240,119 +1653,104 @@ def save_model(
             identity=resolved,
             version_id=resolved_scaler_version,
             dataset_version_id=str(resolved_dataset_version) if resolved_dataset_version else None,
-            metadata={"created_for_model_version": model_version_id},
+            metadata={
+                "created_for_model_version": model_version_id,
+                "model_target_schema": MODEL_TARGET_SCHEMA,
+                "model_format_version": MODEL_FORMAT_VERSION,
+                "feature_schema_hash": feature_metadata["feature_schema_hash"],
+                "fit_scope": scaler_payload.get("fit_scope"),
+            },
         )
     elif register_version and resolved_scaler_version:
         try:
-            _version_registry().get_version(
+            scaler_record = _version_registry().get_version(
                 "scaler",
                 str(resolved_scaler_version),
                 identity=resolved,
             )
+            if scaler_record.status not in {"VALIDATED", "APPROVED"}:
+                raise MemoryVersionError("The referenced scaler version is not validated or approved.")
         except Exception as error:
             raise MemoryVersionError(
-                "The referenced scaler version is not registered for this TradingBot."
+                "The referenced scaler version is not registered and validated for this TradingBot."
             ) from error
 
     if resolved_scaler_version:
         summary_payload["scaler_version_id"] = str(resolved_scaler_version)
     if resolved_dataset_version:
         summary_payload["dataset_version_id"] = str(resolved_dataset_version)
+    summary_payload["model_target_schema"] = MODEL_TARGET_SCHEMA
+    summary_payload["model_format_version"] = MODEL_FORMAT_VERSION
+    summary_payload["action_classes"] = list(ACTION_CLASSES)
+    summary_payload["action_to_index"] = dict(ACTION_TO_INDEX)
+    summary_payload["price_target_fields"] = list(PRICE_TARGET_FIELDS)
+    summary_payload["price_target_units"] = PRICE_TARGET_UNITS
+    summary_payload["price_parameterization"] = PRICE_PARAMETERIZATION
+    summary_payload["action_confidence_threshold"] = confidence_threshold
+    summary_payload["classification_threshold"] = confidence_threshold
+
+    state = model.state_dict()
+    model_state: Dict[str, torch.Tensor] = {}
+    for name, tensor in state.items():
+        if not torch.is_tensor(tensor):
+            raise MemoryValidationError(f"Model state entry {name!r} is not a tensor.")
+        cpu_tensor = tensor.detach().cpu().contiguous().clone()
+        if torch.is_floating_point(cpu_tensor) and not torch.isfinite(cpu_tensor).all():
+            raise MemoryValidationError(f"Model state entry {name!r} contains non-finite values.")
+        model_state[str(name)] = cpu_tensor
 
     checkpoint = {
-        # ====================================================================
-        # CUSTOMER AND MARKET IDENTITY
-        # ====================================================================
-
+        "checkpoint_schema_version": MODEL_CHECKPOINT_SCHEMA_VERSION,
         "identity": _identity_dict(resolved),
         "market": resolved.market,
-
-        # ====================================================================
-        # NEURAL NETWORK
-        # ====================================================================
-
-        "model_state": model.state_dict(),
+        "model_state": model_state,
         "input_size": input_size,
-        "hidden_sizes": hidden_sizes,
-        **model_class_metadata,
-
-        "model_architecture": {
-            **model_class_metadata,
+        "hidden_sizes": list(hidden_sizes),
+        "model_config": {
             "input_size": input_size,
-            "hidden_sizes": list(hidden_sizes),
+            "hidden_1": hidden_sizes[0],
+            "hidden_2": hidden_sizes[1],
+            "hidden_3": hidden_sizes[2],
         },
-
-        # ====================================================================
-        # COMPLETE INFERENCE FEATURE CONTRACT
-        # ====================================================================
-
+        **model_class_metadata,
+        "model_architecture": model_architecture,
         **feature_metadata,
-
-        "classification_threshold": classification_threshold,
-        "model_target_schema": model_target_schema,
-
-        "inference_metadata_version": 1,
+        "model_target_schema": MODEL_TARGET_SCHEMA,
+        "target_schema": MODEL_TARGET_SCHEMA,
+        "model_format_version": MODEL_FORMAT_VERSION,
+        "format_version": MODEL_FORMAT_VERSION,
+        "action_classes": list(ACTION_CLASSES),
+        "action_to_index": dict(ACTION_TO_INDEX),
+        "price_target_fields": list(PRICE_TARGET_FIELDS),
+        "price_target_units": PRICE_TARGET_UNITS,
+        "price_parameterization": PRICE_PARAMETERIZATION,
+        "outcome_target": OUTCOME_TARGET_NAME,
+        "model_output_heads": list(MODEL_OUTPUT_HEADS),
+        "action_confidence_threshold": confidence_threshold,
+        "classification_threshold": confidence_threshold,
+        "inference_metadata_version": INFERENCE_METADATA_VERSION,
         "inference_metadata": inference_metadata,
-
-        # ====================================================================
-        # EMBEDDED SCALER
-        # ====================================================================
-
         "scaler": scaler_payload,
         "scaler_format": scaler_format,
         "scaler_embedded": True,
-
         "feature_mean": scaler_payload.get("mean"),
         "feature_std": scaler_payload.get("std"),
-
-        # ====================================================================
-        # TRAINING REFERENCES
-        # These are retained for audit and evaluation.
-        # They are not needed to restore the embedded scaler.
-        # ====================================================================
-
-        "scaler_version_id": (
-            str(resolved_scaler_version)
-            if resolved_scaler_version
-            else None
-        ),
-
-        "dataset_version_id": (
-            str(resolved_dataset_version)
-            if resolved_dataset_version
-            else None
-        ),
-
-        # ====================================================================
-        # TRAINING INFORMATION
-        # ====================================================================
-
+        "scaler_version_id": str(resolved_scaler_version) if resolved_scaler_version else None,
+        "dataset_version_id": str(resolved_dataset_version) if resolved_dataset_version else None,
         "timeframes": list(SUPPORTED_TIMEFRAMES),
         "lookback_by_timeframe": dict(LOOKBACK_BY_TIMEFRAME),
-
         "training_summary": summary_payload,
-
         "trained_at": datetime.now(timezone.utc).isoformat(),
-
-        # ====================================================================
-        # MODEL VERSION
-        # ====================================================================
-
-        "format_version": MODEL_FORMAT_VERSION,
         "model_version_id": model_version_id,
     }
 
-    directory = (
-        Path(get_runtime_dir(resolved)).expanduser().resolve()
-        / "MODEL_STAGING"
-    )
-
+    directory = Path(get_runtime_dir(resolved)).expanduser().resolve() / "MODEL_STAGING"
     directory.mkdir(parents=True, exist_ok=True)
-
     temporary_path = directory / f"{model_version_id}.pth"
-    
     if temporary_path.exists():
         raise FileExistsError(f"Model version checkpoint already exists: {temporary_path}")
+
+    staged_temp: Optional[Path] = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="wb",
@@ -1371,46 +1769,49 @@ def save_model(
             pass
         os.link(staged_temp, temporary_path)
     except Exception:
-        try:
+        if staged_temp is not None:
             staged_temp.unlink(missing_ok=True)
-        except (UnboundLocalError, OSError):
-            pass
         raise
     finally:
-        try:
+        if staged_temp is not None:
             staged_temp.unlink(missing_ok=True)
-        except (UnboundLocalError, OSError):
-            pass
 
     if not register_version:
         legacy_path = _legacy_model_path(resolved)
-        _atomic_write_bytes(legacy_path, temporary_path.read_bytes(), immutable=False)
-        try:
-            temporary_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if legacy_path.exists():
+            raise FileExistsError(
+                f"The legacy model path already exists and will not be overwritten: {legacy_path}"
+            )
+        _atomic_write_bytes(legacy_path, temporary_path.read_bytes(), immutable=True)
+        temporary_path.unlink(missing_ok=True)
         return legacy_path
 
     dependency_list = list(dependencies or ())
     dependency_list.extend(_checkpoint_dependencies(summary_payload, resolved))
-    model_metadata = dict(metadata or {})
+    model_metadata = dict(supplied_metadata)
     model_metadata.update(
         {
             "input_size": input_size,
-            "hidden_sizes": hidden_sizes,
-            "model_class": _model_class_metadata(model),
+            "hidden_sizes": list(hidden_sizes),
+            "model_class": model_class_metadata,
+            "model_format_version": MODEL_FORMAT_VERSION,
+            "model_target_schema": MODEL_TARGET_SCHEMA,
+            "action_classes": list(ACTION_CLASSES),
+            "price_target_fields": list(PRICE_TARGET_FIELDS),
+            "price_target_units": PRICE_TARGET_UNITS,
+            "price_parameterization": PRICE_PARAMETERIZATION,
+            "model_output_heads": list(MODEL_OUTPUT_HEADS),
             "scaler_format": scaler_format,
             "scaler_version_id": resolved_scaler_version,
             "dataset_version_id": resolved_dataset_version,
-            "model_target_schema": training_summary.get("model_target_schema"),
+            "feature_schema_hash": feature_metadata["feature_schema_hash"],
             "training_summary_hash": hashlib.sha256(
-                json.dumps(summary_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                json.dumps(summary_payload, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
             ).hexdigest(),
         }
     )
     try:
-        registry = _version_registry()
-        record = registry.register_model(
+        record = _version_registry().register_model(
             temporary_path,
             identity=resolved,
             version_id=model_version_id,
@@ -1419,13 +1820,10 @@ def save_model(
         )
     except Exception as error:
         raise MemoryVersionError(
-            "The checkpoint was written to staging but could not be registered as an immutable model version."
+            "The checkpoint was staged but could not be registered as an immutable model version."
         ) from error
     finally:
-        try:
-            temporary_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        temporary_path.unlink(missing_ok=True)
     return Path(record.artifact_uri).resolve()
 
 
@@ -1433,8 +1831,8 @@ def _load_model_class(checkpoint: Mapping[str, Any]) -> Any:
     module_name = str(checkpoint.get("model_class_module", "engine.model"))
     class_name = str(checkpoint.get("model_class_name", "TradingMicroModel"))
     allowed_modules = {"engine.model", f"{__package__}.model" if __package__ else "engine.model"}
-    if module_name not in allowed_modules:
-        raise MemoryValidationError("Checkpoint model class module is not on the approved allowlist.")
+    if module_name not in allowed_modules or class_name != "TradingMicroModel":
+        raise MemoryValidationError("Checkpoint model class is not on the autonomous model allowlist.")
     try:
         module = importlib.import_module(module_name)
     except ModuleNotFoundError as error:
@@ -1446,6 +1844,8 @@ def _load_model_class(checkpoint: Mapping[str, Any]) -> Any:
 
 
 def _instantiate_model(checkpoint: Mapping[str, Any]) -> nn.Module:
+    """Recreate the exact autonomous architecture and load its tensor state."""
+    _validate_checkpoint_schema(checkpoint)
     model_class = _load_model_class(checkpoint)
     input_size = int(checkpoint.get("input_size", 0))
     if input_size <= 0:
@@ -1453,37 +1853,128 @@ def _instantiate_model(checkpoint: Mapping[str, Any]) -> nn.Module:
     hidden_sizes = checkpoint.get("hidden_sizes", [])
     if not isinstance(hidden_sizes, Sequence) or isinstance(hidden_sizes, (str, bytes)):
         raise MemoryIntegrityError("Checkpoint hidden_sizes metadata is invalid.")
-    signature = inspect.signature(model_class)
-    parameters = signature.parameters
-    kwargs: Dict[str, Any] = {}
-    if "input_size" in parameters:
-        kwargs["input_size"] = input_size
-    for argument, value in zip(("hidden_1", "hidden_2", "hidden_3"), hidden_sizes[:3]):
-        if argument in parameters:
-            kwargs[argument] = int(value)
+    hidden_values = [int(item) for item in hidden_sizes]
+    if len(hidden_values) != 3 or any(item <= 0 for item in hidden_values):
+        raise MemoryIntegrityError("Checkpoint must declare exactly three positive hidden sizes.")
+
+    model_config = checkpoint.get("model_config", {})
+    if not isinstance(model_config, Mapping):
+        raise MemoryIntegrityError("Checkpoint model_config metadata is invalid.")
+    expected_config = {
+        "input_size": input_size,
+        "hidden_1": hidden_values[0],
+        "hidden_2": hidden_values[1],
+        "hidden_3": hidden_values[2],
+    }
+    if model_config and any(int(model_config.get(key, -1)) != value for key, value in expected_config.items()):
+        raise MemoryIntegrityError("Checkpoint model_config conflicts with its architecture metadata.")
+
     try:
-        model = model_class(**kwargs)
-        model.load_state_dict(checkpoint["model_state"], strict=True)
+        model = model_class(**expected_config)
+        state = checkpoint.get("model_state")
+        if not isinstance(state, Mapping) or not state:
+            raise MemoryIntegrityError("Checkpoint model_state is missing or invalid.")
+        required_prefixes = tuple(f"{head}." for head in MODEL_OUTPUT_HEADS)
+        state_keys = tuple(str(key) for key in state)
+        missing_heads = [prefix[:-1] for prefix in required_prefixes if not any(key.startswith(prefix) for key in state_keys)]
+        if missing_heads:
+            raise MemoryIntegrityError("Checkpoint is missing autonomous output heads: " + ", ".join(missing_heads))
+        model.load_state_dict(state, strict=True)
+    except MemoryErrorBase:
+        raise
     except Exception as error:
-        raise RuntimeError(
-            "The saved checkpoint architecture is incompatible with the installed model implementation."
+        raise MemoryIntegrityError(
+            "The saved checkpoint architecture is incompatible with the installed autonomous model."
         ) from error
+
+    if str(getattr(model, "model_target_schema", "")).upper() != MODEL_TARGET_SCHEMA:
+        raise MemoryIntegrityError("Restored model declares an incompatible target schema.")
+    if int(getattr(model, "architecture_version", -1)) != MODEL_FORMAT_VERSION:
+        raise MemoryIntegrityError("Restored model architecture version is incompatible.")
     model.eval()
     return model
 
 
 def _restore_checkpoint_scaler(checkpoint: Mapping[str, Any]) -> Any:
     payload = checkpoint.get("scaler")
-    if isinstance(payload, Mapping) and checkpoint.get("scaler_format") == "engine_scaling":
+    if not isinstance(payload, Mapping) or checkpoint.get("scaler_format") != "engine_scaling":
+        raise MemoryIntegrityError("Autonomous checkpoint must contain a versioned engine scaler.")
+    try:
         module_name = f"{__package__}.scaling" if __package__ else "engine.scaling"
         module = importlib.import_module(module_name)
-        return module.scaler_from_serializable(payload)
-    if isinstance(payload, Mapping):
-        return FeatureScaler(payload.get("mean", []), payload.get("std", []))
-    return FeatureScaler(
-        np.asarray(checkpoint.get("feature_mean", []), dtype=np.float32),
-        np.asarray(checkpoint.get("feature_std", []), dtype=np.float32),
+        scaler = module.scaler_from_serializable(payload)
+    except Exception as error:
+        raise MemoryIntegrityError("Embedded autonomous scaler could not be restored.") from error
+    return scaler
+
+
+def _validate_checkpoint_schema(checkpoint: Mapping[str, Any]) -> None:
+    """Reject incompatible or legacy binary checkpoints before model construction."""
+    if not isinstance(checkpoint, Mapping):
+        raise MemoryIntegrityError("Model checkpoint must be a mapping.")
+    format_version = checkpoint.get("format_version", checkpoint.get("model_format_version"))
+    try:
+        normalized_format = int(format_version)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise MemoryVersionError("Model checkpoint has no valid format version.") from error
+    if normalized_format != MODEL_FORMAT_VERSION:
+        raise MemoryVersionError(
+            f"Model format {normalized_format} is incompatible; expected {MODEL_FORMAT_VERSION}. Re-train the model."
+        )
+    try:
+        stored_model_format = int(checkpoint.get("model_format_version", -1))
+        checkpoint_schema_version = int(checkpoint.get("checkpoint_schema_version", -1))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise MemoryVersionError("Checkpoint version metadata is malformed.") from error
+    if stored_model_format != MODEL_FORMAT_VERSION:
+        raise MemoryIntegrityError("Checkpoint model_format_version is missing or inconsistent.")
+    if checkpoint_schema_version != MODEL_CHECKPOINT_SCHEMA_VERSION:
+        raise MemoryVersionError("Unsupported autonomous checkpoint storage schema.")
+
+    summary = checkpoint.get("training_summary", {})
+    inference_metadata = checkpoint.get("inference_metadata", {})
+    architecture = checkpoint.get("model_architecture", {})
+    for name, value in (("training_summary", summary), ("inference_metadata", inference_metadata), ("model_architecture", architecture)):
+        if not isinstance(value, Mapping):
+            raise MemoryIntegrityError(f"Checkpoint {name} metadata is malformed.")
+
+    target_values = (
+        checkpoint.get("model_target_schema"),
+        checkpoint.get("target_schema"),
+        summary.get("model_target_schema"),
+        inference_metadata.get("model_target_schema"),
     )
+    if any(str(value or "").strip().upper() != MODEL_TARGET_SCHEMA for value in target_values):
+        raise MemoryVersionError("Checkpoint does not use the autonomous WAIT/BUY/SELL target schema.")
+
+    contracts = (
+        ("action_classes", list(ACTION_CLASSES)),
+        ("action_to_index", dict(ACTION_TO_INDEX)),
+        ("price_target_fields", list(PRICE_TARGET_FIELDS)),
+        ("price_target_units", PRICE_TARGET_UNITS),
+        ("price_parameterization", PRICE_PARAMETERIZATION),
+        ("outcome_target", OUTCOME_TARGET_NAME),
+        ("model_output_heads", list(MODEL_OUTPUT_HEADS)),
+    )
+    for key, expected in contracts:
+        if checkpoint.get(key) != expected or inference_metadata.get(key) != expected:
+            raise MemoryIntegrityError(f"Checkpoint {key} contract is missing or incompatible.")
+        if key in {"action_classes", "price_target_fields"} and summary.get(key) != expected:
+            raise MemoryIntegrityError(f"Training summary {key} contract is incompatible.")
+
+    if int(inference_metadata.get("schema_version", -1)) != INFERENCE_METADATA_VERSION:
+        raise MemoryVersionError("Unsupported inference metadata schema version.")
+    if int(checkpoint.get("inference_metadata_version", -1)) != INFERENCE_METADATA_VERSION:
+        raise MemoryVersionError("Checkpoint inference metadata version is incompatible.")
+
+    if architecture.get("architecture_version") != MODEL_FORMAT_VERSION:
+        raise MemoryIntegrityError("Nested model architecture version is inconsistent.")
+    if architecture.get("heads") != {
+        "action": list(ACTION_CLASSES),
+        "price": list(PRICE_TARGET_FIELDS),
+        "outcome": OUTCOME_TARGET_NAME,
+    }:
+        raise MemoryIntegrityError("Nested model output head contract is incompatible.")
 
 
 def _load_versioned_checkpoint(
@@ -1509,6 +2000,77 @@ def _load_versioned_checkpoint(
     return path, checkpoint, record
 
 
+def _validate_loaded_model_and_scaler(
+    checkpoint: Mapping[str, Any],
+    model: nn.Module,
+    scaler: Any,
+) -> Tuple[Tuple[str, ...], str]:
+    """Verify feature order, scaler provenance and model dimensions as one contract."""
+    input_size = int(checkpoint.get("input_size", 0))
+    if input_size <= 0 or int(getattr(model, "input_size", -1)) != input_size:
+        raise MemoryIntegrityError("Stored model input_size is invalid or inconsistent.")
+
+    mean = np.asarray(getattr(scaler, "mean", []), dtype=np.float64).reshape(-1)
+    std = np.asarray(getattr(scaler, "std", []), dtype=np.float64).reshape(-1)
+    if mean.size != input_size or std.size != input_size:
+        raise MemoryIntegrityError("Embedded scaler dimensions do not match model input_size.")
+    if not np.all(np.isfinite(mean)) or not np.all(np.isfinite(std)) or np.any(std <= 0.0):
+        raise MemoryIntegrityError("Embedded scaler statistics are invalid.")
+
+    feature_names = tuple(str(item).strip() for item in checkpoint.get("feature_names", ()))
+    summary = checkpoint.get("training_summary", {})
+    inference_metadata = checkpoint.get("inference_metadata", {})
+    if not feature_names or len(feature_names) != input_size or any(not item for item in feature_names):
+        raise MemoryIntegrityError("Checkpoint feature_names do not match model input_size.")
+    if len(set(feature_names)) != len(feature_names):
+        raise MemoryIntegrityError("Checkpoint feature_names contain duplicates.")
+    if tuple(summary.get("feature_names", ())) != feature_names:
+        raise MemoryIntegrityError("Training summary feature order differs from the checkpoint.")
+    if tuple(inference_metadata.get("feature_names", ())) != feature_names:
+        raise MemoryIntegrityError("Inference metadata feature order differs from the checkpoint.")
+
+    scaler_names = tuple(str(item) for item in (getattr(scaler, "feature_names", ()) or ()))
+    if scaler_names != feature_names:
+        raise MemoryIntegrityError("Embedded scaler feature order does not match model feature order.")
+    if str(getattr(scaler, "fit_scope", "")).upper() != "TRAIN_SPLIT_ONLY":
+        raise MemoryIntegrityError("Embedded scaler was not fitted exclusively on TRAIN rows.")
+    if int(getattr(scaler, "fit_sample_count", 0)) <= 0:
+        raise MemoryIntegrityError("Embedded scaler has no valid TRAIN sample count.")
+
+    feature_hash = hashlib.sha256("\n".join(feature_names).encode("utf-8")).hexdigest()
+    checkpoint_hash = str(checkpoint.get("feature_schema_hash", "")).strip().lower()
+    summary_hash = str(summary.get("feature_schema_hash", "")).strip().lower()
+    inference_hash = str(inference_metadata.get("feature_schema_hash", "")).strip().lower()
+    scaler_hash = str(getattr(scaler, "feature_schema_hash", "") or "").strip().lower()
+    if any(value != feature_hash for value in (checkpoint_hash, summary_hash, inference_hash, scaler_hash)):
+        raise MemoryIntegrityError("Checkpoint and scaler feature schema hashes do not match the ordered feature names.")
+
+    timeframe_order = tuple(str(item).strip().upper() for item in getattr(scaler, "timeframe_order", ()))
+    checkpoint_timeframes = tuple(str(item).strip().upper() for item in checkpoint.get("timeframe_order", ()))
+    if timeframe_order != tuple(MODEL_INPUT_TIMEFRAME_ORDER) or checkpoint_timeframes != timeframe_order:
+        raise MemoryIntegrityError("Scaler timeframe order does not match the checkpoint feature contract.")
+    if tuple(str(item).strip().upper() for item in inference_metadata.get("timeframe_order", ())) != timeframe_order:
+        raise MemoryIntegrityError("Inference metadata timeframe order does not match the embedded scaler.")
+    scaler_feature_dtype = str(getattr(scaler, "feature_dtype", "")).strip().lower()
+    checkpoint_feature_dtype = str(checkpoint.get("feature_dtype", "")).strip().lower()
+    if scaler_feature_dtype != "float32" or checkpoint_feature_dtype != scaler_feature_dtype:
+        raise MemoryIntegrityError("Embedded scaler and checkpoint feature dtype do not match float32.")
+    scaler_schema_version = int(getattr(scaler, "feature_schema_version", 0))
+    checkpoint_schema_version = int(checkpoint.get("feature_schema_version", 0))
+    if scaler_schema_version <= 0 or checkpoint_schema_version != scaler_schema_version:
+        raise MemoryIntegrityError("Embedded scaler and checkpoint feature schema versions do not match.")
+    scaler_schema_kind = str(getattr(scaler, "feature_schema_kind", "")).strip().upper()
+    checkpoint_schema_kind = str(checkpoint.get("feature_schema_kind", "")).strip().upper()
+    if not scaler_schema_kind or checkpoint_schema_kind != scaler_schema_kind:
+        raise MemoryIntegrityError("Embedded scaler and checkpoint feature schema kinds do not match.")
+
+    declared_hidden = tuple(int(item) for item in checkpoint.get("hidden_sizes", ()))
+    model_hidden = tuple(int(item) for item in getattr(model, "hidden_sizes", ()))
+    if declared_hidden != model_hidden or len(model_hidden) != 3:
+        raise MemoryIntegrityError("Restored model hidden sizes do not match checkpoint metadata.")
+    return feature_names, feature_hash
+
+
 def load_model(
     market: str,
     user_id: Optional[str] = None,
@@ -1517,8 +2079,10 @@ def load_model(
     tradingbot_id: Optional[str] = None,
     identity: Optional[ClientIdentity] = None,
     version_id: Optional[str] = None,
+    model_filename: Optional[str] = None,
     require_approved: Optional[bool] = None,
 ) -> Tuple[nn.Module, Any, Dict[str, Any]]:
+    """Load one compatible autonomous .pth checkpoint and its embedded scaler."""
     resolved = _resolve_memory_identity(
         market,
         identity=identity,
@@ -1528,180 +2092,94 @@ def load_model(
     )
     if require_approved is None:
         require_approved = True
+    if version_id is not None and model_filename is not None:
+        raise ValueError("Specify either version_id or model_filename, not both.")
+
     checkpoint: Dict[str, Any]
     selected_path: Path
     version_record = None
-    try:
-        selected_path, checkpoint, version_record = _load_versioned_checkpoint(
-            resolved.market,
-            resolved,
-            version_id,
-            bool(require_approved),
-        )
-    except FileNotFoundError:
-        if version_id is not None:
-            raise
-        selected_path = _legacy_model_path(resolved)
-        if not selected_path.is_file():
-            raise FileNotFoundError(
-                f"No approved or legacy model exists for {resolved.as_dict()}."
-            )
+
+    if model_filename is not None:
+        filename = _validate_bundle_id(Path(str(model_filename)).name)
+        if Path(filename).suffix.lower() != ".pth" or filename != str(model_filename):
+            raise MemoryValidationError("model_filename must be a plain .pth filename.")
+        model_root = model_dir(resolved.market, identity=resolved).resolve()
+        candidate_path = model_root / filename
+        if candidate_path.is_symlink():
+            raise MemoryIntegrityError("Symbolic-link model files are not allowed.")
+        selected_path = candidate_path.resolve()
+        if selected_path.parent != model_root or not selected_path.is_file():
+            raise FileNotFoundError(f"Requested model file was not found: {filename}")
         checkpoint = _safe_torch_load(selected_path)
-    if checkpoint.get("identity") != _identity_dict(resolved):
-        raise PermissionError(
-            "Model checkpoint identity does not match the requested TradingBot."
-        )
+        registered_id = str(checkpoint.get("model_version_id", "")).strip()
+        if registered_id:
+            try:
+                registry = _version_registry()
+                candidate_record = registry.get_version("model", registered_id, identity=resolved)
+            except (FileNotFoundError, LookupError):
+                version_record = None
+            else:
+                candidate_record_path = Path(candidate_record.artifact_uri).resolve()
+                if candidate_record_path != selected_path:
+                    raise MemoryIntegrityError(
+                        "Selected model file does not match the immutable registry artifact path."
+                    )
+                verification = registry.verify_artifact("model", registered_id, identity=resolved)
+                if not verification.get("valid", False):
+                    raise MemoryIntegrityError("Selected model file failed registry integrity verification.")
+                version_record = candidate_record
+        if require_approved and (version_record is None or version_record.status != "APPROVED"):
+            raise MemoryVersionError("The selected .pth model is not registered as APPROVED.")
+    else:
+        try:
+            selected_path, checkpoint, version_record = _load_versioned_checkpoint(
+                resolved.market,
+                resolved,
+                version_id,
+                bool(require_approved),
+            )
+        except FileNotFoundError:
+            if version_id is not None:
+                raise
+            selected_path = _legacy_model_path(resolved)
+            if not selected_path.is_file():
+                raise FileNotFoundError(
+                    f"No approved or legacy model exists for {resolved.as_dict()}."
+                )
+            checkpoint = _safe_torch_load(selected_path)
+            if require_approved and str((checkpoint.get("approval") or {}).get("status", "")).upper() != "APPROVED":
+                raise MemoryVersionError("The legacy model checkpoint has no approved status.")
+
+    stored_identity = checkpoint.get("identity")
+    if stored_identity != _identity_dict(resolved):
+        raise PermissionError("Model checkpoint identity does not match the requested TradingBot.")
     if str(checkpoint.get("market", "")).strip().upper() != resolved.market:
         raise MemoryIntegrityError("Model checkpoint market does not match its identity.")
 
-        # ========================================================================
-        # RESTORE NEURAL NETWORK DIRECTLY FROM .PTH
-        # ========================================================================
-
-        model = _instantiate_model(checkpoint)
-
-        # ========================================================================
-        # RESTORE EMBEDDED SCALER
-        # No external scaler artifact is required for inference.
-        # ========================================================================
-
-        scaler = _restore_checkpoint_scaler(checkpoint)
-
-        scaler_mean = np.asarray(
-            scaler.mean,
-            dtype=np.float64,
-        ).reshape(-1)
-
-        scaler_std = np.asarray(
-            scaler.std,
-            dtype=np.float64,
-        ).reshape(-1)
-
-        expected_input_size = int(checkpoint.get("input_size", 0))
-
-        if expected_input_size <= 0:
-            raise MemoryIntegrityError(
-                "Stored model input_size is invalid."
-            )
-
-        if (
-            scaler_mean.size != expected_input_size
-            or scaler_std.size != expected_input_size
-        ):
-            raise MemoryIntegrityError(
-                "Embedded scaler dimensions do not match model input_size."
-            )
-
-        if not np.all(np.isfinite(scaler_mean)):
-            raise MemoryIntegrityError(
-                "Embedded scaler mean contains invalid values."
-            )
-
-        if (
-            not np.all(np.isfinite(scaler_std))
-            or np.any(scaler_std <= 0)
-        ):
-            raise MemoryIntegrityError(
-                "Embedded scaler standard deviations are invalid."
-            )
-
-        # ========================================================================
-        # VERIFY FEATURE ORDER
-        # ========================================================================
-
-        training_summary = checkpoint.get(
-            "training_summary",
-            {},
-        )
-
-        if not isinstance(training_summary, Mapping):
-            training_summary = {}
-
-        feature_names = (
-            checkpoint.get("feature_names")
-            or training_summary.get("feature_names")
-            or []
-        )
-
-        if feature_names:
-
-            if (
-                not isinstance(feature_names, Sequence)
-                or isinstance(feature_names, (str, bytes))
-            ):
-                raise MemoryIntegrityError(
-                    "Stored feature_names metadata is invalid."
-                )
-
-            feature_names = tuple(
-                str(item).strip()
-                for item in feature_names
-            )
-
-            if (
-                len(feature_names) != expected_input_size
-                or any(not item for item in feature_names)
-                or len(set(feature_names)) != len(feature_names)
-            ):
-                raise MemoryIntegrityError(
-                    "Stored feature order does not match model input_size."
-                )
-
-            scaler_feature_names = tuple(
-                getattr(scaler, "feature_names", ()) or ()
-            )
-
-            if (
-                scaler_feature_names
-                and scaler_feature_names != feature_names
-            ):
-                raise MemoryIntegrityError(
-                    "Embedded scaler feature order does not match model feature order."
-                )
-
-        # ========================================================================
-        # VERIFY FEATURE SCHEMA HASH
-        # ========================================================================
-
-        checkpoint_schema_hash = (
-            checkpoint.get("feature_schema_hash")
-            or training_summary.get("feature_schema_hash")
-        )
-
-        scaler_schema_hash = getattr(
-            scaler,
-            "feature_schema_hash",
-            None,
-        )
-
-        if (
-            checkpoint_schema_hash
-            and scaler_schema_hash
-            and str(checkpoint_schema_hash) != str(scaler_schema_hash)
-        ):
-            raise MemoryIntegrityError(
-                "Embedded scaler feature schema hash does not match the model."
-            )
-
-    checkpoint = dict(checkpoint)
-    checkpoint["loaded_from"] = str(selected_path)
-
-    checkpoint["scaler_embedded"] = True
-
-    if feature_names:
-        checkpoint["feature_names"] = list(feature_names)
-        checkpoint["feature_order"] = list(feature_names)
-
-    if checkpoint_schema_hash:
-        checkpoint["feature_schema_hash"] = str(
-            checkpoint_schema_hash
-        )
+    _validate_checkpoint_schema(checkpoint)
+    model = _instantiate_model(checkpoint)
+    scaler = _restore_checkpoint_scaler(checkpoint)
+    feature_names, checkpoint_schema_hash = _validate_loaded_model_and_scaler(checkpoint, model, scaler)
 
     if version_record is not None:
-        checkpoint["version_record"] = version_record.to_dict()
-        checkpoint["model_version_id"] = version_record.version_id
-        checkpoint["model_version_status"] = version_record.status
-    return model, scaler, checkpoint
+        record_target = str(version_record.metadata.get("model_target_schema", "")).strip().upper()
+        record_format = int(version_record.metadata.get("model_format_version", -1))
+        if record_target != MODEL_TARGET_SCHEMA or record_format != MODEL_FORMAT_VERSION:
+            raise MemoryIntegrityError("Model registry metadata does not match the autonomous checkpoint.")
+
+    resolved_checkpoint = dict(checkpoint)
+    resolved_checkpoint["loaded_from"] = str(selected_path)
+    resolved_checkpoint["scaler_embedded"] = True
+    resolved_checkpoint["feature_names"] = list(feature_names)
+    resolved_checkpoint["feature_order"] = list(feature_names)
+    resolved_checkpoint["feature_schema_hash"] = checkpoint_schema_hash
+    resolved_checkpoint["model_format_version"] = MODEL_FORMAT_VERSION
+
+    if version_record is not None:
+        resolved_checkpoint["version_record"] = version_record.to_dict()
+        resolved_checkpoint["model_version_id"] = version_record.version_id
+        resolved_checkpoint["model_version_status"] = version_record.status
+    return model, scaler, resolved_checkpoint
 
 
 # ============================================================================
@@ -1740,23 +2218,98 @@ def approve_model_version(
     *,
     identity: ClientIdentity,
     validation_metadata: Optional[Mapping[str, Any]] = None,
-    reason: str = "Model passed its explicit evaluation gate.",
+    reason: str = "Model passed its explicit held-out autonomous evaluation gate.",
 ) -> Any:
+    """Approve only an autonomous model with independently verified TEST evidence."""
+    if not isinstance(identity, ClientIdentity):
+        raise TypeError("identity must be a ClientIdentity instance.")
     if not isinstance(validation_metadata, Mapping):
-        raise MemoryValidationError(
-            "Model approval requires explicit evaluation metadata with a positive pass flag."
-        )
-    passed = validation_metadata.get("passed") is True or validation_metadata.get("evaluation_passed") is True
-    if not passed:
+        raise MemoryValidationError("Model approval requires explicit evaluation metadata.")
+    if validation_metadata.get("passed") is not True or validation_metadata.get("evaluation_passed") is not True:
         raise MemoryValidationError("Model approval is blocked because evaluation did not explicitly pass.")
+    if str(validation_metadata.get("evaluated_split", "")).strip().lower() != "test":
+        raise MemoryValidationError("Autonomous model approval requires the held-out TEST split.")
+    if str(validation_metadata.get("model_target_schema", "")).strip().upper() != MODEL_TARGET_SCHEMA:
+        raise MemoryValidationError("Evaluation evidence does not use the autonomous target schema.")
+
+    evaluation_id = str(validation_metadata.get("evaluation_version_id", "")).strip()
+    evaluation_hash = str(validation_metadata.get("evaluation_artifact_sha256", "")).strip().lower()
+    supplied_model_hash = str(validation_metadata.get("model_artifact_sha256", "")).strip().lower()
+    sha_pattern = re.compile(r"^[0-9a-f]{64}$")
+    if not evaluation_id or not sha_pattern.fullmatch(evaluation_hash) or not sha_pattern.fullmatch(supplied_model_hash):
+        raise MemoryValidationError("Approval metadata must include an evaluation ID and valid artifact SHA-256 hashes.")
+
+    metrics = validation_metadata.get("metrics")
+    if not isinstance(metrics, Mapping):
+        raise MemoryValidationError("Approval metadata is missing the autonomous evaluation metrics.")
+    action_metrics = metrics.get("action")
+    price_metrics = metrics.get("price_levels")
+    trade_metrics = metrics.get("trade_performance")
+    if not isinstance(action_metrics, Mapping) or not isinstance(price_metrics, Mapping) or not isinstance(trade_metrics, Mapping):
+        raise MemoryValidationError("Approval requires action, price-level and trade-performance metrics.")
+    if trade_metrics.get("available") is not True or trade_metrics.get("scope_verified") is not True:
+        raise MemoryValidationError("Approval requires an independently verified historical execution backtest.")
+    if str(trade_metrics.get("value_unit", "")).upper() != "R_MULTIPLE":
+        raise MemoryValidationError("Approval requires trade results expressed in R multiples.")
+    try:
+        trade_count = int(trade_metrics.get("trade_count", 0))
+        profit_factor = float(trade_metrics.get("profit_factor"))
+        expectancy_r = float(trade_metrics.get("expectancy_r"))
+        drawdown_r = float(trade_metrics.get("maximum_drawdown_r"))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise MemoryValidationError("Trade-performance approval metrics are incomplete or invalid.") from error
+    if trade_count <= 0 or not all(math.isfinite(value) for value in (profit_factor, expectancy_r, drawdown_r)):
+        raise MemoryValidationError("Trade-performance approval metrics must be finite and include at least one trade.")
+
+    try:
+        evaluation_module_name = f"{__package__}.evaluation" if __package__ else "engine.evaluation"
+        evaluation_module = importlib.import_module(evaluation_module_name)
+        report_loader = getattr(evaluation_module, "_load_evaluation_report", None)
+        if not callable(report_loader):
+            raise MemoryValidationError("The evaluation report verifier is unavailable.")
+        stored_report, evaluation_artifact = report_loader(evaluation_id, identity=identity)
+    except MemoryErrorBase:
+        raise
+    except Exception as error:
+        raise MemoryIntegrityError("The persisted held-out evaluation report could not be verified.") from error
+
+    if str(evaluation_artifact.get("sha256", "")).strip().lower() != evaluation_hash:
+        raise MemoryIntegrityError("Evaluation report hash does not match the approval evidence.")
+    if str(stored_report.get("evaluation_id", "")) != evaluation_id:
+        raise MemoryIntegrityError("Evaluation report ID does not match the approval evidence.")
+    if str(stored_report.get("model_version_id", "")) != str(version_id):
+        raise MemoryIntegrityError("Evaluation report references a different model version.")
+    if str(stored_report.get("model_artifact_sha256", "")).strip().lower() != supplied_model_hash:
+        raise MemoryIntegrityError("Evaluation report references a different model artifact.")
+    stored_gate = stored_report.get("approval_gate")
+    if not isinstance(stored_gate, Mapping):
+        raise MemoryValidationError("Persisted evaluation report has no approval gate.")
+    if stored_gate.get("passed") is not True or stored_gate.get("approval_eligible") is not True:
+        raise MemoryValidationError("Persisted evaluation report is not eligible for approval.")
+    if str(stored_gate.get("evaluated_split", "")).strip().lower() != "test":
+        raise MemoryValidationError("Persisted evaluation report was not evaluated on the held-out TEST split.")
+    stored_metrics = stored_report.get("metrics")
+    if not isinstance(stored_metrics, Mapping):
+        raise MemoryIntegrityError("Persisted evaluation report has invalid metrics.")
+    if _canonical_json(stored_metrics) != _canonical_json(metrics):
+        raise MemoryIntegrityError("Approval metrics do not match the persisted evaluation report.")
 
     registry = _version_registry()
     record = registry.get_version("model", version_id, identity=identity)
-    target_schema = record.metadata.get("model_target_schema")
-    if str(target_schema or "").strip().upper() not in {"TP_BEFORE_SL", "TP_BEFORE_SL_BINARY"}:
-        raise MemoryValidationError(
-            "Only a model trained for the TP_BEFORE_SL binary target schema can be approved."
-        )
+    target_schema = str(record.metadata.get("model_target_schema", "")).strip().upper()
+    try:
+        model_format = int(record.metadata.get("model_format_version", -1))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise MemoryIntegrityError("Model registry format version is invalid.") from error
+    if target_schema != MODEL_TARGET_SCHEMA or model_format != MODEL_FORMAT_VERSION:
+        raise MemoryValidationError("Only the current autonomous model format can be approved.")
+
+    verification = registry.verify_artifact("model", version_id, identity=identity)
+    if not verification.get("valid", False):
+        raise MemoryIntegrityError("Model artifact failed integrity verification before approval.")
+    if str(verification.get("sha256", "")).lower() != supplied_model_hash:
+        raise MemoryIntegrityError("Evaluation evidence references a different model checkpoint hash.")
+
     if record.status == "DRAFT":
         registry.validate_version(
             "model",
@@ -1764,6 +2317,8 @@ def approve_model_version(
             identity=identity,
             validation_metadata=dict(validation_metadata),
         )
+    elif record.status not in {"VALIDATED", "APPROVED"}:
+        raise MemoryVersionError(f"A model in status {record.status} cannot be approved.")
     return registry.approve_version("model", version_id, identity=identity, reason=reason)
 
 
@@ -1789,7 +2344,11 @@ def verify_model_version(version_id: str, *, identity: ClientIdentity) -> Dict[s
 
 __all__ = [
     "STORAGE_SCHEMA_VERSION",
+    "SOURCE_FINGERPRINT_SCHEMA_VERSION",
+    "MODEL_CHECKPOINT_SCHEMA_VERSION",
+    "INFERENCE_METADATA_VERSION",
     "MODEL_FORMAT_VERSION",
+    "MODEL_TARGET_SCHEMA",
     "BUNDLE_STORAGE_DIRECTORY",
     "DATASET_STORAGE_DIRECTORY",
     "SCALER_STORAGE_DIRECTORY",
@@ -1807,6 +2366,7 @@ __all__ = [
     "apply_training_dataset_scaler",
     "save_training_data_bundle",
     "load_training_data_bundle",
+    "load_reusable_training_data_bundle",
     "list_training_data_bundles",
     "delete_training_data_bundle",
     "prepare_and_store_training_data",

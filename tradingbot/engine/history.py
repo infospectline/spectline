@@ -143,6 +143,67 @@ def _normalize_timeframes(timeframes: Iterable[str]) -> List[str]:
     ]
 
 
+def _normalize_candle_map(
+    candles_by_timeframe: Mapping[str, Sequence[Candle]],
+) -> Dict[str, Sequence[Candle]]:
+    """Normalize timeframe mapping keys and reject ambiguous duplicates."""
+    if not isinstance(candles_by_timeframe, Mapping):
+        raise TypeError("candles_by_timeframe must be a mapping.")
+
+    normalized: Dict[str, Sequence[Candle]] = {}
+    for raw_timeframe, candles in candles_by_timeframe.items():
+        if raw_timeframe is None:
+            raise ValueError("A timeframe mapping key cannot be None.")
+
+        timeframe = str(raw_timeframe).strip().upper()
+        if timeframe not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Timeframe '{timeframe}' is not available in {_runtime_mode_name()}."
+            )
+        if timeframe in normalized:
+            raise ValueError(
+                f"Multiple candle histories resolve to timeframe '{timeframe}'."
+            )
+
+        normalized[timeframe] = candles if candles is not None else []
+
+    return normalized
+
+
+def _normalize_lookbacks(lookbacks: Mapping[str, int]) -> Dict[str, int]:
+    """Normalize lookback timeframe keys and validate their values."""
+    if not isinstance(lookbacks, Mapping):
+        raise TypeError("lookbacks must be a timeframe-to-count mapping.")
+
+    normalized: Dict[str, int] = {}
+    for raw_timeframe, raw_count in lookbacks.items():
+        if raw_timeframe is None:
+            raise ValueError("A lookback timeframe cannot be None.")
+
+        timeframe = str(raw_timeframe).strip().upper()
+        if timeframe not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Timeframe '{timeframe}' is not available in {_runtime_mode_name()}."
+            )
+        if timeframe in normalized:
+            raise ValueError(
+                f"Multiple lookback values resolve to timeframe '{timeframe}'."
+            )
+        if isinstance(raw_count, bool):
+            raise TypeError(f"Lookback for {timeframe} must be an integer.")
+
+        try:
+            count = int(raw_count)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(
+                f"Lookback for {timeframe} must be an integer."
+            ) from error
+
+        normalized[timeframe] = count
+
+    return normalized
+
+
 # ============================================================================
 # ARCHIVE PATHS AND IDENTITY VALIDATION
 # ============================================================================
@@ -151,6 +212,8 @@ def chart_path(market: str, timeframe: str) -> Path:
     """Return the shared, read-only candle archive path for a market."""
     normalized_market = normalize_market(market)
     normalized_timeframes = _normalize_timeframes((timeframe,))
+    if len(normalized_timeframes) != 1:
+        raise ValueError("Exactly one supported timeframe is required.")
     normalized_timeframe = normalized_timeframes[0]
 
     return Path(
@@ -472,20 +535,22 @@ def load_all_market_candles(
 # ============================================================================
 
 def is_chronological(candles: Sequence[Candle]) -> bool:
-    """Return whether candle opening timestamps are in non-decreasing order."""
+    """Return whether candle opening timestamps are strictly increasing."""
     previous_time: Optional[int] = None
     for candle in candles:
         current_time = int(candle.time)
-        if previous_time is not None and current_time < previous_time:
+        if previous_time is not None and current_time <= previous_time:
             return False
         previous_time = current_time
     return True
 
 
 def require_chronological(candles: Sequence[Candle]) -> None:
-    """Raise when a candle sequence is not ordered from oldest to newest."""
+    """Raise when candles are not unique and ordered from oldest to newest."""
     if not is_chronological(candles):
-        raise ValueError("Candle history must be sorted in ascending timestamp order.")
+        raise ValueError(
+            "Candle history must have unique timestamps in ascending order."
+        )
 
 
 def history_coverage(
@@ -606,10 +671,14 @@ def last_closed_index(
     with duration D is available only when T + D <= target_time. The input
     sequence must already be sorted in ascending timestamp order.
     """
+    normalized_timeframes = _normalize_timeframes((timeframe,))
+    if len(normalized_timeframes) != 1:
+        raise ValueError("Exactly one supported timeframe is required.")
+    normalized_timeframe = normalized_timeframes[0]
+
     if not candles:
         return -1
 
-    normalized_timeframe = _normalize_timeframes((timeframe,))[0]
     duration = TIMEFRAME_SECONDS[normalized_timeframe]
     cutoff = int(target_time) - int(duration)
 
@@ -658,10 +727,11 @@ def align_timeframes_at(
     target_time: int,
 ) -> Dict[str, Candle]:
     """Return the latest fully closed candle for each available timeframe."""
+    normalized_histories = _normalize_candle_map(candles_by_timeframe)
     aligned: Dict[str, Candle] = {}
 
-    for timeframe in _normalize_timeframes(candles_by_timeframe.keys()):
-        candles = candles_by_timeframe.get(timeframe, [])
+    for timeframe in _normalize_timeframes(normalized_histories.keys()):
+        candles = normalized_histories.get(timeframe, [])
         index = last_closed_index(candles, target_time, timeframe)
         if index >= 0:
             aligned[timeframe] = candles[index]
@@ -675,17 +745,19 @@ def slice_timeframes_at(
     lookbacks: Mapping[str, int],
 ) -> Dict[str, List[Candle]]:
     """Return point-in-time candle windows for several timeframe archives."""
+    normalized_histories = _normalize_candle_map(candles_by_timeframe)
+    normalized_lookbacks = _normalize_lookbacks(lookbacks)
     windows: Dict[str, List[Candle]] = {}
 
-    for timeframe in _normalize_timeframes(candles_by_timeframe.keys()):
-        if timeframe not in lookbacks:
+    for timeframe in _normalize_timeframes(normalized_histories.keys()):
+        if timeframe not in normalized_lookbacks:
             continue
 
         windows[timeframe] = slice_closed_history(
-            candles=candles_by_timeframe.get(timeframe, []),
+            candles=normalized_histories.get(timeframe, []),
             target_time=target_time,
             timeframe=timeframe,
-            max_count=int(lookbacks[timeframe]),
+            max_count=normalized_lookbacks[timeframe],
         )
 
     return windows

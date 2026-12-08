@@ -752,6 +752,7 @@ export default function AndroidBasic({
 
     let particleTransition: ParticleTransition | null = null;
     let queuedAction: string | null = null;
+    let nextTornadoDirection: 1 | -1 = 1;
 
     const PARTICLE_SCATTER_SECONDS = 0.85;
     const PARTICLE_REFORM_SECONDS = 2.2;
@@ -1002,6 +1003,11 @@ export default function AndroidBasic({
       if (!modelMixer || !actionsByName.has(nextName)) return;
       if (nextName === currentActionName) return;
 
+      const transitionDirection = nextTornadoDirection;
+
+      nextTornadoDirection =
+        nextTornadoDirection === 1 ? -1 : 1;
+
       const direction = new THREE.Vector3();
 
       for (const batch of particleBatches) {
@@ -1060,12 +1066,12 @@ export default function AndroidBasic({
 
           // Every particle gets its own rotation speed.
           // 1 = 360 degrees, 2 = 720 degrees.
-          batch.tornadoTurns[i] = 1;
+          batch.tornadoTurns[i] = transitionDirection;
         }
       }
 
-      // Start the new Blender animation immediately.
-      // Its crossfade happens while particles scatter.
+      // Start the new Blender animation immediately. Its crossfade happens while particles scatter.
+      
       modelMixer.timeScale = 1;
       startAction(nextName, true);
 

@@ -122,23 +122,64 @@ function firstFiniteValue(...values) {
     return null;
 }
 
+function normalizeTradeResult(trade = {}) {
+    const rawResult = String(trade.result ?? trade.status ?? "")
+        .trim()
+        .toUpperCase();
+    const rawOutcome = String(trade.actual_outcome ?? trade.exit_reason ?? "")
+        .trim()
+        .toUpperCase();
+    const realizedR = toFiniteNumber(trade.realized_r);
+
+    if (["WIN", "LOSS", "AMBIGUOUS", "BREAKEVEN"].includes(rawResult)) {
+        return rawResult;
+    }
+
+    if (["BE", "BREAK_EVEN", "BREAK EVEN"].includes(rawResult)) {
+        return "BREAKEVEN";
+    }
+
+    if (rawResult === "OPEN" || rawResult === "ACTIVE") {
+        return null;
+    }
+
+    if (rawOutcome === "TP") {
+        return "WIN";
+    }
+
+    if (rawOutcome === "SL") {
+        return "LOSS";
+    }
+
+    if (rawOutcome === "AMBIGUOUS") {
+        return "AMBIGUOUS";
+    }
+
+    if (rawOutcome === "BE" || rawOutcome === "BREAKEVEN") {
+        return "BREAKEVEN";
+    }
+
+    if (rawOutcome === "PROTECTED_SL" && realizedR !== null) {
+        if (realizedR > 1e-12) return "WIN";
+        if (realizedR < -1e-12) return "LOSS";
+        return "BREAKEVEN";
+    }
+
+    return null;
+}
+
+
 function normalizeOverlayTrade(trade, index = 0) {
     if (!trade || typeof trade !== "object") {
         return null;
     }
 
     const snapshot = trade.setup_snapshot || {};
-
-    const geometry =
-        trade.trade_geometry ||
-        snapshot.trade_geometry ||
-        {};
-
+    const geometry = trade.trade_geometry || snapshot.trade_geometry || {};
     const entryPoint = geometry.entry || {};
 
-    // Normalize trade direction.
     const rawDirection = String(
-        trade.direction || snapshot.direction || ""
+        trade.direction || trade.action || snapshot.direction || snapshot.action || ""
     ).toUpperCase();
 
     const direction =
@@ -146,7 +187,6 @@ function normalizeOverlayTrade(trade, index = 0) {
         rawDirection === "SHORT" ? "SELL" :
         rawDirection;
 
-    // Normalize trade prices.
     const entry = firstFiniteValue(
         trade.entry,
         trade.entry_price,
@@ -157,6 +197,7 @@ function normalizeOverlayTrade(trade, index = 0) {
 
     const sl = firstFiniteValue(
         trade.sl,
+        trade.current_sl,
         trade.initial_sl,
         trade.stop_loss,
         snapshot.sl,
@@ -169,15 +210,16 @@ function normalizeOverlayTrade(trade, index = 0) {
         snapshot.tp
     );
 
-    // Normalize trade timestamps.
     const openedAt = firstFiniteValue(
         trade.opened_at,
         trade.entry_time,
         trade.entry_candle_time,
         trade.entry_candle,
+        trade.decision_time,
         snapshot.opened_at,
         snapshot.entry_time,
         snapshot.entry_candle_time,
+        snapshot.decision_time,
         entryPoint.time,
         entryPoint.timestamp,
         entryPoint.candle_time,
@@ -193,44 +235,20 @@ function normalizeOverlayTrade(trade, index = 0) {
         snapshot.end_time
     );
 
-    // Normalize trade result.
-    const rawResult = String(
-        trade.result || ""
-    ).trim().toUpperCase();
-
-    const rawOutcome = String(
-        trade.actual_outcome || ""
-    ).trim().toUpperCase();
-
-    let result = null;
-
-    if (["WIN", "LOSS", "AMBIGUOUS"].includes(rawResult)) {
-        result = rawResult;
-    } else if (rawOutcome === "TP") {
-        result = "WIN";
-    } else if (rawOutcome === "SL") {
-        result = "LOSS";
-    } else if (rawOutcome === "AMBIGUOUS") {
-        result = "AMBIGUOUS";
-    }
+    const result = normalizeTradeResult(trade);
 
     return {
         ...trade,
-
         trade_id: trade.trade_id ?? trade.id ?? index + 1,
-
         direction,
         entry,
         sl,
         tp,
-
         opened_at: openedAt,
         closed_at: closedAt,
-
         result
     };
 }
-
 
 function escapeHtml(value) {
     return String(value ?? "").replace(/[&<>"']/g, character => {
@@ -366,43 +384,201 @@ export function setTradeDetailRequestHandler(handler) {
 // RESULTS AND STATISTICS
 // ============================================================================
 
-export function updateTradeStats(trades = []) {
+function normalizeDisplaySource(value) {
+    const source = String(value ?? "").trim().toLowerCase();
+
+    if (source === "manual") return "manual";
+    if (["ai", "testing", "test", "model"].includes(source)) return "ai";
+
+    return null;
+}
+
+
+function getActiveDisplaySource(data = {}) {
+    return (
+        normalizeDisplaySource(data.trade_display_source) ||
+        normalizeDisplaySource(state.tradeDisplay?.source) ||
+        normalizeDisplaySource(data.results_source) ||
+        "ai"
+    );
+}
+
+
+function getSourceResultSnapshot(data = {}, source = "ai") {
+    if (source === "manual") {
+        if (Object.prototype.hasOwnProperty.call(data, "manual_analysis_results")) {
+            return data.manual_analysis_results && typeof data.manual_analysis_results === "object"
+                ? data.manual_analysis_results
+                : {};
+        }
+
+        return state.tradeDisplay?.manualResults && typeof state.tradeDisplay.manualResults === "object"
+            ? state.tradeDisplay.manualResults
+            : {};
+    }
+
+    if (Object.prototype.hasOwnProperty.call(data, "testing_analysis_results")) {
+        return data.testing_analysis_results && typeof data.testing_analysis_results === "object"
+            ? data.testing_analysis_results
+            : {};
+    }
+
+    if (Object.prototype.hasOwnProperty.call(data, "ai_analysis_results")) {
+        return data.ai_analysis_results && typeof data.ai_analysis_results === "object"
+            ? data.ai_analysis_results
+            : {};
+    }
+
+    return state.tradeDisplay?.aiResults && typeof state.tradeDisplay.aiResults === "object"
+        ? state.tradeDisplay.aiResults
+        : {};
+}
+
+
+function normalizeModelFilename(value) {
+    return String(value ?? "")
+        .replace(/\\/g, "/")
+        .split("/")
+        .pop()
+        .trim()
+        .toLowerCase();
+}
+
+
+function resultSnapshotMatchesContext(summary, data = {}, source = "ai") {
+    if (!summary || typeof summary !== "object") {
+        return false;
+    }
+
+    const currentSymbol = String(data.symbol ?? "").trim().toUpperCase();
+    const summarySymbol = String(summary.symbol ?? summary.market ?? "").trim().toUpperCase();
+    if (currentSymbol && summarySymbol && currentSymbol !== summarySymbol) {
+        return false;
+    }
+
+    const currentTimeframe = String(data.timeframe ?? "").trim().toUpperCase();
+    const summaryTimeframe = String(summary.timeframe ?? "").trim().toUpperCase();
+    if (currentTimeframe && summaryTimeframe && currentTimeframe !== summaryTimeframe) {
+        return false;
+    }
+
+    if (source === "ai") {
+        const expectedModel = normalizeModelFilename(
+            data.selected_model_filename ??
+            data.active_model_filename ??
+            state.testing?.selectedModelFilename ??
+            state.tradeDisplay?.activeModelFilename
+        );
+        const resultModel = normalizeModelFilename(summary.model_filename);
+
+        if (expectedModel && resultModel !== expectedModel) {
+            return false;
+        }
+
+        const expectedRunId = String(
+            data.testing_run_id ?? state.testing?.runId ?? ""
+        ).trim();
+        const resultRunId = String(summary.run_id ?? "").trim();
+
+        if (expectedRunId && expectedRunId !== resultRunId) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+
+function sortTradesChronologically(trades) {
+    return trades
+        .map((trade, index) => ({ trade, index }))
+        .sort((left, right) => {
+            const leftTime = firstFiniteValue(
+                left.trade?.closed_at,
+                left.trade?.end_time,
+                left.trade?.opened_at,
+                left.trade?.entry_time
+            );
+            const rightTime = firstFiniteValue(
+                right.trade?.closed_at,
+                right.trade?.end_time,
+                right.trade?.opened_at,
+                right.trade?.entry_time
+            );
+
+            if (leftTime === null || rightTime === null || leftTime === rightTime) {
+                return left.index - right.index;
+            }
+
+            return leftTime - rightTime;
+        })
+        .map(item => item.trade);
+}
+
+
+export function updateTradeStats(trades = [], summary = {}) {
     const safeTrades = Array.isArray(trades) ? trades : [];
+    const orderedTrades = sortTradesChronologically(safeTrades);
 
-    const winning = safeTrades.filter(
-        trade => trade?.result === "WIN"
-    ).length;
-
-    const losing = safeTrades.filter(
-        trade => trade?.result === "LOSS"
-    ).length;
-
-    const total = winning + losing;
+    const computed = {
+        winning: 0,
+        losing: 0,
+        breakeven: 0,
+        ambiguous: 0,
+        open: 0
+    };
 
     let maxWinStreak = 0;
     let maxLossStreak = 0;
     let winStreak = 0;
     let lossStreak = 0;
 
-    for (const trade of safeTrades) {
-        if (trade?.result === "WIN") {
+    for (const rawTrade of orderedTrades) {
+        const result = normalizeTradeResult(rawTrade || {});
+
+        if (result === "WIN") {
+            computed.winning++;
             winStreak++;
             lossStreak = 0;
             maxWinStreak = Math.max(maxWinStreak, winStreak);
-        } else if (trade?.result === "LOSS") {
+        } else if (result === "LOSS") {
+            computed.losing++;
             lossStreak++;
             winStreak = 0;
             maxLossStreak = Math.max(maxLossStreak, lossStreak);
+        } else if (result === "BREAKEVEN") {
+            computed.breakeven++;
+            winStreak = 0;
+            lossStreak = 0;
+        } else if (result === "AMBIGUOUS") {
+            computed.ambiguous++;
+            winStreak = 0;
+            lossStreak = 0;
+        } else {
+            computed.open++;
         }
     }
 
-    const winningPercentage = total > 0
-        ? (winning / total) * 100
-        : 0;
+    const summaryNumber = (key, fallback) => {
+        const value = toFiniteNumber(summary?.[key]);
+        return value === null ? fallback : Math.max(0, value);
+    };
 
-    const losingPercentage = total > 0
-        ? (losing / total) * 100
-        : 0;
+    const winning = summaryNumber("winning_trades", computed.winning);
+    const losing = summaryNumber("losing_trades", computed.losing);
+    const breakeven = summaryNumber("breakeven_trades", computed.breakeven);
+    const total = winning + losing + breakeven;
+
+    const winningPercentageValue = toFiniteNumber(summary?.winning_percentage);
+    const losingPercentageValue = toFiniteNumber(summary?.losing_percentage);
+
+    const winningPercentage = winningPercentageValue === null
+        ? (total > 0 ? (winning / total) * 100 : 0)
+        : Math.max(0, Math.min(100, winningPercentageValue));
+
+    const losingPercentage = losingPercentageValue === null
+        ? (total > 0 ? (losing / total) * 100 : 0)
+        : Math.max(0, Math.min(100, losingPercentageValue));
 
     setText(elements.winningTrades, winning);
     setText(elements.losingTrades, losing);
@@ -414,6 +590,9 @@ export function updateTradeStats(trades = []) {
     return {
         winning,
         losing,
+        breakeven,
+        ambiguous: summaryNumber("ambiguous_trades", computed.ambiguous),
+        open: summaryNumber("open_trades", computed.open),
         total,
         maxWinStreak,
         maxLossStreak,
@@ -434,23 +613,8 @@ export function updateResultsContext(data = {}) {
 
     const symbol = String(data?.symbol || "").toUpperCase();
     const timeframe = String(data?.timeframe || "").toUpperCase();
-
-    // The selected chart source takes priority over backend results_source.
-    const displaySource = String(
-        state.tradeDisplay?.source || ""
-    ).toLowerCase();
-
-    let resultType = "TESTING";
-
-    if (displaySource === "manual") {
-        resultType = "MANUAL";
-    } else if (displaySource === "ai") {
-        resultType = "TESTING";
-    } else if (data?.results_source === "manual") {
-        resultType = "MANUAL";
-    } else if (data?.results_source === "testing") {
-        resultType = "TESTING";
-    }
+    const source = getActiveDisplaySource(data);
+    const resultType = source === "manual" ? "MANUAL" : "TESTING";
 
     elements.resultsContext.textContent =
         `${symbol}, ${timeframe}, ${resultType}`;
@@ -458,38 +622,73 @@ export function updateResultsContext(data = {}) {
 
 
 export function updateResultSummary(data = {}) {
-    const isManualResults = data?.results_source === "manual";
-    const manualResults = data?.manual_analysis_results || {};
+    const source = getActiveDisplaySource(data);
+    let resultSnapshot = getSourceResultSnapshot(data, source);
+    const resultSnapshotMatches = resultSnapshotMatchesContext(
+        resultSnapshot,
+        data,
+        source
+    );
 
-    const startingBalance = isManualResults
-        ? toFiniteNumber(manualResults.starting_balance, 100000)
-        : toFiniteNumber(data.starting_balance, 100000);
+    if (!resultSnapshotMatches) {
+        resultSnapshot = {};
+    }
 
-    const finalBalance = isManualResults
-        ? toFiniteNumber(manualResults.final_balance, startingBalance)
-        : toFiniteNumber(data.final_balance, 0);
+    const resultSource = String(data?.results_source ?? "").trim().toLowerCase();
+    const hasSelectedTopLevelFallback = resultSnapshotMatches && (
+        (source === "manual" && resultSource === "manual") ||
+        (source === "ai" && ["testing", "ai"].includes(resultSource))
+    );
 
-    const totalReturn = isManualResults
-        ? toFiniteNumber(manualResults.total_return, 0)
-        : toFiniteNumber(data.total_return, 0);
+    const startingBalance = toFiniteNumber(
+        resultSnapshot.starting_balance,
+        hasSelectedTopLevelFallback
+            ? toFiniteNumber(data.starting_balance, 100000)
+            : 100000
+    );
 
-    const blockedTrades = isManualResults
-        ? 0
-        : toFiniteNumber(data.blocked_trades, 0);
+    const finalBalance = toFiniteNumber(
+        resultSnapshot.final_balance,
+        hasSelectedTopLevelFallback
+            ? toFiniteNumber(data.final_balance, startingBalance)
+            : startingBalance
+    );
 
-    const resultTrades =
-        isManualResults && Array.isArray(manualResults.trades)
-            ? manualResults.trades
-            : (Array.isArray(data.trades) ? data.trades : []);
+    const totalReturnValue = toFiniteNumber(
+        resultSnapshot.total_return,
+        hasSelectedTopLevelFallback
+            ? toFiniteNumber(data.total_return, 0)
+            : null
+    );
+    const totalReturn = totalReturnValue === null
+        ? (startingBalance > 0
+            ? ((finalBalance - startingBalance) / startingBalance) * 100
+            : 0)
+        : totalReturnValue;
+
+    const blockedTrades = source === "manual"
+        ? toFiniteNumber(
+            resultSnapshot.blocked_trades,
+            hasSelectedTopLevelFallback ? toFiniteNumber(data.blocked_trades, 0) : 0
+        )
+        : 0;
+
+    let resultTrades = Array.isArray(resultSnapshot.trades)
+        ? resultSnapshot.trades
+        : [];
+
+    if (!Object.prototype.hasOwnProperty.call(resultSnapshot, "trades") && hasSelectedTopLevelFallback) {
+        resultTrades = Array.isArray(data.trades) ? data.trades : [];
+    }
 
     setText(
         elements.startingBalance,
-        `${startingBalance.toLocaleString("sk-SK")} €`
+        `${startingBalance.toLocaleString("sk-SK", { maximumFractionDigits: 2 })} €`
     );
 
     setText(
         elements.finalBalance,
-        `${finalBalance.toLocaleString("sk-SK")} €`
+        `${finalBalance.toLocaleString("sk-SK", { maximumFractionDigits: 2 })} €`
     );
 
     setText(
@@ -499,11 +698,10 @@ export function updateResultSummary(data = {}) {
 
     setText(elements.blockedTrades, blockedTrades);
 
-    updateTradeStats(resultTrades);
+    updateTradeStats(resultTrades, resultSnapshot);
 
     return resultTrades;
 }
-
 
 // ============================================================================
 // TRADE DETAIL PANEL
@@ -581,6 +779,46 @@ export function renderTradeDetailPanel() {
 
     const tradeNumber = trade.trade_id ?? state.results.selectedTradeId;
 
+    const modelFilename =
+        trade.model_filename ||
+        trade.setup_snapshot?.model_filename ||
+        trade.model_version_id ||
+        null;
+    const confidenceValue = toFiniteNumber(
+        trade.confidence ?? trade.setup_quality_probability
+    );
+    const confidenceText = confidenceValue === null
+        ? "-"
+        : `${(confidenceValue <= 1 ? confidenceValue * 100 : confidenceValue).toFixed(2)}%`;
+    const realizedR = toFiniteNumber(trade.realized_r);
+    const aiMetadataHtml = (modelFilename || confidenceValue !== null || trade.run_id)
+        ? `
+            <div class="trade-detail-section">
+                <div class="trade-detail-section-title">AI MODEL</div>
+                <div class="trade-detail-row">
+                    <span class="trade-detail-label">Model</span>
+                    <span class="trade-detail-value">${escapeHtml(modelFilename || "-")}</span>
+                </div>
+                <div class="trade-detail-row">
+                    <span class="trade-detail-label">Confidence</span>
+                    <span class="trade-detail-value">${escapeHtml(confidenceText)}</span>
+                </div>
+                <div class="trade-detail-row">
+                    <span class="trade-detail-label">Decision time</span>
+                    <span class="trade-detail-value">${formatTime(trade.decision_time ?? trade.predicted_at)}</span>
+                </div>
+                <div class="trade-detail-row">
+                    <span class="trade-detail-label">Realized R</span>
+                    <span class="trade-detail-value">${realizedR === null ? "-" : `${realizedR >= 0 ? "+" : ""}${realizedR.toFixed(3)}R`}</span>
+                </div>
+                <div class="trade-detail-row">
+                    <span class="trade-detail-label">Run ID</span>
+                    <span class="trade-detail-value">${escapeHtml(trade.run_id || "-")}</span>
+                </div>
+            </div>
+        `
+        : "";
+
     const protectedAtHtml = trade.protected
         ? `
             <div class="trade-detail-row">
@@ -654,6 +892,8 @@ export function renderTradeDetailPanel() {
                 <span class="trade-detail-value">1:${escapeHtml(trade.reward_r_multiple ?? 3)}</span>
             </div>
         </div>
+
+        ${aiMetadataHtml}
 
         <div class="trade-detail-section">
             <div class="trade-detail-section-title">33% PROTECTION</div>
@@ -906,13 +1146,15 @@ function addTrade(trade, index, currentTime) {
     box.className = `trade-box ${resultClass}`;
 
     const fallbackTradeId = index + 1;
-    const tradeId = toFiniteNumber(trade.trade_id, fallbackTradeId);
+    const rawTradeId = trade.trade_id ?? fallbackTradeId;
+    const numericTradeId = toFiniteNumber(rawTradeId);
+    const tradeId = numericTradeId === null ? rawTradeId : numericTradeId;
 
     box.dataset.tradeId = String(tradeId);
 
     if (
         state.results.selectedTradeId !== null &&
-        Number(state.results.selectedTradeId) === tradeId
+        String(state.results.selectedTradeId) === String(tradeId)
     ) {
         box.classList.add("selected");
     }
@@ -1051,7 +1293,8 @@ export function renderResultsOverlay(data = state.chart.lastData, {
             ) {
                 addTrade(trade, index, data.current_time);
             } else if (
-                trade.result === "AMBIGUOUS"
+                trade.result === "AMBIGUOUS" ||
+                trade.result === "BREAKEVEN"
             ) {
                 addTrade(trade, index, data.current_time);
             } else if (!trade.result) {
@@ -1072,12 +1315,12 @@ export function renderResultsOverlay(data = state.chart.lastData, {
             ) {
                 const alreadyExists = trades.some(trade =>
                     (
-                        Number(trade.trade_id) ===
-                        Number(activeTrade.trade_id)
+                        String(trade.trade_id) === String(activeTrade.trade_id)
                     ) ||
                     (
                         trade.opened_at === activeTrade.opened_at &&
-                        trade.entry === activeTrade.entry
+                        trade.entry === activeTrade.entry &&
+                        trade.direction === activeTrade.direction
                     )
                 );
 

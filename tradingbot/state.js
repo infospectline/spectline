@@ -1,4 +1,3 @@
-
 // ============================================================================
 // APP CONFIGURATION
 // ============================================================================
@@ -53,14 +52,51 @@ export const state = {
         pendingSessionId: null
     },
 
+    // The selected source controls both chart trades and RESULT BAR data.
     tradeDisplay: {
         source: "ai",
 
         manualTrades: [],
         aiTrades: [],
 
+        manualResults: null,
+        aiResults: null,
+
         activeModelFilename: null,
         dataSessionId: null
+    },
+
+    // Autonomous model selection and historical AI backtesting state.
+    testing: {
+        models: [],
+        modelsMarket: null,
+        modelsLoading: false,
+        modelsError: null,
+
+        selectedModelFilename: null,
+        market: null,
+        modelVersion: null,
+        runId: null,
+
+        analysisStatus: "idle",
+        analysisStarted: false,
+        analysisCompleted: false,
+        analysisPhase: "idle",
+
+        progress: 0,
+        currentIndex: 0,
+        totalCandles: 0,
+        processedCandles: 0,
+
+        message: "",
+        error: null,
+        startedAt: null,
+        completedAt: null,
+
+        results: null,
+        currentTrades: [],
+        predictionCount: 0,
+        lastPredictionTime: null
     },
 
     results: {

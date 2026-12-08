@@ -85,9 +85,13 @@ except ImportError:
 # MODULE CONFIGURATION
 # ============================================================================
 
-MODULE_SCHEMA_VERSION = 1
-MODEL_TARGET_SCHEMA = "TP_BEFORE_SL_BINARY"
-DATASET_TARGET_NAME = "TP_BEFORE_SL"
+MODULE_SCHEMA_VERSION = 2
+MODEL_FORMAT_VERSION = 5
+MODEL_TARGET_SCHEMA = "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1"
+DATASET_TARGET_NAME = MODEL_TARGET_SCHEMA
+ACTION_CLASSES = ("WAIT", "BUY", "SELL")
+ACTION_TO_INDEX = {name: index for index, name in enumerate(ACTION_CLASSES)}
+PRICE_TARGET_FIELDS = ("entry", "stop_loss", "take_profit")
 FINETUNE_RUN_ARTIFACT_TYPE = "training_run"
 DEFAULT_EPOCHS = 20
 DEFAULT_BATCH_SIZE = 32
@@ -100,6 +104,10 @@ DEFAULT_REPLAY_SAMPLES_PER_CLASS = 256
 DEFAULT_HEAD_ONLY_EPOCHS = 2
 DEFAULT_VALIDATION_LOSS_TOLERANCE = 0.01
 DEFAULT_MAX_GRADIENT_NORM = 0.5
+DEFAULT_ACTION_LOSS_WEIGHT = 1.0
+DEFAULT_PRICE_LOSS_WEIGHT = 1.0
+DEFAULT_OUTCOME_LOSS_WEIGHT = 0.15
+DEFAULT_CONFIDENCE_THRESHOLD = 0.50
 DEFAULT_SEED = 42
 
 
@@ -142,6 +150,9 @@ class FinetuneConfig:
     head_only_epochs: int = DEFAULT_HEAD_ONLY_EPOCHS
     validation_loss_tolerance: float = DEFAULT_VALIDATION_LOSS_TOLERANCE
     max_gradient_norm: float = DEFAULT_MAX_GRADIENT_NORM
+    action_loss_weight: float = DEFAULT_ACTION_LOSS_WEIGHT
+    price_loss_weight: float = DEFAULT_PRICE_LOSS_WEIGHT
+    outcome_loss_weight: float = DEFAULT_OUTCOME_LOSS_WEIGHT
     seed: int = DEFAULT_SEED
 
     def __post_init__(self) -> None:
@@ -171,6 +182,9 @@ class FinetuneConfig:
             "min_delta",
             "validation_loss_tolerance",
             "max_gradient_norm",
+            "action_loss_weight",
+            "price_loss_weight",
+            "outcome_loss_weight",
         )
         for field_name in numeric_fields:
             value = getattr(self, field_name)
@@ -193,6 +207,10 @@ class FinetuneConfig:
             raise FinetuneValidationError("validation_loss_tolerance cannot be negative.")
         if self.max_gradient_norm <= 0.0:
             raise FinetuneValidationError("max_gradient_norm must be positive.")
+        if any(value < 0.0 for value in (self.action_loss_weight, self.price_loss_weight, self.outcome_loss_weight)):
+            raise FinetuneValidationError("Multi-output loss weights cannot be negative.")
+        if not any(value > 0.0 for value in (self.action_loss_weight, self.price_loss_weight, self.outcome_loss_weight)):
+            raise FinetuneValidationError("At least one multi-output loss weight must be positive.")
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -383,30 +401,76 @@ def _dataset_identity(dataset: Mapping[str, Any]) -> Dict[str, str]:
 
 
 def _normalise_dataset(dataset: Mapping[str, Any], *, label: str) -> Dict[str, Any]:
+    """Validate and normalize one autonomous multi-output dataset."""
     if not isinstance(dataset, Mapping):
         raise FinetuneValidationError(f"{label} dataset must be a mapping.")
+
+    raw_target = str(dataset.get("target", "")).strip().upper()
+    declared_schema = str(dataset.get("model_target_schema", "")).strip().upper()
+    if raw_target != DATASET_TARGET_NAME or declared_schema != MODEL_TARGET_SCHEMA:
+        raise FinetuneValidationError(
+            f"{label} dataset must use the autonomous {MODEL_TARGET_SCHEMA} schema. "
+            "Legacy TP_BEFORE_SL binary datasets cannot be used for autonomous fine-tuning."
+        )
+
     normalizer = getattr(model_engine, "_normalize_training_dataset", None)
     if not callable(normalizer):
         raise FinetuneDependencyError("engine.model._normalize_training_dataset is unavailable.")
-    normalized = normalizer(dataset)
+    try:
+        normalized = normalizer(dataset)
+    except Exception as error:
+        raise FinetuneValidationError(f"{label} dataset failed autonomous schema validation: {error}") from error
     if not isinstance(normalized, Mapping):
         raise FinetuneValidationError(f"{label} dataset normalization returned an invalid object.")
-    if dataset.get("target") != DATASET_TARGET_NAME:
-        raise FinetuneValidationError(f"{label} dataset does not use the TP_BEFORE_SL target.")
-    declared_schema = str(dataset.get("model_target_schema", MODEL_TARGET_SCHEMA)).strip().upper()
-    if declared_schema not in {MODEL_TARGET_SCHEMA, "TP_BEFORE_SL"}:
-        raise FinetuneValidationError(f"{label} dataset target schema is incompatible.")
-    validation_indices = np.asarray(normalized.get("validation_indices", []), dtype=np.int64)
-    if validation_indices.size == 0:
-        raise FinetuneValidationError(f"{label} dataset requires a non-empty validation split.")
-    features = np.asarray(normalized["features"], dtype=np.float32)
-    targets = np.asarray(normalized["targets"], dtype=np.int64)
-    if features.ndim != 2 or features.shape[0] != targets.shape[0]:
-        raise FinetuneValidationError(f"{label} dataset feature and target shapes are inconsistent.")
-    if not np.all(np.isfinite(features)) or not np.all(np.isin(targets, (0, 1))):
-        raise FinetuneValidationError(f"{label} dataset contains invalid numeric data or targets.")
-    return dict(normalized)
 
+    required = (
+        "features", "action_targets", "price_targets", "price_target_masks",
+        "sample_weights", "outcome_targets", "outcome_mask", "train_indices",
+        "validation_indices", "test_indices", "feature_names", "sample_metadata",
+        "label_metadata",
+    )
+    missing = [key for key in required if key not in normalized]
+    if missing:
+        raise FinetuneValidationError(f"{label} dataset is missing normalized fields: {', '.join(missing)}")
+
+    features = np.asarray(normalized["features"], dtype=np.float32)
+    actions = np.asarray(normalized["action_targets"], dtype=np.int64).reshape(-1)
+    prices = np.asarray(normalized["price_targets"], dtype=np.float32)
+    price_masks = np.asarray(normalized["price_target_masks"], dtype=bool)
+    weights = np.asarray(normalized["sample_weights"], dtype=np.float32).reshape(-1)
+    outcomes = np.asarray(normalized["outcome_targets"], dtype=np.int64).reshape(-1)
+    outcome_mask = np.asarray(normalized["outcome_mask"], dtype=bool).reshape(-1)
+
+    sample_count = int(features.shape[0]) if features.ndim == 2 else -1
+    if sample_count <= 0:
+        raise FinetuneValidationError(f"{label} dataset must contain a non-empty feature matrix.")
+    if actions.shape != (sample_count,) or not np.all(np.isin(actions, (0, 1, 2))):
+        raise FinetuneValidationError(f"{label} dataset action targets must use WAIT=0, BUY=1 or SELL=2.")
+    if prices.shape != (sample_count, 3) or price_masks.shape != (sample_count, 3):
+        raise FinetuneValidationError(f"{label} dataset price targets and masks must have shape (samples, 3).")
+    if weights.shape != (sample_count,) or not np.all(np.isfinite(weights)) or np.any(weights <= 0.0):
+        raise FinetuneValidationError(f"{label} dataset sample weights must be finite and positive.")
+    if outcomes.shape != (sample_count,) or outcome_mask.shape != (sample_count,):
+        raise FinetuneValidationError(f"{label} dataset outcome targets do not align with sample rows.")
+    if not np.all(np.isfinite(features)) or not np.all(np.isfinite(prices)):
+        raise FinetuneValidationError(f"{label} dataset contains non-finite numeric values.")
+
+    train_indices = np.asarray(normalized["train_indices"], dtype=np.int64)
+    validation_indices = np.asarray(normalized["validation_indices"], dtype=np.int64)
+    if train_indices.size == 0:
+        raise FinetuneValidationError(f"{label} dataset requires a non-empty chronological training split.")
+    if validation_indices.size == 0:
+        raise FinetuneValidationError(f"{label} dataset requires a non-empty chronological validation split.")
+
+    result = dict(normalized)
+    result["features"] = features
+    result["action_targets"] = actions
+    result["price_targets"] = prices
+    result["price_target_masks"] = price_masks
+    result["sample_weights"] = weights
+    result["outcome_targets"] = outcomes
+    result["outcome_mask"] = outcome_mask
+    return result
 
 def _sample_times(dataset: Mapping[str, Any], indices: Sequence[int]) -> List[int]:
     rows = dataset.get("sample_metadata", [])
@@ -420,28 +484,47 @@ def _sample_times(dataset: Mapping[str, Any], indices: Sequence[int]) -> List[in
 
 
 def _outcome_known_times(dataset: Mapping[str, Any], indices: Sequence[int]) -> List[int]:
-    rows = dataset.get("label_metadata", [])
+    """Return the time at which every selected training label became available."""
+    sample_rows = dataset.get("sample_metadata", [])
+    label_rows = dataset.get("label_metadata", [])
     result: List[int] = []
     for index in indices:
         try:
-            result.append(_parse_time(rows[int(index)]["outcome_known_at"], "outcome_known_at"))
+            sample = sample_rows[int(index)]
+            label = label_rows[int(index)]
+            value = None
+            if isinstance(sample, Mapping):
+                value = sample.get("label_available_at") or sample.get("outcome_known_at")
+            if value is None and isinstance(label, Mapping):
+                value = label.get("label_available_at") or label.get("outcome_known_at")
+            if value is None:
+                raise KeyError("label_available_at")
+            result.append(_parse_time(value, "label_available_at"))
         except (IndexError, KeyError, TypeError) as error:
-            raise FinetuneValidationError("Dataset label metadata is missing outcome_known_at values.") from error
+            raise FinetuneValidationError(
+                "Dataset metadata is missing label availability timestamps."
+            ) from error
     return result
 
 
 def _trade_keys(dataset: Mapping[str, Any], indices: Sequence[int]) -> set[str]:
-    rows = dataset.get("sample_metadata", [])
+    """Collect stable trade and setup identifiers across sample and label metadata."""
+    sample_rows = dataset.get("sample_metadata", [])
+    label_rows = dataset.get("label_metadata", [])
     keys: set[str] = set()
     for index in indices:
-        row = rows[int(index)]
-        if not isinstance(row, Mapping):
-            raise FinetuneValidationError("Dataset sample metadata contains an invalid row.")
-        value = row.get("trade_id") or row.get("setup_id")
-        if value is not None and str(value).strip():
-            keys.add(str(value).strip())
+        for rows in (sample_rows, label_rows):
+            try:
+                row = rows[int(index)]
+            except (IndexError, TypeError):
+                continue
+            if not isinstance(row, Mapping):
+                continue
+            for field_name in ("trade_id", "setup_id"):
+                value = row.get(field_name)
+                if value is not None and str(value).strip():
+                    keys.add(f"{field_name}:{str(value).strip()}")
     return keys
-
 
 def _validate_dataset_identity(dataset: Mapping[str, Any], identity: Mapping[str, str], label: str) -> None:
     if _dataset_identity(dataset) != dict(identity):
@@ -454,10 +537,14 @@ def _validate_feature_contract(
     scaler: Any,
     model: Any,
 ) -> Dict[str, Any]:
+    """Verify feature order, scaler provenance and autonomous model heads."""
     parent_names = tuple(str(item) for item in parent_dataset.get("feature_names", ()))
     new_names = tuple(str(item) for item in new_dataset.get("feature_names", ()))
     if not parent_names or parent_names != new_names:
-        raise FinetuneValidationError("Fine-tuning requires exactly the same ordered feature names as the parent model.")
+        raise FinetuneValidationError(
+            "Fine-tuning requires exactly the same ordered feature names as the parent model."
+        )
+
     parent_hash = _extract_feature_hash(parent_dataset)
     new_hash = _extract_feature_hash(new_dataset)
     scaler_hash = getattr(scaler, "feature_schema_hash", None)
@@ -465,21 +552,52 @@ def _validate_feature_contract(
         raise FinetuneValidationError("Parent and incremental dataset feature schema hashes must match.")
     if scaler_hash and str(scaler_hash) != new_hash:
         raise FinetuneValidationError("Parent scaler feature schema does not match the incremental dataset.")
+
     scaler_names = tuple(str(item) for item in getattr(scaler, "feature_names", ()) or ())
-    if scaler_names and scaler_names != new_names:
+    if scaler_names != new_names:
         raise FinetuneValidationError("Parent scaler feature order does not match the incremental dataset.")
     feature_count = int(np.asarray(new_dataset["features"]).shape[1])
-    if int(getattr(model, "input_size", -1)) != feature_count:
-        raise FinetuneValidationError("Incremental dataset feature count does not match the parent model input size.")
     scaler_count = int(getattr(scaler, "feature_count", np.asarray(getattr(scaler, "mean", [])).size))
     if scaler_count != feature_count:
         raise FinetuneValidationError("Parent scaler width does not match the incremental dataset.")
     if str(getattr(scaler, "fit_scope", "")).upper() != "TRAIN_SPLIT_ONLY":
         raise FinetuneValidationError("Parent scaler was not fitted exclusively on its original training split.")
+
+    if str(getattr(model, "model_target_schema", "")).upper() != MODEL_TARGET_SCHEMA:
+        raise FinetuneValidationError(
+            "Parent checkpoint is not an autonomous multi-output model. "
+            "Legacy binary TP_BEFORE_SL models cannot be fine-tuned with this file."
+        )
+    if int(getattr(model, "architecture_version", -1)) != MODEL_FORMAT_VERSION:
+        raise FinetuneValidationError("Parent model architecture version is incompatible with autonomous fine-tuning.")
+    if int(getattr(model, "input_size", -1)) != feature_count:
+        raise FinetuneValidationError("Incremental dataset feature count does not match the parent model input size.")
+
+    expected_heads = {"action_head": 3, "price_head": 3, "outcome_head": 1}
+    for head_name, expected_width in expected_heads.items():
+        head = getattr(model, head_name, None)
+        if not isinstance(head, nn.Module) or int(getattr(head, "out_features", -1)) != expected_width:
+            raise FinetuneValidationError(
+                f"Parent model is missing the compatible {head_name} multi-output head."
+            )
+    if not isinstance(getattr(model, "backbone", None), nn.Module):
+        raise FinetuneValidationError("Parent model does not expose the expected backbone module.")
+
+    parent_schema = parent_dataset.get("feature_schema", {})
+    new_schema = new_dataset.get("feature_schema", {})
+    if isinstance(parent_schema, Mapping) and isinstance(new_schema, Mapping):
+        for key in ("version", "kind", "timeframe_order"):
+            if key in parent_schema and key in new_schema and parent_schema.get(key) != new_schema.get(key):
+                raise FinetuneValidationError(f"Feature schema metadata differs for '{key}'.")
+
     return {
         "feature_count": feature_count,
         "feature_schema_hash": new_hash,
         "feature_names": list(new_names),
+        "model_format_version": MODEL_FORMAT_VERSION,
+        "model_target_schema": MODEL_TARGET_SCHEMA,
+        "action_classes": list(ACTION_CLASSES),
+        "price_target_fields": list(PRICE_TARGET_FIELDS),
     }
 
 
@@ -489,46 +607,66 @@ def _validate_incremental_chronology(
     parent_normalized: Mapping[str, Any],
     new_normalized: Mapping[str, Any],
 ) -> Dict[str, Any]:
+    """Require incremental decisions and their labels to follow parent training data."""
     parent_train = np.asarray(parent_normalized["train_indices"], dtype=np.int64)
     new_train = np.asarray(new_normalized["train_indices"], dtype=np.int64)
+    new_validation = np.asarray(new_normalized["validation_indices"], dtype=np.int64)
+    if parent_train.size == 0 or new_train.size == 0 or new_validation.size == 0:
+        raise FinetuneValidationError("Parent and incremental datasets require training and validation rows.")
+
     parent_decisions = _sample_times(parent_dataset, parent_train)
     new_decisions = _sample_times(new_dataset, new_train)
     parent_known = _outcome_known_times(parent_dataset, parent_train)
     new_known = _outcome_known_times(new_dataset, new_train)
+    validation_decisions = _sample_times(new_dataset, new_validation)
+
     parent_latest_decision = max(parent_decisions)
     new_earliest_decision = min(new_decisions)
     parent_latest_known = max(parent_known)
+    new_latest_known = max(new_known)
+    new_validation_start = min(validation_decisions)
+
     if new_earliest_decision <= parent_latest_decision:
         raise FinetuneValidationError(
             "Incremental training decisions must start strictly after the parent model's training decisions."
         )
     if parent_latest_known >= new_earliest_decision:
         raise FinetuneValidationError(
-            "All parent training outcomes must be known before the first incremental decision."
+            "All parent training labels must be available before the first incremental decision."
         )
+    if new_latest_known >= new_validation_start:
+        raise FinetuneValidationError(
+            "Incremental training labels must be available before the validation period starts."
+        )
+
     overlap = _trade_keys(parent_dataset, parent_train).intersection(_trade_keys(new_dataset, new_train))
     if overlap:
-        raise FinetuneValidationError("Incremental training data contains trades already used by the parent model.")
-    if max(new_known) >= min(_sample_times(new_dataset, new_normalized["validation_indices"])):
-        raise FinetuneValidationError("Incremental training outcomes must be known before its validation period starts.")
+        raise FinetuneValidationError(
+            "Incremental training data contains trades or setups already used by the parent model."
+        )
+
     return {
         "parent_training_decision_range": {
             "start": min(parent_decisions),
             "end": parent_latest_decision,
         },
-        "parent_training_outcome_known_at_max": parent_latest_known,
+        "parent_training_label_available_at_max": parent_latest_known,
         "incremental_training_decision_range": {
             "start": new_earliest_decision,
             "end": max(new_decisions),
         },
-        "incremental_training_outcome_known_at_max": max(new_known),
+        "incremental_training_label_available_at_max": new_latest_known,
+        "incremental_validation_decision_range": {
+            "start": new_validation_start,
+            "end": max(validation_decisions),
+        },
         "new_training_sample_count": int(len(new_train)),
-        "new_validation_sample_count": int(len(new_normalized["validation_indices"])),
+        "new_validation_sample_count": int(len(new_validation)),
     }
 
 
 # ============================================================================
-# REPLAY SELECTION AND MODEL HELPERS
+# REPLAY SELECTION AND MULTI-OUTPUT MODEL HELPERS
 # ============================================================================
 
 def _select_replay_indices(
@@ -537,48 +675,30 @@ def _select_replay_indices(
     samples_per_class: int,
     seed: int,
 ) -> np.ndarray:
+    """Select a reproducible replay sample across WAIT, BUY and SELL classes."""
     if samples_per_class <= 0:
         return np.empty(0, dtype=np.int64)
+    values = np.asarray(targets, dtype=np.int64).reshape(-1)
+    indices = np.asarray(train_indices, dtype=np.int64).reshape(-1)
+    if indices.size == 0:
+        return np.empty(0, dtype=np.int64)
+    if np.any(indices < 0) or np.any(indices >= values.size):
+        raise FinetuneValidationError("Replay indices contain an out-of-range row.")
+
+    generator = np.random.default_rng(int(seed))
     selected: List[int] = []
-    for class_value in (0, 1):
-        candidates = train_indices[targets[train_indices] == class_value]
+    for class_value in (0, 1, 2):
+        candidates = indices[values[indices] == class_value]
         if candidates.size == 0:
             continue
         if candidates.size <= samples_per_class:
             chosen = candidates
         else:
-            positions = np.linspace(0, candidates.size - 1, num=samples_per_class, dtype=np.int64)
-            chosen = candidates[np.unique(positions)]
+            chosen = np.sort(
+                generator.choice(candidates, size=int(samples_per_class), replace=False)
+            )
         selected.extend(int(item) for item in chosen)
     return np.asarray(sorted(set(selected)), dtype=np.int64)
-
-
-def _predict_logits(model: Any, features: np.ndarray) -> np.ndarray:
-    model.eval()
-    with torch.no_grad():
-        tensor = torch.from_numpy(np.asarray(features, dtype=np.float32))
-        outputs = model(tensor)
-        if isinstance(outputs, Mapping):
-            logits = outputs.get("tp_before_sl_logit", outputs.get("logits"))
-        else:
-            logits = outputs
-        if not isinstance(logits, torch.Tensor):
-            raise FinetuneValidationError("Model forward pass did not return TP-before-SL logits.")
-        result = logits.detach().cpu().numpy().reshape(-1).astype(np.float64)
-    if not np.all(np.isfinite(result)):
-        raise FinetuneValidationError("Model produced non-finite logits during fine-tuning.")
-    return result
-
-
-def _log_loss_from_logits(logits: np.ndarray, targets: np.ndarray) -> float:
-    selected = np.asarray(logits, dtype=np.float64).reshape(-1)
-    actual = np.asarray(targets, dtype=np.float64).reshape(-1)
-    if selected.size == 0 or selected.size != actual.size:
-        raise FinetuneValidationError("Log-loss inputs must be non-empty and have equal lengths.")
-    if not np.all(np.isfinite(selected)) or not np.all(np.isin(actual, (0.0, 1.0))):
-        raise FinetuneValidationError("Log-loss inputs contain invalid values.")
-    clipped_logits = np.clip(selected, -60.0, 60.0)
-    return float(np.mean(np.logaddexp(0.0, clipped_logits) - actual * clipped_logits))
 
 
 def _set_backbone_trainable(model: Any, trainable: bool) -> None:
@@ -587,6 +707,154 @@ def _set_backbone_trainable(model: Any, trainable: bool) -> None:
         raise FinetuneValidationError("Parent model does not expose the expected backbone module.")
     for parameter in backbone.parameters():
         parameter.requires_grad_(bool(trainable))
+
+
+def _target_mapping_from_batch(batch: Sequence[torch.Tensor]) -> Dict[str, torch.Tensor]:
+    features, actions, prices, masks, weights, outcomes, outcome_mask = batch
+    return {
+        "action_targets": actions,
+        "price_targets": prices,
+        "price_target_masks": masks,
+        "sample_weights": weights,
+        "outcome_targets": outcomes,
+        "outcome_mask": outcome_mask,
+    }
+
+
+def _evaluate_multi_output(
+    model: Any,
+    features: np.ndarray,
+    normalized: Mapping[str, Any],
+    indices: np.ndarray,
+    config: FinetuneConfig,
+) -> Dict[str, Any]:
+    """Evaluate action, price and outcome heads on one fixed split."""
+    selected = np.asarray(indices, dtype=np.int64).reshape(-1)
+    if selected.size == 0:
+        raise FinetuneValidationError("Fine-tuning requires a non-empty validation split.")
+
+    actions = np.asarray(normalized["action_targets"], dtype=np.int64)[selected]
+    prices = np.asarray(normalized["price_targets"], dtype=np.float32)[selected]
+    masks = np.asarray(normalized["price_target_masks"], dtype=bool)[selected]
+    weights = np.asarray(normalized["sample_weights"], dtype=np.float32)[selected]
+    outcomes = np.asarray(normalized["outcome_targets"], dtype=np.int64)[selected]
+    outcome_mask = np.asarray(normalized["outcome_mask"], dtype=bool)[selected]
+    feature_matrix = np.asarray(features, dtype=np.float32)
+    total_rows = int(np.asarray(normalized["action_targets"]).shape[0])
+    if feature_matrix.ndim != 2:
+        raise FinetuneValidationError("Validation features must be a two-dimensional matrix.")
+    if feature_matrix.shape[0] == total_rows:
+        matrix = feature_matrix[selected]
+    elif feature_matrix.shape[0] == selected.size:
+        matrix = feature_matrix
+    else:
+        raise FinetuneValidationError("Validation feature rows do not align with the selected dataset split.")
+
+    model.eval()
+    losses: List[float] = []
+    action_truth: List[np.ndarray] = []
+    action_prediction: List[np.ndarray] = []
+    confidence_values: List[np.ndarray] = []
+    price_errors: List[np.ndarray] = []
+    outcome_truth: List[np.ndarray] = []
+    outcome_prediction: List[np.ndarray] = []
+
+    batch_size = max(1, min(1024, int(config.batch_size) * 4))
+    with torch.no_grad():
+        for offset in range(0, len(selected), batch_size):
+            end = min(len(selected), offset + batch_size)
+            batch_x = torch.from_numpy(matrix[offset:end].astype(np.float32, copy=False))
+            batch_actions = torch.from_numpy(actions[offset:end].astype(np.int64, copy=False))
+            batch_prices = torch.from_numpy(prices[offset:end].astype(np.float32, copy=False))
+            batch_masks = torch.from_numpy(masks[offset:end].astype(np.bool_, copy=False))
+            batch_weights = torch.from_numpy(weights[offset:end].astype(np.float32, copy=False))
+            batch_outcomes = torch.from_numpy(outcomes[offset:end].astype(np.float32, copy=False))
+            batch_outcome_mask = torch.from_numpy(outcome_mask[offset:end].astype(np.bool_, copy=False))
+            target_map = {
+                "action_targets": batch_actions,
+                "price_targets": batch_prices,
+                "price_target_masks": batch_masks,
+                "sample_weights": batch_weights,
+                "outcome_targets": batch_outcomes,
+                "outcome_mask": batch_outcome_mask,
+            }
+            output = model(batch_x)
+            loss, _ = model_engine.compute_loss(
+                output,
+                target_map,
+                action_loss_weight=config.action_loss_weight,
+                price_loss_weight=config.price_loss_weight,
+                outcome_loss_weight=config.outcome_loss_weight,
+            )
+            if not torch.isfinite(loss):
+                raise FinetuneIntegrityError("Model produced a non-finite validation loss.")
+            losses.append(float(loss.detach().cpu().item()) * int(end - offset))
+
+            probabilities = output.get("action_probabilities")
+            if not isinstance(probabilities, torch.Tensor):
+                raise FinetuneValidationError("Autonomous model did not return action probabilities.")
+            action_truth.append(batch_actions.cpu().numpy())
+            action_prediction.append(torch.argmax(probabilities, dim=1).cpu().numpy())
+            confidence_values.append(torch.max(probabilities, dim=1).values.cpu().numpy())
+
+            converter = getattr(model_engine, "_targets_to_price_parameters", None)
+            if callable(converter):
+                parameter_targets = converter(batch_actions, batch_prices)
+            else:
+                raise FinetuneDependencyError("engine.model._targets_to_price_parameters is unavailable.")
+            parameter_masks = torch.stack(
+                (
+                    batch_masks[:, 0],
+                    batch_masks[:, 0] & batch_masks[:, 1],
+                    batch_masks[:, 0] & batch_masks[:, 2],
+                ),
+                dim=1,
+            )
+            parameter_prediction = output.get("price_parameters")
+            if not isinstance(parameter_prediction, torch.Tensor) or parameter_prediction.shape != parameter_targets.shape:
+                raise FinetuneValidationError("Autonomous model price head returned an incompatible shape.")
+            if parameter_masks.any():
+                price_errors.append(
+                    torch.abs(parameter_prediction - parameter_targets)[parameter_masks].cpu().numpy()
+                )
+
+            outcome_probabilities = output.get("outcome_probability")
+            if not isinstance(outcome_probabilities, torch.Tensor):
+                raise FinetuneValidationError("Autonomous model did not return outcome probabilities.")
+            if batch_outcome_mask.any():
+                outcome_truth.append(batch_outcomes[batch_outcome_mask].cpu().numpy().astype(np.int64))
+                outcome_prediction.append(
+                    (outcome_probabilities.reshape(-1)[batch_outcome_mask] >= 0.5)
+                    .long().cpu().numpy().astype(np.int64)
+                )
+
+    truth = np.concatenate(action_truth)
+    predicted = np.concatenate(action_prediction)
+    confidences = np.concatenate(confidence_values)
+    errors = np.concatenate(price_errors) if price_errors else np.empty(0, dtype=np.float64)
+    known_outcomes = np.concatenate(outcome_truth) if outcome_truth else np.empty(0, dtype=np.int64)
+    predicted_outcomes = np.concatenate(outcome_prediction) if outcome_prediction else np.empty(0, dtype=np.int64)
+
+    recalls = []
+    action_counts: Dict[str, int] = {}
+    for action_name, class_index in ACTION_TO_INDEX.items():
+        class_mask = truth == class_index
+        action_counts[action_name] = int(np.sum(class_mask))
+        if np.any(class_mask):
+            recalls.append(float(np.mean(predicted[class_mask] == class_index)))
+
+    row_count = int(len(selected))
+    return {
+        "sample_count": row_count,
+        "loss": float(sum(losses) / max(1, row_count)),
+        "action_accuracy": float(np.mean(truth == predicted)),
+        "macro_recall": float(np.mean(recalls)) if recalls else None,
+        "action_counts": action_counts,
+        "mean_confidence": float(np.mean(confidences)),
+        "price_mae_atr": float(np.mean(errors)) if errors.size else None,
+        "outcome_accuracy": float(np.mean(known_outcomes == predicted_outcomes)) if known_outcomes.size else None,
+        "outcome_sample_count": int(known_outcomes.size),
+    }
 
 
 def _train_candidate(
@@ -598,73 +866,110 @@ def _train_candidate(
     parent_normalized: Mapping[str, Any],
     config: FinetuneConfig,
 ) -> Tuple[Any, Dict[str, Any]]:
+    """Fine-tune a copied multi-head model while preserving the approved parent."""
     new_features = np.asarray(new_normalized["features"], dtype=np.float32)
-    new_targets = np.asarray(new_normalized["targets"], dtype=np.int64)
     new_train_indices = np.asarray(new_normalized["train_indices"], dtype=np.int64)
     validation_indices = np.asarray(new_normalized["validation_indices"], dtype=np.int64)
+    if new_train_indices.size == 0 or validation_indices.size == 0:
+        raise FinetuneValidationError("Incremental dataset requires non-empty training and validation splits.")
 
     parent_features = np.asarray(parent_normalized["features"], dtype=np.float32)
-    parent_targets = np.asarray(parent_normalized["targets"], dtype=np.int64)
+    parent_actions = np.asarray(parent_normalized["action_targets"], dtype=np.int64)
     replay_indices = _select_replay_indices(
-        parent_targets,
+        parent_actions,
         np.asarray(parent_normalized["train_indices"], dtype=np.int64),
         config.replay_samples_per_class,
         config.seed,
     )
 
     feature_names = tuple(str(item) for item in new_dataset.get("feature_names", ()))
-    scaled_new_train = scaling_engine.apply_scaler(
+    feature_schema = new_dataset.get("feature_schema")
+    scaled_new = scaling_engine.apply_scaler(
         new_features[new_train_indices],
         scaler,
         feature_names=feature_names,
+        feature_schema=feature_schema if isinstance(feature_schema, Mapping) else None,
     )
+
+    train_parts = {
+        "features": [scaled_new],
+        "actions": [np.asarray(new_normalized["action_targets"], dtype=np.int64)[new_train_indices]],
+        "prices": [np.asarray(new_normalized["price_targets"], dtype=np.float32)[new_train_indices]],
+        "masks": [np.asarray(new_normalized["price_target_masks"], dtype=bool)[new_train_indices]],
+        "weights": [np.asarray(new_normalized["sample_weights"], dtype=np.float32)[new_train_indices]],
+        "outcomes": [np.asarray(new_normalized["outcome_targets"], dtype=np.float32)[new_train_indices]],
+        "outcome_mask": [np.asarray(new_normalized["outcome_mask"], dtype=bool)[new_train_indices]],
+    }
+
     if replay_indices.size:
         scaled_replay = scaling_engine.apply_scaler(
             parent_features[replay_indices],
             scaler,
             feature_names=feature_names,
+            feature_schema=feature_schema if isinstance(feature_schema, Mapping) else None,
         )
-        train_x = np.concatenate((scaled_new_train, scaled_replay), axis=0)
-        train_y = np.concatenate((new_targets[new_train_indices], parent_targets[replay_indices]), axis=0)
-    else:
-        train_x = scaled_new_train
-        train_y = new_targets[new_train_indices].copy()
+        train_parts["features"].append(scaled_replay)
+        train_parts["actions"].append(parent_actions[replay_indices])
+        train_parts["prices"].append(np.asarray(parent_normalized["price_targets"], dtype=np.float32)[replay_indices])
+        train_parts["masks"].append(np.asarray(parent_normalized["price_target_masks"], dtype=bool)[replay_indices])
+        train_parts["weights"].append(np.asarray(parent_normalized["sample_weights"], dtype=np.float32)[replay_indices])
+        train_parts["outcomes"].append(np.asarray(parent_normalized["outcome_targets"], dtype=np.float32)[replay_indices])
+        train_parts["outcome_mask"].append(np.asarray(parent_normalized["outcome_mask"], dtype=bool)[replay_indices])
 
-    scaled_validation = scaling_engine.apply_scaler(
+    train_x = np.concatenate(train_parts["features"], axis=0).astype(np.float32, copy=False)
+    train_actions = np.concatenate(train_parts["actions"], axis=0).astype(np.int64, copy=False)
+    train_prices = np.concatenate(train_parts["prices"], axis=0).astype(np.float32, copy=False)
+    train_masks = np.concatenate(train_parts["masks"], axis=0).astype(np.bool_, copy=False)
+    train_weights = np.concatenate(train_parts["weights"], axis=0).astype(np.float32, copy=False)
+    train_outcomes = np.concatenate(train_parts["outcomes"], axis=0).astype(np.float32, copy=False)
+    train_outcome_mask = np.concatenate(train_parts["outcome_mask"], axis=0).astype(np.bool_, copy=False)
+
+    scaled_new_validation = scaling_engine.apply_scaler(
         new_features[validation_indices],
         scaler,
         feature_names=feature_names,
+        feature_schema=feature_schema if isinstance(feature_schema, Mapping) else None,
     )
-    validation_y = new_targets[validation_indices].astype(np.int64, copy=False)
-    parent_model.eval()
-    baseline_logits = _predict_logits(parent_model, scaled_validation)
-    baseline_validation_loss = _log_loss_from_logits(baseline_logits, validation_y)
+    baseline_metrics = _evaluate_multi_output(
+        parent_model,
+        scaled_new_validation,
+        new_normalized,
+        validation_indices,
+        config,
+    )
 
+    parent_model = parent_model.cpu()
     candidate = copy.deepcopy(parent_model).cpu()
-    candidate.train()
-    _set_backbone_trainable(candidate, config.head_only_epochs == 0)
-    head = getattr(candidate, "tp_before_sl_head", None)
     backbone = getattr(candidate, "backbone", None)
-    if not isinstance(head, nn.Module) or not isinstance(backbone, nn.Module):
-        raise FinetuneValidationError("Parent model architecture is incompatible with controlled fine-tuning.")
+    heads = [getattr(candidate, name, None) for name in ("action_head", "price_head", "outcome_head")]
+    if not isinstance(backbone, nn.Module) or any(not isinstance(head, nn.Module) for head in heads):
+        raise FinetuneValidationError("Parent model architecture is incompatible with autonomous multi-output fine-tuning.")
 
+    _set_backbone_trainable(candidate, config.head_only_epochs == 0)
+    head_parameters = [parameter for head in heads for parameter in head.parameters()]
     optimizer = torch.optim.AdamW(
         [
             {"params": list(backbone.parameters()), "lr": config.learning_rate * config.backbone_lr_multiplier},
-            {"params": list(head.parameters()), "lr": config.learning_rate},
+            {"params": head_parameters, "lr": config.learning_rate},
         ],
         weight_decay=config.weight_decay,
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, config.epochs))
+
     tensor_dataset = TensorDataset(
-        torch.from_numpy(train_x.astype(np.float32, copy=False)),
-        torch.from_numpy(train_y.astype(np.float32, copy=False).reshape(-1, 1)),
+        torch.from_numpy(train_x),
+        torch.from_numpy(train_actions),
+        torch.from_numpy(train_prices),
+        torch.from_numpy(train_masks),
+        torch.from_numpy(train_weights),
+        torch.from_numpy(train_outcomes),
+        torch.from_numpy(train_outcome_mask),
     )
     generator = torch.Generator()
     generator.manual_seed(config.seed)
     loader = DataLoader(
         tensor_dataset,
-        batch_size=min(config.batch_size, len(tensor_dataset)),
+        batch_size=max(1, min(config.batch_size, len(tensor_dataset))),
         shuffle=True,
         drop_last=False,
         generator=generator,
@@ -675,32 +980,51 @@ def _train_candidate(
     best_epoch = 0
     stale_epochs = 0
     history: List[Dict[str, Any]] = []
+
     for epoch in range(1, config.epochs + 1):
         if epoch == config.head_only_epochs + 1:
             _set_backbone_trainable(candidate, True)
         candidate.train()
         running_loss = 0.0
         seen_rows = 0
-        for batch_x, batch_y in loader:
+        action_loss_total = 0.0
+        price_loss_total = 0.0
+        outcome_loss_total = 0.0
+
+        for batch in loader:
+            batch_x = batch[0]
+            targets = _target_mapping_from_batch(batch)
             optimizer.zero_grad(set_to_none=True)
             output = candidate(batch_x)
-            logits = output.get("tp_before_sl_logit") if isinstance(output, Mapping) else output
-            if not isinstance(logits, torch.Tensor):
-                raise FinetuneValidationError("Candidate model did not return binary logits.")
-            loss = nn.functional.binary_cross_entropy_with_logits(logits, batch_y)
+            loss, components = model_engine.compute_loss(
+                output,
+                targets,
+                action_loss_weight=config.action_loss_weight,
+                price_loss_weight=config.price_loss_weight,
+                outcome_loss_weight=config.outcome_loss_weight,
+            )
             if not torch.isfinite(loss):
-                raise FloatingPointError(f"Non-finite fine-tuning loss at epoch {epoch}.")
+                raise FloatingPointError(f"Non-finite multi-output fine-tuning loss at epoch {epoch}.")
             loss.backward()
             torch.nn.utils.clip_grad_norm_(candidate.parameters(), config.max_gradient_norm)
             optimizer.step()
+
             row_count = int(batch_x.shape[0])
             running_loss += float(loss.detach().cpu().item()) * row_count
+            action_loss_total += float(components.get("action_loss", 0.0)) * row_count
+            price_loss_total += float(components.get("price_loss", 0.0)) * row_count
+            outcome_loss_total += float(components.get("outcome_loss", 0.0)) * row_count
             seen_rows += row_count
-        scheduler.step()
 
-        candidate.eval()
-        validation_logits = _predict_logits(candidate, scaled_validation)
-        validation_loss = _log_loss_from_logits(validation_logits, validation_y)
+        scheduler.step()
+        validation_metrics = _evaluate_multi_output(
+            candidate,
+            scaled_new_validation,
+            new_normalized,
+            validation_indices,
+            config,
+        )
+        validation_loss = float(validation_metrics["loss"])
         train_loss = running_loss / max(1, seen_rows)
         improved = validation_loss < best_validation_loss - config.min_delta
         if improved:
@@ -710,42 +1034,64 @@ def _train_candidate(
             stale_epochs = 0
         else:
             stale_epochs += 1
-        history.append(
-            {
-                "epoch": epoch,
-                "train_loss": float(train_loss),
-                "validation_log_loss": float(validation_loss),
-                "learning_rate_head": float(optimizer.param_groups[1]["lr"]),
-                "learning_rate_backbone": float(optimizer.param_groups[0]["lr"]),
-                "backbone_trainable": bool(any(parameter.requires_grad for parameter in backbone.parameters())),
-            }
-        )
+
+        history.append({
+            "epoch": epoch,
+            "train_loss": float(train_loss),
+            "train_action_loss": float(action_loss_total / max(1, seen_rows)),
+            "train_price_loss": float(price_loss_total / max(1, seen_rows)),
+            "train_outcome_loss": float(outcome_loss_total / max(1, seen_rows)),
+            "validation_loss": validation_loss,
+            "validation_action_accuracy": validation_metrics["action_accuracy"],
+            "validation_price_mae_atr": validation_metrics["price_mae_atr"],
+            "learning_rate_head": float(optimizer.param_groups[1]["lr"]),
+            "learning_rate_backbone": float(optimizer.param_groups[0]["lr"]),
+            "backbone_trainable": bool(any(parameter.requires_grad for parameter in backbone.parameters())),
+        })
         if config.patience > 0 and stale_epochs >= config.patience:
             break
 
+    if best_epoch == 0:
+        raise FinetuneIntegrityError("Fine-tuning did not produce a valid candidate checkpoint.")
     candidate.load_state_dict(best_state, strict=True)
     candidate.eval()
-    final_logits = _predict_logits(candidate, scaled_validation)
-    final_validation_loss = _log_loss_from_logits(final_logits, validation_y)
-    tolerance_limit = baseline_validation_loss + config.validation_loss_tolerance
-    passed_guard = final_validation_loss <= tolerance_limit
+    candidate_metrics = _evaluate_multi_output(
+        candidate,
+        scaled_new_validation,
+        new_normalized,
+        validation_indices,
+        config,
+    )
+
+    baseline_loss = float(baseline_metrics["loss"])
+    candidate_loss = float(candidate_metrics["loss"])
+    tolerance_limit = baseline_loss + config.validation_loss_tolerance
+    passed_guard = candidate_loss <= tolerance_limit
+    replay_class_counts = {
+        name: int(np.sum(parent_actions[replay_indices] == class_index)) if replay_indices.size else 0
+        for name, class_index in ACTION_TO_INDEX.items()
+    }
     summary = {
-        "baseline_validation_log_loss": float(baseline_validation_loss),
-        "candidate_validation_log_loss": float(final_validation_loss),
+        "baseline_validation_combined_loss": baseline_loss,
+        "candidate_validation_combined_loss": candidate_loss,
         "validation_loss_tolerance": float(config.validation_loss_tolerance),
         "validation_regression_limit": float(tolerance_limit),
         "validation_guard_passed": bool(passed_guard),
+        "baseline_validation_metrics": baseline_metrics,
+        "candidate_validation_metrics": candidate_metrics,
         "best_epoch": int(best_epoch),
         "epochs_completed": int(len(history)),
-        "training_row_count": int(len(train_y)),
+        "training_row_count": int(len(train_actions)),
         "new_training_row_count": int(len(new_train_indices)),
         "replay_row_count": int(len(replay_indices)),
-        "replay_class_counts": {
-            "sl_first": int(np.sum(parent_targets[replay_indices] == 0)) if replay_indices.size else 0,
-            "tp_first": int(np.sum(parent_targets[replay_indices] == 1)) if replay_indices.size else 0,
-        },
+        "replay_action_counts": replay_class_counts,
         "validation_row_count": int(len(validation_indices)),
         "epoch_history": history,
+        "loss_weights": {
+            "action": float(config.action_loss_weight),
+            "price": float(config.price_loss_weight),
+            "outcome": float(config.outcome_loss_weight),
+        },
     }
     return candidate, summary
 
@@ -814,6 +1160,7 @@ def _append_event(
         "identity": _identity_dict(identity),
         "market": normalize_market(market),
         "target_schema": MODEL_TARGET_SCHEMA,
+        "model_format_version": MODEL_FORMAT_VERSION,
         "config": _json_safe(dict(config)),
         "details": _json_safe(dict(details or {})),
     }
@@ -900,6 +1247,7 @@ def _register_run_manifest(
             payload_data.get("run_status", "UNKNOWN")
         ),
         "model_target_schema": MODEL_TARGET_SCHEMA,
+        "model_format_version": MODEL_FORMAT_VERSION,
         "parent_model_version_id": payload_data.get(
             "parent_model_version_id"
         ),
@@ -1058,11 +1406,13 @@ def finetune_model_version(
         if _version_status(parent_record) != "APPROVED":
             raise FinetuneValidationError("Only an APPROVED parent model can be fine-tuned.")
         parent_metadata = getattr(parent_record, "metadata", {})
-        if not isinstance(parent_metadata, Mapping) or str(parent_metadata.get("model_target_schema", "")).upper() not in {
-            MODEL_TARGET_SCHEMA,
-            "TP_BEFORE_SL",
-        }:
-            raise FinetuneValidationError("Parent model is not a TP-before-SL binary model.")
+        if not isinstance(parent_metadata, Mapping) or str(parent_metadata.get("model_target_schema", "")).upper() != MODEL_TARGET_SCHEMA:
+            raise FinetuneValidationError(
+                "Only an APPROVED autonomous multi-output model can be fine-tuned. "
+                "Legacy TP_BEFORE_SL binary checkpoints must be retrained first."
+            )
+        if int(parent_metadata.get("model_format_version", -1)) != MODEL_FORMAT_VERSION:
+            raise FinetuneValidationError("Approved parent model uses an incompatible model format version.")
         parent_verification = registry.verify_artifact("model", parent_version, identity=resolved_identity)
         if not parent_verification.get("valid"):
             raise FinetuneIntegrityError("Parent model checkpoint failed its integrity check.")
@@ -1084,7 +1434,9 @@ def finetune_model_version(
             raise FinetuneValidationError("Parent checkpoint identity does not match the requested TradingBot.")
         parent_summary = parent_checkpoint.get("training_summary", {})
         if not isinstance(parent_summary, Mapping) or str(parent_summary.get("model_target_schema", "")).upper() != MODEL_TARGET_SCHEMA:
-            raise FinetuneValidationError("Parent checkpoint training summary has an incompatible target schema.")
+            raise FinetuneValidationError("Parent checkpoint training summary has an incompatible autonomous target schema.")
+        if int(parent_summary.get("model_format_version", -1)) != MODEL_FORMAT_VERSION:
+            raise FinetuneValidationError("Parent checkpoint training summary has an incompatible model format version.")
         if not parent_checkpoint.get("dataset_version_id") or not parent_checkpoint.get("scaler_version_id"):
             raise FinetuneValidationError("Parent checkpoint must reference immutable dataset and scaler versions.")
         parent_dataset_version = str(parent_checkpoint["dataset_version_id"])
@@ -1128,15 +1480,29 @@ def finetune_model_version(
         scaler_dataset_id = scaler_metadata.get("fit_dataset_id")
         scaler_fit_indices_hash = scaler_metadata.get("fit_indices_hash")
         scaler_fit_count = int(scaler_metadata.get("fit_sample_count", 0))
-        expected_fit_indices_hash = _sha256_indices(
-            np.asarray(parent_normalized["train_indices"], dtype=np.int64).tolist()
+        scaler_fit_scope = str(scaler_metadata.get("fit_scope", "")).upper()
+        parent_train_indices = np.asarray(parent_normalized["train_indices"], dtype=np.int64)
+        expected_fit_indices_hash = str(
+            parent_summary.get("scaler_fit_indices_hash")
+            or _sha256_indices(parent_train_indices.tolist())
         )
-        if not scaler_dataset_id or str(scaler_dataset_id) != str(parent_dataset.get("dataset_id")):
-            raise FinetuneIntegrityError("Parent scaler was fitted on a different dataset than the parent model references.")
+        expected_scaler_dataset_id = str(
+            parent_summary.get("scaler_fit_dataset_id")
+            or parent_dataset.get("dataset_id")
+            or ""
+        )
+        expected_scaler_fit_count = int(
+            parent_summary.get("scaler_fit_sample_count")
+            or len(parent_train_indices)
+        )
+        if not scaler_dataset_id or str(scaler_dataset_id) != expected_scaler_dataset_id:
+            raise FinetuneIntegrityError("Parent scaler fit-dataset provenance does not match its recorded training lineage.")
         if not scaler_fit_indices_hash or str(scaler_fit_indices_hash) != expected_fit_indices_hash:
-            raise FinetuneIntegrityError("Parent scaler fit-index hash does not match the parent dataset training split.")
-        if scaler_fit_count != int(len(parent_normalized["train_indices"])):
-            raise FinetuneIntegrityError("Parent scaler fit sample count does not match the parent training split.")
+            raise FinetuneIntegrityError("Parent scaler fit-index hash does not match its recorded training lineage.")
+        if scaler_fit_count != expected_scaler_fit_count:
+            raise FinetuneIntegrityError("Parent scaler fit sample count does not match its recorded training lineage.")
+        if scaler_fit_scope != "TRAIN_SPLIT_ONLY":
+            raise FinetuneIntegrityError("Parent scaler was not fitted exclusively on training rows.")
 
         torch.manual_seed(selected_config.seed)
         np.random.seed(selected_config.seed)
@@ -1156,6 +1522,7 @@ def finetune_model_version(
             "identity": identity_values,
             "market": normalized_market,
             "target_schema": MODEL_TARGET_SCHEMA,
+            "model_format_version": MODEL_FORMAT_VERSION,
             "started_at": started_at,
             "completed_at": _utc_now(),
             "parent_model_version_id": parent_version,
@@ -1221,68 +1588,58 @@ def finetune_model_version(
 
         candidate_version_id = _generated_id("model_finetune")
 
-        classification_threshold = float(
+        confidence_threshold = float(
             parent_checkpoint.get(
-                "classification_threshold",
-                parent_summary.get("classification_threshold", 0.50),
+                "confidence_threshold",
+                parent_summary.get(
+                    "confidence_threshold",
+                    getattr(model_engine, "DEFAULT_ACTION_CONFIDENCE_THRESHOLD", DEFAULT_CONFIDENCE_THRESHOLD),
+                ),
             )
         )
-
-        if (
-            not math.isfinite(classification_threshold)
-            or not 0.0 <= classification_threshold <= 1.0
-        ):
-            raise FinetuneIntegrityError(
-                "Parent model classification threshold is invalid."
-            )
+        if not math.isfinite(confidence_threshold) or not 0.0 <= confidence_threshold <= 1.0:
+            raise FinetuneIntegrityError("Parent model confidence threshold is invalid.")
 
         training_summary = {
+            "model_format_version": MODEL_FORMAT_VERSION,
             "model_target_schema": MODEL_TARGET_SCHEMA,
-
             "dataset_target": DATASET_TARGET_NAME,
-
+            "action_classes": list(ACTION_CLASSES),
+            "action_to_index": dict(ACTION_TO_INDEX),
+            "price_target_fields": list(PRICE_TARGET_FIELDS),
+            "price_target_units": getattr(model_engine, "PRICE_TARGET_UNITS", "ATR_OFFSETS_FROM_LAST_CLOSED_CLOSE"),
+            "price_parameterization": getattr(model_engine, "PRICE_PARAMETERIZATION", None),
+            "outcome_target": getattr(model_engine, "OUTCOME_TARGET_NAME", None),
             "dataset_version_id": new_dataset_version,
-
             "scaler_version_id": parent_scaler_version,
-
+            "scaler_fit_dataset_id": str(scaler_dataset_id),
+            "scaler_fit_indices_hash": str(scaler_fit_indices_hash),
+            "scaler_fit_sample_count": int(scaler_fit_count),
+            "scaler_fit_scope": scaler_fit_scope,
+            "scaler_refitted": False,
             "feature_schema_hash": feature_contract["feature_schema_hash"],
-
             "feature_names": feature_contract["feature_names"],
-
             "feature_order": feature_contract["feature_names"],
-
+            "feature_schema": dict(new_dataset.get("feature_schema", {})),
             "input_features": feature_contract["feature_count"],
-
             "input_size": feature_contract["feature_count"],
-
-            "classification_threshold": classification_threshold,
-
-            "inference_contract_version": 1,
-
+            "hidden_sizes": list(getattr(candidate_model, "hidden_sizes", ())),
+            "confidence_threshold": confidence_threshold,
+            "classification_threshold": confidence_threshold,
+            "inference_contract_version": 2,
             "parent_model_version_id": parent_version,
-
             "model_version_id": candidate_version_id,
-
             "fine_tune_run_id": resolved_run_id,
-
             "fine_tune_config": selected_config.to_dict(),
-
             "fine_tune_summary": fine_tune_summary,
-
             "chronology": chronology,
-
-            # The candidate was selected using incremental validation log-loss.
-            # Keep the canonical inference selection metric explicit.
-            "selection_metric": "VALIDATION_LOG_LOSS",
-
-            "fine_tune_selection_metric": "INCREMENTAL_VALIDATION_LOG_LOSS",
-
+            "selection_metric": "INCREMENTAL_VALIDATION_COMBINED_LOSS",
+            "fine_tune_selection_metric": "INCREMENTAL_VALIDATION_COMBINED_LOSS",
             "validation_available": True,
-
+            "validation_metrics": fine_tune_summary.get("candidate_validation_metrics"),
             "test_metrics": None,
-
             "calibration_status": "NOT_CALIBRATED",
-
+            "production_ready": False,
             "trained_at": _utc_now(),
         }
         
@@ -1299,7 +1656,10 @@ def finetune_model_version(
             dataset_version_id=new_dataset_version,
             metadata={
                 "model_target_schema": MODEL_TARGET_SCHEMA,
+                "model_format_version": MODEL_FORMAT_VERSION,
                 "feature_schema_hash": feature_contract["feature_schema_hash"],
+                "action_classes": list(ACTION_CLASSES),
+                "price_target_fields": list(PRICE_TARGET_FIELDS),
                 "parent_model_version_id": parent_version,
                 "fine_tune_run_id": resolved_run_id,
                 "fine_tuned": True,
@@ -1367,6 +1727,7 @@ def finetune_model_version(
                 "identity": identity_values,
                 "market": normalized_market,
                 "target_schema": MODEL_TARGET_SCHEMA,
+                "model_format_version": MODEL_FORMAT_VERSION,
                 "started_at": started_at,
                 "completed_at": _utc_now(),
                 "parent_model_version_id": parent_version,
@@ -1470,8 +1831,12 @@ def run_finetune(*args: Any, **kwargs: Any) -> Dict[str, Any]:
 
 __all__ = [
     "MODULE_SCHEMA_VERSION",
+    "MODEL_FORMAT_VERSION",
     "MODEL_TARGET_SCHEMA",
     "DATASET_TARGET_NAME",
+    "ACTION_CLASSES",
+    "ACTION_TO_INDEX",
+    "PRICE_TARGET_FIELDS",
     "FinetuneError",
     "FinetuneValidationError",
     "FinetuneDependencyError",

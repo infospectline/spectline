@@ -457,11 +457,19 @@ def _choose_model_level(
 
 
 # ============================================================================
-# AI STRATEGY EVALUATION
+# AUTONOMOUS AI STRATEGY EVALUATION
 # ============================================================================
 
+import logging
+import re
+from datetime import datetime, timezone
+
+LOGGER = logging.getLogger(__name__)
+_MODEL_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,240}\.pth$", re.IGNORECASE)
+
+
 def _resolve_ai_api(ai_api: Any = None) -> Any:
-    """Return the AI module, importing it lazily when not supplied."""
+    """Return the public AI facade, importing it lazily when not supplied."""
     if ai_api is not None:
         return ai_api
 
@@ -474,18 +482,44 @@ def _resolve_ai_api(ai_api: Any = None) -> Any:
 
 
 def _candle_field(candle: Any, field_name: str) -> Any:
+    """Read a candle field from a mapping or an object."""
     if isinstance(candle, Mapping):
         return candle.get(field_name)
     return getattr(candle, field_name, None)
 
 
 def _timestamp_seconds(value: Any) -> Optional[int]:
-    number = safe_float(value)
-    if number is None:
+    """Normalize a supported timestamp to UTC epoch seconds."""
+    if value is None or isinstance(value, bool):
         return None
-    if abs(number) >= 100_000_000_000:
-        number /= 1000.0
-    return int(number)
+
+    number = safe_float(value)
+    if number is not None:
+        if abs(number) >= 100_000_000_000:
+            number /= 1000.0
+        if number < 0:
+            return None
+        return int(number)
+
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return int(parsed.astimezone(timezone.utc).timestamp())
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _closed_candles_by_timeframe(
@@ -493,57 +527,64 @@ def _closed_candles_by_timeframe(
     visible_candles: Sequence[Any],
     decision_time: int,
 ) -> Dict[str, List[Any]]:
-    """Collect only timeframe candles fully closed at the decision time."""
-    sources: Dict[str, List[Any]] = {}
+    """Collect only candles that were fully closed by the decision timestamp."""
+    sources: Dict[str, List[Any]] = {str(key).upper(): [] for key in TIMEFRAME_SECONDS}
+
+    def add_source(raw_timeframe: Any, raw_candles: Any) -> None:
+        timeframe = str(raw_timeframe).strip().upper()
+        if timeframe not in TIMEFRAME_SECONDS:
+            return
+        if raw_candles is None:
+            return
+        if isinstance(raw_candles, (str, bytes)) or not isinstance(raw_candles, Sequence):
+            raise TypeError(f"Candles for {timeframe} must be a sequence.")
+        sources.setdefault(timeframe, []).extend(list(raw_candles))
 
     shared = getattr(runtime, "ai_market_candles", None)
     if isinstance(shared, Mapping):
         for timeframe, candles in shared.items():
-            if isinstance(candles, Sequence) and not isinstance(candles, (str, bytes)):
-                sources[str(timeframe).strip().upper()] = list(candles)
+            add_source(timeframe, candles)
 
     chart_sources = getattr(runtime, "chart_data_by_timeframe", None)
     if isinstance(chart_sources, Mapping):
         for timeframe, candles in chart_sources.items():
-            key = str(timeframe).strip().upper()
-            if isinstance(candles, Sequence) and not isinstance(candles, (str, bytes)):
-                existing = sources.setdefault(key, [])
-                existing.extend(candles)
+            add_source(timeframe, candles)
 
     m1_data = getattr(runtime, "m1_data", None)
-    if isinstance(m1_data, Sequence) and not isinstance(m1_data, (str, bytes)) and m1_data:
-        sources.setdefault("M1", []).extend(m1_data)
+    if m1_data:
+        add_source("M1", m1_data)
 
     active_timeframe = str(runtime.active_timeframe).strip().upper()
-    sources.setdefault(active_timeframe, []).extend(list(visible_candles))
+    add_source(active_timeframe, visible_candles)
 
-    result: Dict[str, List[Any]] = {}
+    closed: Dict[str, List[Any]] = {}
+    target = int(decision_time)
     for timeframe, candles in sources.items():
-        duration = TIMEFRAME_SECONDS.get(timeframe)
-        if duration is None:
-            continue
-
+        duration = int(TIMEFRAME_SECONDS[timeframe])
         unique: Dict[int, Any] = {}
         for candle in candles:
-            candle_time = _timestamp_seconds(_candle_field(candle, "time"))
-            if candle_time is None:
-                continue
-            if candle_time + int(duration) > int(decision_time):
-                continue
-            unique[candle_time] = candle
+            timestamp = _timestamp_seconds(
+                _candle_field(candle, "time")
+                if _candle_field(candle, "time") is not None
+                else _candle_field(candle, "timestamp")
+            )
+            if timestamp is None:
+                raise ValueError(f"A {timeframe} candle has no valid timestamp.")
+            if timestamp + duration <= target:
+                # More recent sources overwrite duplicate timestamps.
+                unique[timestamp] = candle
+        closed[timeframe] = [unique[key] for key in sorted(unique)]
 
-        if unique:
-            result[timeframe] = [unique[key] for key in sorted(unique)]
-
-    return result
+    return closed
 
 
 def _calculate_atr(candles: Sequence[Any], period: int = 14) -> Optional[float]:
+    """Calculate a point-in-time ATR estimate from already closed candles."""
     if len(candles) < 2:
         return None
 
     ranges: List[float] = []
-    start = max(1, len(candles) - int(period))
+    start = max(1, len(candles) - max(1, int(period)))
     for index in range(start, len(candles)):
         candle = candles[index]
         previous = candles[index - 1]
@@ -552,13 +593,7 @@ def _calculate_atr(candles: Sequence[Any], period: int = 14) -> Optional[float]:
         previous_close = safe_float(_candle_field(previous, "close"))
         if high is None or low is None or previous_close is None or high < low:
             continue
-        ranges.append(
-            max(
-                high - low,
-                abs(high - previous_close),
-                abs(low - previous_close),
-            )
-        )
+        ranges.append(max(high - low, abs(high - previous_close), abs(low - previous_close)))
 
     if not ranges:
         return None
@@ -566,31 +601,95 @@ def _calculate_atr(candles: Sequence[Any], period: int = 14) -> Optional[float]:
     return value if math.isfinite(value) and value > 0.0 else None
 
 
-def _normalize_direction(value: Any) -> Optional[str]:
-    normalized = str(value or "").strip().upper()
-    if normalized in {"BUY", "LONG"}:
-        return "LONG"
-    if normalized in {"SELL", "SHORT"}:
-        return "SHORT"
-    return None
+def _normalize_model_filename(value: Any) -> Optional[str]:
+    """Validate one model filename without accepting an arbitrary path."""
+    if value is None:
+        return None
+    filename = str(value).strip()
+    if not filename or "/" in filename or "\\" in filename:
+        return None
+    if not _MODEL_FILENAME_RE.fullmatch(filename):
+        return None
+    return filename
 
 
-def _candidate_from_runtime(runtime: RuntimeContext) -> Optional[Dict[str, Any]]:
-    """Read an explicitly supplied candidate without inventing trade direction."""
-    candidates = (
-        getattr(runtime, "_spectline_pending_setup", None),
-        getattr(runtime, "pending_setup", None),
-        getattr(runtime.current_session, "pending_setup", None),
-        getattr(runtime.current_session, "strategy_candidate", None),
-    )
-    for candidate in candidates:
-        if isinstance(candidate, Mapping):
-            return copy.deepcopy(dict(candidate))
-    return None
+def _model_selection(
+    runtime: RuntimeContext,
+    *,
+    model_filename: Optional[str] = None,
+    model_version_id: Optional[str] = None,
+    require_approved: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Resolve the exact model selected for this runtime and its trust mode."""
+    testing_state = getattr(runtime, "testing_analysis", None)
+    selected = None
+    if testing_state is not None:
+        selected = (
+            getattr(testing_state, "selected_model_filename", None)
+            or getattr(testing_state, "selected_model", None)
+        )
+
+    explicit_filename = _normalize_model_filename(model_filename)
+    if model_filename is not None and explicit_filename is None:
+        raise ValueError("model_filename must be a safe .pth filename, not a path.")
+
+    if selected:
+        selected = _normalize_model_filename(selected)
+        if selected is None:
+            raise ValueError("The runtime-selected model filename is invalid.")
+        if explicit_filename is not None and explicit_filename != selected:
+            raise ValueError("The requested model does not match the model selected in TESTING.")
+        explicit_filename = selected
+
+    checkpoint = getattr(runtime, "ai_checkpoint", None)
+    if not isinstance(checkpoint, Mapping):
+        checkpoint = {}
+
+    if explicit_filename is None and model_version_id is None:
+        for field_name in ("model_filename", "loaded_from", "model_path"):
+            candidate = checkpoint.get(field_name)
+            if candidate:
+                # Checkpoint paths are metadata, not caller-provided paths.
+                candidate_name = str(candidate).replace("\\", "/").rsplit("/", 1)[-1]
+                explicit_filename = _normalize_model_filename(candidate_name)
+                if explicit_filename:
+                    break
+
+    if model_version_id is None:
+        for field_name in ("model_version_id", "version_id"):
+            candidate = checkpoint.get(field_name)
+            if candidate is not None and str(candidate).strip():
+                model_version_id = str(candidate).strip()
+                break
+
+    if explicit_filename is not None and model_version_id is not None:
+        # A selected filename takes precedence only when the version belongs to the same checkpoint.
+        checkpoint_version = checkpoint.get("model_version_id") or checkpoint.get("version_id")
+        if checkpoint_version is not None and str(checkpoint_version) == str(model_version_id):
+            model_version_id = None
+        else:
+            raise ValueError("Specify one exact model filename or model version, not both.")
+
+    if require_approved is None:
+        # A model explicitly selected in the historical TESTING view may be a DRAFT.
+        approved_required = not bool(explicit_filename and selected)
+    else:
+        approved_required = bool(require_approved)
+
+    if selected and approved_required and not bool(checkpoint.get("approved", False)):
+        # An explicit caller can enforce approval; do not silently downgrade that request.
+        approved_required = True
+
+    return {
+        "model_filename": explicit_filename,
+        "model_version_id": model_version_id,
+        "require_approved": approved_required,
+        "selected_in_testing": bool(selected),
+    }
 
 
 def set_pending_setup(runtime: RuntimeContext, setup: Mapping[str, Any]) -> None:
-    """Attach an explicit trade candidate to a TradingBot runtime."""
+    """Store a legacy setup payload for compatibility; autonomous inference ignores it."""
     if not isinstance(runtime, RuntimeContext):
         raise TypeError("runtime must be a RuntimeContext instance.")
     if not isinstance(setup, Mapping):
@@ -600,144 +699,12 @@ def set_pending_setup(runtime: RuntimeContext, setup: Mapping[str, Any]) -> None
 
 
 def clear_pending_setup(runtime: RuntimeContext) -> None:
-    """Remove the pending trade candidate from a TradingBot runtime."""
+    """Remove a legacy pending setup without affecting autonomous model decisions."""
     if not isinstance(runtime, RuntimeContext):
         raise TypeError("runtime must be a RuntimeContext instance.")
     with runtime.lock:
         if hasattr(runtime, "_spectline_pending_setup"):
             delattr(runtime, "_spectline_pending_setup")
-
-
-def _normalize_candidate_setup(
-    runtime: RuntimeContext,
-    candidate: Mapping[str, Any],
-    decision_time: int,
-    current_price: float,
-) -> Dict[str, Any]:
-    """Validate and normalize a candidate for point-in-time TP-first inference."""
-    direction = _normalize_direction(
-        candidate.get("direction", candidate.get("side", candidate.get("action")))
-    )
-    if direction is None:
-        raise ValueError("A candidate setup must explicitly specify BUY/LONG or SELL/SHORT.")
-
-    supplied_decision = candidate.get("decision_time")
-    if supplied_decision is not None:
-        parsed_decision = _timestamp_seconds(supplied_decision)
-        if parsed_decision is None or parsed_decision != int(decision_time):
-            raise ValueError("Candidate decision_time must match the latest closed candle boundary.")
-
-    supplied_entry_time = candidate.get("entry_time", candidate.get("entry_candle_time"))
-    if supplied_entry_time is not None:
-        parsed_entry_time = _timestamp_seconds(supplied_entry_time)
-        if parsed_entry_time is None or parsed_entry_time != int(decision_time):
-            raise ValueError("A live entry candidate must have entry_time equal to decision_time.")
-
-    entry = safe_float(candidate.get("entry", candidate.get("entry_price")))
-    stop = safe_float(candidate.get("sl", candidate.get("stop_loss")))
-    target = safe_float(candidate.get("tp", candidate.get("take_profit")))
-    if entry is None:
-        entry = float(current_price)
-    if stop is None or target is None:
-        raise ValueError("A candidate setup must explicitly provide both SL and TP prices.")
-    if min(entry, stop, target) <= 0.0:
-        raise ValueError("Entry, SL and TP prices must be positive.")
-
-    if direction == "LONG" and not stop < entry < target:
-        raise ValueError("A LONG candidate must satisfy SL < entry < TP.")
-    if direction == "SHORT" and not target < entry < stop:
-        raise ValueError("A SHORT candidate must satisfy TP < entry < SL.")
-
-    setup_timeframe = str(
-        candidate.get("setup_timeframe") or runtime.active_timeframe
-    ).strip().upper()
-    entry_timeframe = str(
-        candidate.get("entry_timeframe") or runtime.active_timeframe
-    ).strip().upper()
-    resolution_timeframe = str(
-        candidate.get("resolution_timeframe") or entry_timeframe
-    ).strip().upper()
-    for field_name, timeframe in (
-        ("setup_timeframe", setup_timeframe),
-        ("entry_timeframe", entry_timeframe),
-        ("resolution_timeframe", resolution_timeframe),
-    ):
-        if timeframe not in TIMEFRAME_SECONDS:
-            raise ValueError(f"Unsupported {field_name}: {timeframe}.")
-
-    candidate_payload = {
-        "market": runtime.market,
-        "tradingbot": runtime.tradingbot_id,
-        "timeframe": entry_timeframe,
-        "direction": direction,
-        "decision_time": int(decision_time),
-        "entry": entry,
-        "sl": stop,
-        "tp": target,
-        "seed": candidate.get("setup_id", candidate.get("id")),
-    }
-    candidate_key = json.dumps(
-        candidate_payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
-    generated_id = "live_" + hashlib.sha256(candidate_key.encode("utf-8")).hexdigest()[:24]
-    setup_id = str(candidate.get("setup_id", candidate.get("id", generated_id))).strip()
-    if not setup_id:
-        setup_id = generated_id
-
-    zones = candidate.get("zones", [])
-    if zones is None:
-        zones = []
-    if not isinstance(zones, Sequence) or isinstance(zones, (str, bytes)):
-        raise ValueError("Candidate zones must be a sequence of zone mappings.")
-    normalized_zones = [
-        copy.deepcopy(dict(zone))
-        for zone in zones
-        if isinstance(zone, Mapping)
-    ]
-
-    normalized = {
-        "setup_id": setup_id,
-        "trade_id": str(candidate.get("trade_id") or setup_id),
-        "direction": direction,
-        "setup_timeframe": setup_timeframe,
-        "entry_timeframe": entry_timeframe,
-        "resolution_timeframe": resolution_timeframe,
-        "decision_time": int(decision_time),
-        "entry_time": int(decision_time),
-        "anchor_time": _timestamp_seconds(candidate.get("anchor_time")) or int(decision_time),
-        "anchor_price": safe_float(candidate.get("anchor_price")) or entry,
-        "breakout_time": _timestamp_seconds(candidate.get("breakout_time")) or int(decision_time),
-        "breakout": safe_float(candidate.get("breakout")) or entry,
-        "entry": entry,
-        "sl": stop,
-        "tp": target,
-        "rr_mode": str(candidate.get("rr_mode") or "OFF").strip().upper(),
-        "zones": normalized_zones,
-    }
-
-    quality = candidate.get(
-        "setup_quality_probability",
-        candidate.get("setup_probability"),
-    )
-    if quality is not None:
-        quality_value = safe_float(quality)
-        if quality_value is None or not 0.0 <= quality_value <= 1.0:
-            raise ValueError("setup_quality_probability must be between 0 and 1.")
-        normalized["setup_quality_probability"] = quality_value
-
-    for optional_name in ("pattern_id", "linked_pattern_ids"):
-        if optional_name in candidate:
-            normalized[optional_name] = copy.deepcopy(candidate[optional_name])
-
-    for price_name in ("level", "focus_1", "focus_2"):
-        value = safe_float(candidate.get(price_name))
-        if value is not None:
-            normalized[price_name] = value
-
-    return normalized
 
 
 def _wait_decision(
@@ -746,13 +713,34 @@ def _wait_decision(
     model_available: bool,
     **extra: Any,
 ) -> Dict[str, Any]:
+    """Build a consistent WAIT result for unavailable or rejected predictions."""
     return {
         "action": "WAIT",
         "reason": str(reason),
-        "levels": list(levels),
+        "levels": copy.deepcopy(list(levels)),
         "model_available": bool(model_available),
+        "prediction": None,
         **extra,
     }
+
+
+def _decision_threshold(
+    probability_threshold: Optional[float],
+    confidence_threshold: Optional[float],
+) -> Optional[float]:
+    """Resolve the new confidence threshold and its legacy parameter alias."""
+    legacy = safe_float(probability_threshold)
+    current = safe_float(confidence_threshold)
+    if probability_threshold is not None and legacy is None:
+        raise ValueError("probability_threshold must be a finite number between 0 and 1.")
+    if confidence_threshold is not None and current is None:
+        raise ValueError("confidence_threshold must be a finite number between 0 and 1.")
+    if legacy is not None and current is not None and not math.isclose(legacy, current, abs_tol=1e-12):
+        raise ValueError("probability_threshold and confidence_threshold cannot disagree.")
+    selected = current if current is not None else legacy
+    if selected is not None and not 0.0 <= selected <= 1.0:
+        raise ValueError("confidence_threshold must be between 0 and 1.")
+    return selected
 
 
 def evaluate_strategy(
@@ -762,30 +750,76 @@ def evaluate_strategy(
     level_recalc_interval: int = LEVEL_RECALC_INTERVAL,
     *,
     candidate_setup: Optional[Mapping[str, Any]] = None,
-    probability_threshold: float = 0.50,
-    persist_prediction: bool = True,
+    probability_threshold: Optional[float] = None,
+    confidence_threshold: Optional[float] = None,
+    model_filename: Optional[str] = None,
+    model_version_id: Optional[str] = None,
+    persist_prediction: bool = False,
+    require_approved: Optional[bool] = None,
     require_calibrated: bool = False,
+    prediction_time: Any = None,
 ) -> Dict[str, Any]:
-    """Score an explicit BUY/SELL candidate with the approved TP-first model.
+    """Create a complete trade decision directly from the autonomous market model.
 
-    The model estimates success probability conditional on a supplied setup. It
-    does not generate trade direction, entry, stop-loss or take-profit levels.
+    Legacy candidate_setup and pending-setup values are deliberately ignored.
+    The model receives only closed market candles and predicts WAIT/BUY/SELL
+    together with ENTRY, STOP LOSS and TAKE PROFIT when a trade is proposed.
     """
     if not isinstance(runtime, RuntimeContext):
         raise TypeError("runtime must be a RuntimeContext instance.")
 
-    threshold = safe_float(probability_threshold)
-    if threshold is None or not 0.0 <= threshold <= 1.0:
-        raise ValueError("probability_threshold must be between 0 and 1.")
+    threshold = _decision_threshold(probability_threshold, confidence_threshold)
+    if isinstance(level_recalc_interval, bool) or int(level_recalc_interval) <= 0:
+        raise ValueError("level_recalc_interval must be a positive integer.")
 
     session = runtime.current_session
     visible = list(visible_candles or [])
     if not visible:
         return _wait_decision(
-            "No visible closed market candles are available.",
+            "No visible chart candles are available.",
             session.major_levels,
-            session.model_available,
+            runtime.ai_status == "loaded",
         )
+
+    active_timeframe = str(runtime.active_timeframe).strip().upper()
+    duration = TIMEFRAME_SECONDS.get(active_timeframe)
+    if duration is None:
+        return _wait_decision(
+            f"Unsupported active timeframe: {active_timeframe}.",
+            session.major_levels,
+            runtime.ai_status == "loaded",
+        )
+
+    candle_times: List[int] = []
+    for index, candle in enumerate(visible):
+        timestamp_value = _candle_field(candle, "time")
+        if timestamp_value is None:
+            timestamp_value = _candle_field(candle, "timestamp")
+        timestamp = _timestamp_seconds(timestamp_value)
+        if timestamp is None:
+            return _wait_decision(
+                f"Chart candle at index {index} has an invalid timestamp.",
+                session.major_levels,
+                runtime.ai_status == "loaded",
+            )
+        if candle_times and timestamp <= candle_times[-1]:
+            return _wait_decision(
+                "Visible chart candles are not strictly chronological.",
+                session.major_levels,
+                runtime.ai_status == "loaded",
+            )
+        candle_times.append(timestamp)
+
+    current_candle = visible[-1]
+    current_price = safe_float(_candle_field(current_candle, "close"))
+    if current_price is None or current_price <= 0.0:
+        return _wait_decision(
+            "The latest visible chart candle has an invalid closing price.",
+            session.major_levels,
+            runtime.ai_status == "loaded",
+        )
+
+    decision_time = int(candle_times[-1]) + int(duration)
 
     current_index = int(session.current_index)
     cached_levels = session.cached_strategy_levels
@@ -794,221 +828,243 @@ def evaluate_strategy(
         last_calculation_index < 0
         or current_index - last_calculation_index >= int(level_recalc_interval)
     ):
-        cached_levels = find_major_levels(
-            visible[-min(MAX_LEVEL_CANDLES, len(visible)):]
-        )
+        # All candles in visible are already available at the current decision time.
+        cached_levels = find_major_levels(visible[-min(MAX_LEVEL_CANDLES, len(visible)):])
         session.cached_strategy_levels = cached_levels
         session.last_level_calculation_index = current_index
-
     session.major_levels = cached_levels
 
-    if (
-        runtime.ai_model is None
-        or runtime.ai_scaler is None
-        or runtime.ai_market_candles is None
-    ):
-        session.model_available = False
-        return _wait_decision(
-            getattr(runtime, "ai_error", None)
-            or f"No approved TP-before-SL model is loaded for {runtime.market}.",
-            session.major_levels,
-            False,
-        )
-
-    timeframe = str(runtime.active_timeframe).strip().upper()
-    timeframe_seconds = TIMEFRAME_SECONDS.get(timeframe)
-    if timeframe_seconds is None:
-        return _wait_decision(
-            f"Unsupported timeframe: {timeframe}.",
-            session.major_levels,
-            session.model_available,
-        )
-
-    candle_time = _timestamp_seconds(_candle_field(visible[-1], "time"))
-    current_price = safe_float(_candle_field(visible[-1], "close"))
-    if candle_time is None or current_price is None or current_price <= 0.0:
-        return _wait_decision(
-            "The latest candle has an invalid timestamp or closing price.",
-            session.major_levels,
-            session.model_available,
-        )
-
-    decision_time = int(candle_time) + int(timeframe_seconds)
-    candles_by_timeframe = _closed_candles_by_timeframe(
-        runtime,
-        visible,
-        decision_time,
-    )
-    if not candles_by_timeframe.get(timeframe):
-        return _wait_decision(
-            "No fully closed candles are available for the active timeframe.",
-            session.major_levels,
-            session.model_available,
-        )
-
-    atr = _calculate_atr(candles_by_timeframe[timeframe])
-    if atr is None or atr <= 0.0:
-        return _wait_decision(
-            "Insufficient closed candles to calculate a valid ATR.",
-            session.major_levels,
-            session.model_available,
-        )
-
-    candidate = (
-        copy.deepcopy(dict(candidate_setup))
-        if isinstance(candidate_setup, Mapping)
-        else _candidate_from_runtime(runtime)
-    )
-    if candidate is None:
-        session.model_available = True
-        session.last_model_signal = {
-            "time": decision_time,
-            "price": current_price,
-            "current_price": current_price,
-            "atr": atr,
-            "status": "WAIT_NO_CANDIDATE",
-        }
-        return _wait_decision(
-            "The TP-before-SL model scores a defined trade setup; it does not predict BUY/SELL direction or invent SL/TP levels. Supply a candidate setup with direction, SL and TP.",
-            session.major_levels,
-            True,
-            decision_time=decision_time,
-            current_price=current_price,
-            atr=atr,
-            prediction=None,
-        )
-
     try:
-        normalized_candidate = _normalize_candidate_setup(
+        candles_by_timeframe = _closed_candles_by_timeframe(
             runtime,
-            candidate,
+            visible,
             decision_time,
-            current_price,
         )
-        ai_module = _resolve_ai_api(ai_api)
-        predictor = getattr(ai_module, "predict_setup_from_context", None)
-        if not callable(predictor):
-            raise AttributeError("ai.py does not expose predict_setup_from_context().")
-
-        prediction = predictor(
-            normalized_candidate,
-            candles_by_timeframe,
-            market=runtime.market,
-            identity=runtime.identity,
-            prediction_time=decision_time,
-            threshold=threshold,
-            persist=bool(persist_prediction),
-            allow_post_entry_analysis=False,
-        )
-        if not isinstance(prediction, Mapping):
-            raise TypeError("The inference API returned a non-mapping prediction.")
-        prediction = copy.deepcopy(dict(prediction))
-
-        probability = safe_float(
-            prediction.get(
-                "tp_before_sl_probability",
-                prediction.get("probability"),
+        active_closed = candles_by_timeframe.get(active_timeframe, [])
+        if not active_closed:
+            return _wait_decision(
+                "No fully closed candles are available for the active timeframe.",
+                session.major_levels,
+                runtime.ai_status == "loaded",
+                decision_time=decision_time,
             )
+
+        latest_active_time = _timestamp_seconds(
+            _candle_field(active_closed[-1], "time")
+            if _candle_field(active_closed[-1], "time") is not None
+            else _candle_field(active_closed[-1], "timestamp")
         )
-        if probability is None or not 0.0 <= probability <= 1.0:
-            raise ValueError("The inference API returned an invalid TP-before-SL probability.")
+        if latest_active_time != candle_times[-1]:
+            raise ValueError("The latest active-timeframe candle does not match the chart decision point.")
+
+        selection = _model_selection(
+            runtime,
+            model_filename=model_filename,
+            model_version_id=model_version_id,
+            require_approved=require_approved,
+        )
+        if selection["model_filename"] is None and selection["model_version_id"] is None:
+            return _wait_decision(
+                "No exact model is selected or identified in the runtime checkpoint.",
+                session.major_levels,
+                False,
+                decision_time=decision_time,
+            )
+
+        api = _resolve_ai_api(ai_api)
+        predictor = getattr(api, "predict_market_from_context", None)
+        if not callable(predictor):
+            raise AttributeError("The AI API does not expose predict_market_from_context().")
+
+        prediction_kwargs: Dict[str, Any] = {
+            "market": runtime.market,
+            "identity": runtime.identity,
+            "target_time": decision_time,
+            "require_approved": selection["require_approved"],
+            "persist": bool(persist_prediction),
+        }
+        if selection["model_filename"] is not None:
+            prediction_kwargs["model_filename"] = selection["model_filename"]
+        elif selection["model_version_id"] is not None:
+            prediction_kwargs["model_version_id"] = selection["model_version_id"]
+        if threshold is not None:
+            prediction_kwargs["confidence_threshold"] = float(threshold)
+        if prediction_time is not None:
+            prediction_kwargs["prediction_time"] = prediction_time
+
+        raw_prediction = predictor(candles_by_timeframe, **prediction_kwargs)
+        if not isinstance(raw_prediction, Mapping):
+            raise TypeError("The autonomous inference API returned a non-mapping prediction.")
+        prediction: Dict[str, Any] = copy.deepcopy(dict(raw_prediction))
+
+        prediction_market = str(prediction.get("market", runtime.market)).strip().upper()
+        if prediction_market != runtime.market:
+            raise ValueError("The model prediction belongs to a different MARKET.")
+
+        reported_decision_time = _timestamp_seconds(
+            prediction.get("decision_time", prediction.get("target_time"))
+        )
+        feature_as_of_time = _timestamp_seconds(
+            prediction.get("feature_as_of_time", prediction.get("decision_time"))
+        )
+        if reported_decision_time != decision_time or feature_as_of_time is None or feature_as_of_time > decision_time:
+            raise ValueError("The model prediction does not match the current point-in-time decision.")
+
+        action = str(prediction.get("action", "WAIT")).strip().upper()
+        if action not in {"WAIT", "BUY", "SELL"}:
+            raise ValueError("The model returned an unsupported action.")
+
+        confidence = safe_float(prediction.get("confidence"))
+        if confidence is None or not 0.0 <= confidence <= 1.0:
+            raise ValueError("The model returned an invalid confidence value.")
+        if threshold is not None and confidence < threshold:
+            action = "WAIT"
+            prediction["action"] = "WAIT"
+            prediction["status"] = "NO_TRADE"
+            prediction["threshold_rejected"] = True
 
         calibrated = bool(prediction.get("is_calibrated", False))
         if require_calibrated and not calibrated:
-            raise ValueError("The approved model has not passed probability calibration.")
-
-        side = normalized_candidate["direction"]
-        action = "BUY" if side == "LONG" else "SELL"
-        if probability < threshold:
             action = "WAIT"
+            prediction["action"] = "WAIT"
+            prediction["status"] = "NO_TRADE"
+            prediction["calibration_rejected"] = True
 
-        setup_quality = normalized_candidate.get("setup_quality_probability")
-        if setup_quality is not None:
-            prediction["setup_quality_probability"] = setup_quality
-            prediction["setup_probability"] = setup_quality
+        reference_price = safe_float(prediction.get("reference_price"))
+        atr = safe_float(prediction.get("atr"))
+        if reference_price is None or reference_price <= 0.0:
+            reference_price = current_price
+        if atr is None or atr <= 0.0:
+            atr = _calculate_atr(active_closed)
+        if atr is None or atr <= 0.0:
+            raise ValueError("The inference result has no valid point-in-time ATR value.")
 
-        prediction["direction"] = side
-        prediction["setup_timeframe"] = normalized_candidate["setup_timeframe"]
-        prediction["entry_timeframe"] = normalized_candidate["entry_timeframe"]
-        prediction["resolution_timeframe"] = normalized_candidate["resolution_timeframe"]
-        prediction["price_offsets_atr"] = {
-            "entry": (normalized_candidate["entry"] - current_price) / atr,
-            "sl": (normalized_candidate["sl"] - current_price) / atr,
-            "tp": (normalized_candidate["tp"] - current_price) / atr,
-            "level": (
-                (normalized_candidate.get("level", normalized_candidate["anchor_price"]) - current_price)
-                / atr
-            ),
-            "focus_1": (
-                (normalized_candidate.get("focus_1", normalized_candidate["entry"]) - current_price)
-                / atr
-            ),
-            "focus_2": (
-                (normalized_candidate.get("focus_2", normalized_candidate["entry"]) - current_price)
-                / atr
-            ),
-            "breakout": (normalized_candidate["breakout"] - current_price) / atr,
-        }
-        prediction["pattern_id"] = normalized_candidate.get("pattern_id")
-        prediction["linked_pattern_ids"] = copy.deepcopy(
-            normalized_candidate.get("linked_pattern_ids", [])
-        )
+        action_probabilities = prediction.get("action_probabilities")
+        if not isinstance(action_probabilities, Mapping):
+            raise ValueError("The model did not return WAIT/BUY/SELL probabilities.")
+        normalized_probabilities: Dict[str, float] = {}
+        for name in ("WAIT", "BUY", "SELL"):
+            value = safe_float(action_probabilities.get(name))
+            if value is None or not 0.0 <= value <= 1.0:
+                raise ValueError(f"The model returned an invalid {name} probability.")
+            normalized_probabilities[name] = value
+        if not math.isclose(sum(normalized_probabilities.values()), 1.0, rel_tol=1e-4, abs_tol=1e-4):
+            raise ValueError("The model action probabilities do not sum to one.")
 
+        entry = safe_float(prediction.get("entry", prediction.get("entry_price")))
+        stop_loss = safe_float(prediction.get("stop_loss", prediction.get("sl")))
+        take_profit = safe_float(prediction.get("take_profit", prediction.get("tp")))
+
+        if action in {"BUY", "SELL"}:
+            if entry is None or stop_loss is None or take_profit is None:
+                raise ValueError("A BUY/SELL prediction must contain ENTRY, SL and TP prices.")
+            if min(entry, stop_loss, take_profit) <= 0.0:
+                raise ValueError("Predicted trade prices must be positive.")
+            if action == "BUY" and not stop_loss < entry < take_profit:
+                raise ValueError("Predicted BUY levels do not satisfy SL < ENTRY < TP.")
+            if action == "SELL" and not take_profit < entry < stop_loss:
+                raise ValueError("Predicted SELL levels do not satisfy TP < ENTRY < SL.")
+            entry_offset = (entry - reference_price) / atr
+            stop_offset = (stop_loss - reference_price) / atr
+            target_offset = (take_profit - reference_price) / atr
+        else:
+            entry = stop_loss = take_profit = None
+            entry_offset = stop_offset = target_offset = None
+
+        # Compatibility aliases consumed by the existing trading.py execution path.
+        # These anchors are display references only; the model predicts ENTRY, SL and TP.
+        prediction.update({
+            "setup_probability": confidence,
+            "setup_quality_probability": confidence,
+            "direction_probabilities": copy.deepcopy(normalized_probabilities),
+            "setup_timeframe": active_timeframe,
+            "entry_timeframe": active_timeframe,
+            "decision_time": decision_time,
+            "price_offsets_atr": {
+                "entry": entry_offset,
+                "sl": stop_offset,
+                "tp": target_offset,
+                "level": 0.0,
+                "focus_1": 0.0,
+                "focus_2": 0.0,
+                "breakout": 0.0,
+            },
+        })
+        if prediction.get("predicted_probability_at_entry") is None:
+            prediction["predicted_probability_at_entry"] = prediction.get("tp_before_sl_probability")
+        prediction.setdefault("predicted_at", prediction.get("prediction_time", decision_time))
+        prediction.setdefault("model_filename", selection["model_filename"])
+        prediction.setdefault("model_version_id", selection["model_version_id"])
+
+        session.model_available = True
         session.last_model_signal = {
             "time": decision_time,
-            "price": current_price,
-            "current_price": current_price,
+            "decision_time": decision_time,
+            "price": reference_price,
+            "current_price": reference_price,
             "atr": atr,
+            "action": action,
             "prediction": copy.deepcopy(prediction),
-            "candidate_setup": copy.deepcopy(normalized_candidate),
+            "model_filename": prediction.get("model_filename"),
+            "model_version_id": prediction.get("model_version_id"),
+            "status": "WAIT" if action == "WAIT" else "TRADE_PROPOSAL",
         }
-        session.model_available = True
+        session.last_prediction = copy.deepcopy(prediction)
+        session.last_prediction_time = decision_time
 
-        reason = (
-            f"{side} candidate | TP-before-SL probability: {probability:.2%} "
-            f"(threshold: {threshold:.2%})"
-        )
+        if candidate_setup is not None:
+            prediction["legacy_candidate_ignored"] = True
+
+        if action == "WAIT":
+            reason = "The autonomous model returned WAIT."
+        else:
+            reason = (
+                f"Autonomous {action} decision | confidence: {confidence:.2%}"
+                f" | ENTRY: {entry:.8g} | SL: {stop_loss:.8g} | TP: {take_profit:.8g}"
+            )
         if not calibrated:
-            reason += " | probability is not calibrated"
-        if setup_quality is None:
-            reason += " | setup quality score not supplied"
+            reason += " | confidence calibration is not verified"
 
         return {
             "action": action,
             "reason": reason,
-            "levels": session.major_levels,
+            "levels": copy.deepcopy(session.major_levels),
             "model_available": True,
-            "probability": probability,
-            "tp_before_sl_probability": probability,
-            "predicted_probability_at_entry": prediction.get(
-                "predicted_probability_at_entry"
-            ),
-            "probability_calibrated": calibrated,
-            "setup_quality_probability": setup_quality,
-            "setup_timeframe": normalized_candidate["setup_timeframe"],
-            "entry_timeframe": normalized_candidate["entry_timeframe"],
+            "confidence": confidence,
+            "action_probabilities": normalized_probabilities,
             "decision_time": decision_time,
-            "candidate_setup": normalized_candidate,
+            "current_price": reference_price,
+            "atr": atr,
+            "entry": entry,
+            "stop_loss": stop_loss,
+            "take_profit": take_profit,
+            "model_filename": prediction.get("model_filename"),
+            "model_version_id": prediction.get("model_version_id"),
             "prediction": prediction,
+            "legacy_candidate_ignored": candidate_setup is not None,
         }
 
     except Exception as error:
-        session.model_available = True
+        LOGGER.warning(
+            "Autonomous strategy prediction rejected for %s at %s: %s",
+            runtime.market,
+            decision_time,
+            error,
+        )
         session.last_model_signal = {
             "time": decision_time,
+            "decision_time": decision_time,
             "price": current_price,
             "current_price": current_price,
-            "atr": atr,
             "status": "PREDICTION_REJECTED",
             "error": str(error),
         }
         return _wait_decision(
-            f"TP-before-SL inference rejected the candidate: {error}",
+            f"Autonomous inference rejected the decision: {error}",
             session.major_levels,
-            True,
+            False,
             decision_time=decision_time,
             current_price=current_price,
-            atr=atr,
         )
 
 
@@ -1018,7 +1074,9 @@ def evaluate_setup(
     visible_candles: Optional[Sequence[Dict[str, Any]]] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
-    """Evaluate one explicit trade setup using the active TradingBot runtime."""
+    """Compatibility wrapper; supplied setup geometry is ignored by autonomous AI."""
+    if not isinstance(setup, Mapping):
+        raise TypeError("setup must be a mapping.")
     candles = visible_candles
     if candles is None:
         candles = runtime.get_chart_data()
@@ -1052,4 +1110,7 @@ __all__ = [
     "clear_pending_setup",
     "evaluate_setup",
     "evaluate_strategy",
+    "_safe_float",
+    "_recent_swing_setup",
+    "_choose_model_level",
 ]

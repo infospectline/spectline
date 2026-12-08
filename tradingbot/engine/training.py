@@ -69,8 +69,12 @@ except ImportError:
 
 MODULE_SCHEMA_VERSION = 1
 TRAINING_RUN_ARTIFACT_TYPE = "training_run"
-MODEL_TARGET_SCHEMA = "TP_BEFORE_SL_BINARY"
-DATASET_TARGET_NAME = "TP_BEFORE_SL"
+MODEL_FORMAT_VERSION = 5
+MODEL_TARGET_SCHEMA = "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1"
+DATASET_TARGET_NAME = MODEL_TARGET_SCHEMA
+ACTION_CLASSES = ("WAIT", "BUY", "SELL")
+PRICE_TARGET_FIELDS = ("entry", "stop_loss", "take_profit")
+PRICE_TARGET_UNITS = "ATR_OFFSETS_FROM_LAST_CLOSED_CLOSE"
 RUN_EVENT_SCHEMA_VERSION = 1
 
 DEFAULT_EPOCHS = int(getattr(settings_engine, "DEFAULT_EPOCHS", 80)) if settings_engine else 80
@@ -111,6 +115,8 @@ class TrainingConfig:
     batch_size: int = DEFAULT_BATCH_SIZE
     learning_rate: float = DEFAULT_LEARNING_RATE
     weight_decay: float = DEFAULT_WEIGHT_DECAY
+    allow_heuristic_wait_training: bool = False
+    wait_sample_weight: float = 0.25
 
     def __post_init__(self) -> None:
         if isinstance(self.epochs, bool) or not _is_finite(self.epochs):
@@ -131,10 +137,18 @@ class TrainingConfig:
             raise TrainingValidationError("learning_rate must be greater than zero.")
         if float(self.weight_decay) < 0.0:
             raise TrainingValidationError("weight_decay cannot be negative.")
+        if not isinstance(self.allow_heuristic_wait_training, bool):
+            raise TrainingValidationError("allow_heuristic_wait_training must be a boolean.")
+        if isinstance(self.wait_sample_weight, bool) or not _is_finite(self.wait_sample_weight):
+            raise TrainingValidationError("wait_sample_weight must be a finite number greater than zero and at most one.")
+        wait_weight = float(self.wait_sample_weight)
+        if wait_weight <= 0.0 or wait_weight > 1.0:
+            raise TrainingValidationError("wait_sample_weight must be greater than zero and at most one.")
         object.__setattr__(self, "epochs", int(epochs_value))
         object.__setattr__(self, "batch_size", int(batch_value))
         object.__setattr__(self, "learning_rate", float(self.learning_rate))
         object.__setattr__(self, "weight_decay", float(self.weight_decay))
+        object.__setattr__(self, "wait_sample_weight", wait_weight)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -237,14 +251,44 @@ def _load_model_engine() -> Any:
     if __package__:
         candidates.append(f"{__package__}.model")
     candidates.append("engine.model")
+    candidates = list(dict.fromkeys(candidates))
     last_error: Optional[BaseException] = None
     for module_name in candidates:
         try:
             module = importlib.import_module(module_name)
-            if callable(getattr(module, "train_market", None)):
-                return module
         except ImportError as error:
             last_error = error
+            continue
+
+        if not callable(getattr(module, "train_market", None)):
+            continue
+
+        module_schema = str(getattr(module, "MODEL_TARGET_SCHEMA", "")).strip().upper()
+        module_dataset_target = str(getattr(module, "DATASET_TARGET_NAME", "")).strip().upper()
+        module_format_version = getattr(module, "MODEL_FORMAT_VERSION", None)
+        module_actions = tuple(getattr(module, "ACTION_CLASSES", ()))
+        module_price_fields = tuple(getattr(module, "PRICE_TARGET_FIELDS", ()))
+
+        if module_schema != MODEL_TARGET_SCHEMA:
+            raise TrainingDependencyError(
+                "engine.model uses an incompatible target schema. "
+                "The autonomous ACTION/ENTRY/SL/TP model is required."
+            )
+        if module_dataset_target != DATASET_TARGET_NAME:
+            raise TrainingDependencyError("engine.model dataset target does not match the autonomous training contract.")
+        try:
+            compatible_format = int(module_format_version) == MODEL_FORMAT_VERSION
+        except (TypeError, ValueError, OverflowError):
+            compatible_format = False
+        if not compatible_format:
+            raise TrainingDependencyError(
+                f"engine.model format version {module_format_version!r} is incompatible; "
+                f"expected {MODEL_FORMAT_VERSION}."
+            )
+        if module_actions != ACTION_CLASSES or module_price_fields != PRICE_TARGET_FIELDS:
+            raise TrainingDependencyError("engine.model output heads do not match the autonomous training contract.")
+        return module
+
     raise TrainingDependencyError("engine.model.train_market is unavailable.") from last_error
 
 
@@ -847,10 +891,10 @@ def train_market(
     config: Optional[TrainingConfig] = None,
     progress_callback: Optional[Callable[[int, str, str], None]] = None,
 ) -> Dict[str, Any]:
-    """Run the complete TP-before-SL training pipeline for one TradingBot.
+    """Run the complete autonomous multi-output training pipeline for one TradingBot.
 
-    The model engine builds and validates the point-in-time training dataset,
-    fits the scaler on training rows only, trains against the validation split,
+    The model engine builds and validates point-in-time WAIT/BUY/SELL samples,
+    fits the feature scaler on training rows only, trains action and price heads,
     and stores the resulting model as DRAFT. This orchestration layer adds
     per-TradingBot concurrency control and append-only run tracking.
     """
@@ -911,6 +955,8 @@ def train_market(
             "learning_rate": selected_config.learning_rate,
             "weight_decay": selected_config.weight_decay,
             "identity": resolved_identity,
+            "allow_heuristic_wait_training": selected_config.allow_heuristic_wait_training,
+            "wait_sample_weight": selected_config.wait_sample_weight,
         }
 
         model_train_kwargs["progress_callback"] = _build_progress_callback(
@@ -935,8 +981,19 @@ def train_market(
         scaler_section = result_data.get("scaler")
         if not isinstance(training_summary, Mapping):
             raise TrainingValidationError("Training result does not contain a training summary.")
-        if str(training_summary.get("model_target_schema", "")).upper() != MODEL_TARGET_SCHEMA:
-            raise TrainingValidationError("Training result does not use the TP-before-SL binary target schema.")
+        summary_schema = str(training_summary.get("model_target_schema", "")).strip().upper()
+        if summary_schema != MODEL_TARGET_SCHEMA:
+            raise TrainingValidationError(
+                "Training result does not use the autonomous ACTION/ENTRY/SL/TP target schema."
+            )
+        if str(training_summary.get("dataset_target", "")).strip().upper() != DATASET_TARGET_NAME:
+            raise TrainingValidationError("Training result does not contain the expected autonomous dataset target.")
+        if int(training_summary.get("model_format_version", -1)) != MODEL_FORMAT_VERSION:
+            raise TrainingValidationError("Training result uses an incompatible model format version.")
+        returned_actions = tuple(training_summary.get("action_classes", ()))
+        returned_price_fields = tuple(training_summary.get("price_target_fields", ()))
+        if returned_actions != ACTION_CLASSES or returned_price_fields != PRICE_TARGET_FIELDS:
+            raise TrainingValidationError("Training result output heads do not match the autonomous model contract.")
         if not isinstance(model_section, Mapping) or not model_section.get("model_version_id"):
             raise TrainingValidationError("Training result does not contain a registered model version.")
         if str(model_section.get("status", "")).upper() != "DRAFT":
@@ -945,16 +1002,27 @@ def train_market(
             raise TrainingValidationError("Training result does not contain a dataset version.")
         if not isinstance(scaler_section, Mapping) or not scaler_section.get("version_id"):
             raise TrainingValidationError("Training result does not contain a scaler version.")
+        if int(dataset_section.get("sample_count", 0)) <= 0:
+            raise TrainingValidationError("Training result contains an empty autonomous dataset.")
+        if str(scaler_section.get("fit_scope", "")).strip().upper() != "TRAIN_SPLIT_ONLY":
+            raise TrainingValidationError("Training scaler was not fitted exclusively on the TRAIN split.")
 
         validation_available = training_summary.get("validation_available") is True
-        run_status = "COMPLETED" if validation_available else "COMPLETED_WITH_WARNINGS"
-        warnings = list(training_summary.get("training_warnings", []))
+        test_sample_count = int(training_summary.get("test_sample_count", 0) or 0)
+        test_available = test_sample_count > 0
+        run_status = "COMPLETED" if validation_available and test_available else "COMPLETED_WITH_WARNINGS"
+        raw_warnings = training_summary.get("training_warnings", [])
+        warnings = [str(item) for item in raw_warnings] if isinstance(raw_warnings, (list, tuple)) else []
         if not validation_available:
             warnings.append(
                 "No chronological validation rows were available. The checkpoint remains DRAFT and must not be approved without a separate evaluation."
             )
-        if training_summary.get("selection_metric") == "TRAIN_LOG_LOSS_FALLBACK":
-            warnings.append("Early stopping used training loss because validation data was unavailable.")
+        if not test_available:
+            warnings.append(
+                "No independent chronological TEST rows were available. The checkpoint remains DRAFT and must pass a separate out-of-sample evaluation."
+            )
+        if training_summary.get("selection_metric") == "TRAIN_COMBINED_LOSS_FALLBACK":
+            warnings.append("Early stopping used training combined loss because validation data was unavailable.")
         training_summary_data = dict(training_summary)
         training_summary_data["training_warnings"] = list(dict.fromkeys(str(item) for item in warnings))
         result_data["training"] = training_summary_data
@@ -966,6 +1034,9 @@ def train_market(
             "completed_at": _utc_now(),
             "identity": identity_data,
             "target_schema": MODEL_TARGET_SCHEMA,
+            "model_format_version": MODEL_FORMAT_VERSION,
+            "action_classes": list(ACTION_CLASSES),
+            "price_target_fields": list(PRICE_TARGET_FIELDS),
             "approval_status": "NOT_APPROVED",
             "evaluation_required": True,
             "calibration_required": True,
@@ -978,6 +1049,11 @@ def train_market(
             "dataset_version_id": dataset_section.get("version_id"),
             "scaler_version_id": scaler_section.get("version_id"),
             "validation_available": validation_available,
+            "test_available": test_available,
+            "test_sample_count": test_sample_count,
+            "model_format_version": MODEL_FORMAT_VERSION,
+            "action_classes": list(ACTION_CLASSES),
+            "price_target_fields": list(PRICE_TARGET_FIELDS),
             "best_epoch": training_summary_data.get("best_epoch"),
             "validation_metrics": training_summary_data.get("validation_metrics"),
         }
@@ -1000,6 +1076,9 @@ def train_market(
             "identity": identity_data,
             "market": normalized_market,
             "target_schema": MODEL_TARGET_SCHEMA,
+            "model_format_version": MODEL_FORMAT_VERSION,
+            "action_classes": list(ACTION_CLASSES),
+            "price_target_fields": list(PRICE_TARGET_FIELDS),
             "config": selected_config.to_dict(),
             "training_summary": training_summary_data,
             "artifacts": {
@@ -1053,6 +1132,9 @@ def train_market(
                 "identity": identity_data,
                 "market": normalized_market,
                 "target_schema": MODEL_TARGET_SCHEMA,
+                "model_format_version": MODEL_FORMAT_VERSION,
+                "action_classes": list(ACTION_CLASSES),
+                "price_target_fields": list(PRICE_TARGET_FIELDS),
                 "config": selected_config.to_dict(),
                 "failure": failure_details,
             }
@@ -1192,8 +1274,12 @@ def verify_training_run(
 __all__ = [
     "MODULE_SCHEMA_VERSION",
     "TRAINING_RUN_ARTIFACT_TYPE",
+    "MODEL_FORMAT_VERSION",
     "MODEL_TARGET_SCHEMA",
     "DATASET_TARGET_NAME",
+    "ACTION_CLASSES",
+    "PRICE_TARGET_FIELDS",
+    "PRICE_TARGET_UNITS",
     "TrainingError",
     "TrainingValidationError",
     "TrainingDependencyError",

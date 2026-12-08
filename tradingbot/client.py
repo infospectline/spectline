@@ -6,8 +6,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -71,6 +74,10 @@ DATA_ROOT = Path(
 MANUAL_SETUP_ROOT = (BASE_DIR / MANUAL_SETUP_DIRECTORY_NAME).resolve()
 AI_SETUP_ROOT = (BASE_DIR / AI_SETUP_DIRECTORY_NAME).resolve()
 MODELS_ROOT = (BASE_DIR / MODELS_DIRECTORY_NAME).resolve()
+
+# MODELS_ROOT is the shared base directory. Identity-aware model artifacts live
+# one level below it, inside MODELS/<MARKET>/.
+MODELS_BASE_ROOT = MODELS_ROOT
 
 # Backward-compatible name used by the existing AI engine settings module.
 TRADING_SETUP_ROOT = MANUAL_SETUP_ROOT
@@ -277,12 +284,13 @@ class ClientPaths:
     manual_setup_root: Path
     ai_setup_root: Path
     learning_setups_file: Path
+    models_base_root: Path
     models_root: Path
     results_root: Path
     runtime_root: Path
 
     def model_dir(self, version: Optional[str] = None) -> Path:
-        """Return the shared customer MODELS directory containing .pth files."""
+        """Return the MODELS/<MARKET> directory containing this market's models."""
         if version is not None:
             version_number = _validate_path_component(
                 version,
@@ -299,7 +307,7 @@ class ClientPaths:
         version: Optional[str] = None,
         filename: str = DEFAULT_MODEL_FILENAME,
     ) -> Path:
-        """Return a final .pth model file directly inside MODELS."""
+        """Return a final .pth model file directly inside MODELS/<MARKET>."""
         if filename == DEFAULT_MODEL_FILENAME:
             model_stem = self.identity.market.lower()
 
@@ -329,7 +337,7 @@ class ClientPaths:
             if Path(safe_filename).suffix.lower() != ".pth":
                 raise ValueError("model filename must have a .pth extension.")
 
-        return self.models_root / safe_filename
+        return self.model_dir(version) / safe_filename
 
     def ai_setup_path(self, model_filename: str) -> Path:
         """Return the JSON trade-history file paired with one .pth model."""
@@ -361,15 +369,16 @@ def get_client_paths(identity: ClientIdentity) -> ClientPaths:
 
     manual_setup_root = customer_root / MANUAL_SETUP_DIRECTORY_NAME
     ai_setup_root = customer_root / AI_SETUP_DIRECTORY_NAME
-    models_root = customer_root / MODELS_DIRECTORY_NAME
+    models_base_root = customer_root / MODELS_DIRECTORY_NAME
+    models_root = models_base_root / identity.market
 
     # Manual setup files remain separated by market inside the manual folder.
     learning_setups_file = (
         manual_setup_root / identity.market / DEFAULT_SETUP_FILENAME
     )
 
-    # Keep temporary runtime data market-scoped while model checkpoints stay flat.
-    runtime_root = models_root / identity.market / "RUNTIME"
+    # Models and temporary runtime data share the market-specific directory.
+    runtime_root = models_root / "RUNTIME"
 
     return ClientPaths(
         identity=identity,
@@ -380,6 +389,7 @@ def get_client_paths(identity: ClientIdentity) -> ClientPaths:
         manual_setup_root=manual_setup_root,
         ai_setup_root=ai_setup_root,
         learning_setups_file=learning_setups_file,
+        models_base_root=models_base_root,
         models_root=models_root,
         results_root=runtime_root,
         runtime_root=runtime_root,
@@ -418,6 +428,165 @@ def _migrate_legacy_web_manual_setup(paths: ClientPaths) -> None:
         legacy_file.replace(new_file)
 
 
+def _sha256_file(path: Path) -> str:
+    """Return the SHA-256 digest of a file without loading it into memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as file_handle:
+        for chunk in iter(lambda: file_handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _copy_legacy_model_without_overwrite(source: Path, destination: Path) -> bool:
+    """Copy one legacy model while preserving the original file and any target."""
+    if source.is_symlink() or not source.is_file():
+        return False
+
+    source_hash = _sha256_file(source)
+
+    if destination.exists():
+        if destination.is_symlink() or not destination.is_file():
+            raise RuntimeError(
+                f"Cannot migrate model because the destination is not a regular file: {destination}"
+            )
+        if _sha256_file(destination) != source_hash:
+            raise RuntimeError(
+                "A legacy model conflicts with a different file already present in "
+                f"the market directory: {destination}. Both files were preserved."
+            )
+        return False
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Optional[Path] = None
+
+    try:
+        file_descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{destination.name}.migration-",
+            suffix=".tmp",
+            dir=str(destination.parent),
+        )
+        temporary_path = Path(temporary_name)
+
+        with source.open("rb") as source_handle, os.fdopen(
+            file_descriptor,
+            "wb",
+        ) as target_handle:
+            shutil.copyfileobj(source_handle, target_handle, length=1024 * 1024)
+            target_handle.flush()
+            os.fsync(target_handle.fileno())
+
+        try:
+            shutil.copystat(source, temporary_path, follow_symlinks=False)
+        except OSError:
+            pass
+
+        if _sha256_file(temporary_path) != source_hash:
+            raise RuntimeError(
+                f"The copied model failed SHA-256 verification: {source.name}"
+            )
+
+        try:
+            # Linking a same-directory temporary file creates the destination
+            # atomically and never overwrites a model created by another process.
+            os.link(temporary_path, destination)
+        except FileExistsError:
+            if destination.is_symlink() or not destination.is_file():
+                raise RuntimeError(
+                    f"A conflicting destination appeared during model migration: {destination}"
+                )
+            if _sha256_file(destination) != source_hash:
+                raise RuntimeError(
+                    "A different model appeared during migration. The legacy file "
+                    f"was preserved: {source}"
+                )
+            return False
+        except OSError:
+            # Some filesystems do not support hard links. Use exclusive creation
+            # as a safe fallback, then verify the completed destination.
+            try:
+                with destination.open("xb") as target_handle, temporary_path.open(
+                    "rb"
+                ) as source_handle:
+                    shutil.copyfileobj(source_handle, target_handle, length=1024 * 1024)
+                    target_handle.flush()
+                    os.fsync(target_handle.fileno())
+            except FileExistsError:
+                if (
+                    destination.is_symlink()
+                    or not destination.is_file()
+                    or _sha256_file(destination) != source_hash
+                ):
+                    raise RuntimeError(
+                        f"A conflicting destination appeared during model migration: {destination}"
+                    )
+                return False
+            except Exception:
+                destination.unlink(missing_ok=True)
+                raise
+
+        if _sha256_file(destination) != source_hash:
+            destination.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"The migrated model failed SHA-256 verification: {destination}"
+            )
+
+        return True
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def _migrate_legacy_model_files(paths: ClientPaths) -> int:
+    """Copy legacy flat model files into MODELS/<MARKET> without deleting originals.
+
+    Only names that explicitly identify this market are migrated. Ambiguous files
+    such as model.pth are left untouched because their market cannot be inferred
+    safely from the filename alone.
+    """
+    legacy_root = paths.models_base_root
+    market_root = paths.models_root
+
+    if not legacy_root.is_dir() or legacy_root.resolve() == market_root.resolve():
+        return 0
+
+    market_stem = paths.identity.market.lower()
+    filename_pattern = re.compile(
+        rf"^{re.escape(market_stem)}(?:_(?P<version>[0-9]+))?\.pth$",
+        re.IGNORECASE,
+    )
+
+    migrated = 0
+    for source in sorted(legacy_root.iterdir(), key=lambda item: item.name.casefold()):
+        if source.is_symlink() or not source.is_file():
+            continue
+
+        match = filename_pattern.fullmatch(source.name)
+        if match is None:
+            continue
+
+        version = match.group("version")
+        destination_name = (
+            f"{market_stem}.pth"
+            if version is None
+            else f"{market_stem}_{int(version)}.pth"
+        )
+        destination = market_root / destination_name
+
+        if _copy_legacy_model_without_overwrite(source, destination):
+            migrated += 1
+
+    return migrated
+
+
+def _natural_model_sort_key(path: Path) -> Tuple[Any, ...]:
+    """Sort model filenames naturally so version 10 follows version 9."""
+    parts = re.split(r"([0-9]+)", path.name.casefold())
+    return tuple(
+        (1, int(part)) if part.isdigit() else (0, part)
+        for part in parts
+    )
+
+
 def ensure_client_directories(identity: ClientIdentity) -> ClientPaths:
     """Create customer setup/model/runtime folders and perform safe migration."""
     _migrate_legacy_local_manual_setup_root()
@@ -428,10 +597,16 @@ def ensure_client_directories(identity: ClientIdentity) -> ClientPaths:
     for directory in (
         paths.learning_setups_file.parent,
         paths.ai_setup_root,
+        paths.models_base_root,
         paths.models_root,
         paths.runtime_root,
     ):
         directory.mkdir(parents=True, exist_ok=True)
+
+    # Copy matching flat legacy checkpoints into MODELS/<MARKET>. Originals are
+    # intentionally retained so existing version manifests and recovery paths
+    # continue to reference valid files during the staged migration.
+    _migrate_legacy_model_files(paths)
 
     return paths
 
@@ -479,8 +654,28 @@ def get_model_dir(
     identity: ClientIdentity,
     version: Optional[str] = None,
 ) -> Path:
-    """Return the flat MODELS directory for one customer."""
+    """Return MODELS/<MARKET> for one customer and market."""
     return get_client_paths(identity).model_dir(version)
+
+
+def list_model_files(identity: ClientIdentity) -> Tuple[Path, ...]:
+    """Return direct .pth files for one market, sorted by natural filename order."""
+    paths = ensure_client_directories(identity)
+    model_directory = paths.model_dir()
+
+    if model_directory.is_symlink():
+        raise RuntimeError(
+            f"The market model directory must not be a symbolic link: {model_directory}"
+        )
+
+    model_files = [
+        item
+        for item in model_directory.iterdir()
+        if item.is_file()
+        and not item.is_symlink()
+        and item.suffix.lower() == ".pth"
+    ]
+    return tuple(sorted(model_files, key=_natural_model_sort_key))
 
 
 def get_model_path(
@@ -488,7 +683,7 @@ def get_model_path(
     version: Optional[str] = None,
     filename: str = DEFAULT_MODEL_FILENAME,
 ) -> Path:
-    """Return a model checkpoint path inside the customer's MODELS folder."""
+    """Return a model checkpoint path inside MODELS/<MARKET>."""
     return get_client_paths(identity).model_path(
         version=version,
         filename=filename,
@@ -516,6 +711,7 @@ __all__ = [
     "MANUAL_SETUP_ROOT",
     "AI_SETUP_ROOT",
     "MODELS_ROOT",
+    "MODELS_BASE_ROOT",
     "TRADING_SETUP_ROOT",
     "CHARTS_ROOT",
     "SUPPORTED_TIMEFRAMES",
@@ -530,6 +726,7 @@ __all__ = [
     "get_learning_setups_path",
     "get_ai_setup_path",
     "get_model_dir",
+    "list_model_files",
     "get_model_path",
     "get_results_dir",
     "get_runtime_dir",

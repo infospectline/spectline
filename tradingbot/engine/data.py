@@ -46,7 +46,10 @@ except ImportError:
 # MODULE CONFIGURATION
 # ============================================================================
 
-DATA_BUNDLE_SCHEMA_VERSION = 2
+DATA_BUNDLE_SCHEMA_VERSION = 3
+DECISION_TIMELINE_SCHEMA_VERSION = 1
+DEFAULT_NO_TRADE_SAMPLE_EVERY = 24
+DEFAULT_NO_TRADE_EXCLUSION_SECONDS = 1800
 _SAFE_FOLDER_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _VALID_ZONE_TYPES = frozenset({"SUPPORT", "RESISTANCE"})
 _VALID_OUTCOMES = frozenset({"TP", "SL"})
@@ -1144,6 +1147,277 @@ def select_required_timeframes(setups_or_timeframes: Iterable[Any]) -> List[str]
     return [timeframe for timeframe in SUPPORTED_TIMEFRAMES if timeframe in requested]
 
 
+def _select_decision_timeframe(
+    candles_by_timeframe: Mapping[str, Sequence[Candle]],
+    preferred_timeframe: Optional[str] = None,
+) -> Optional[str]:
+    """Select the chart timeframe used to enumerate autonomous decisions."""
+    if preferred_timeframe is not None:
+        normalized = str(preferred_timeframe).strip().upper()
+        if normalized not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported decision timeframe '{normalized}' for the current runtime."
+            )
+        if not candles_by_timeframe.get(normalized):
+            raise DataBundleError(
+                f"No historical candles are available for decision timeframe {normalized}."
+            )
+        return normalized
+
+    available = [
+        timeframe
+        for timeframe in SUPPORTED_TIMEFRAMES
+        if candles_by_timeframe.get(timeframe)
+    ]
+    if not available:
+        return None
+
+    return min(
+        available,
+        key=lambda timeframe: (
+            int(TIMEFRAME_SECONDS[timeframe]),
+            SUPPORTED_TIMEFRAMES.index(timeframe),
+        ),
+    )
+
+
+def _build_decision_timeline(
+    candles_by_timeframe: Mapping[str, Sequence[Candle]],
+    setups: Sequence[UserSetup],
+    decision_timeframe: Optional[str],
+) -> List[Dict[str, Any]]:
+    """Create chronological decision timestamps without copying future candles."""
+    if decision_timeframe is None:
+        return []
+
+    duration = int(TIMEFRAME_SECONDS[decision_timeframe])
+    source_candles = list(candles_by_timeframe.get(decision_timeframe, []))
+    source_close_times = [int(candle.time) + duration for candle in source_candles]
+    points: Dict[int, Dict[str, Any]] = {}
+
+    for index, candle in enumerate(source_candles):
+        decision_time = int(candle.time) + duration
+        points[decision_time] = {
+            "decision_time": decision_time,
+            "source_timeframe": decision_timeframe,
+            "source_candle_time": int(candle.time),
+            "source_candle_index": index,
+            "sample_origin": "HISTORICAL_CANDLE_CLOSE",
+            "manual_setup_ids": [],
+        }
+
+    last_market_time = source_close_times[-1] if source_close_times else None
+
+    for setup in setups:
+        decision_time = setup.decision_time
+        if decision_time is None:
+            continue
+        decision_time = int(decision_time)
+        if last_market_time is not None and decision_time > last_market_time:
+            continue
+
+        point = points.get(decision_time)
+        if point is None:
+            base_index = bisect_right(source_close_times, decision_time) - 1
+            source_candle_time = (
+                int(source_candles[base_index].time)
+                if base_index >= 0
+                else None
+            )
+            point = {
+                "decision_time": decision_time,
+                "source_timeframe": decision_timeframe,
+                "source_candle_time": source_candle_time,
+                "source_candle_index": base_index if base_index >= 0 else None,
+                "sample_origin": "MANUAL_SETUP_DECISION",
+                "manual_setup_ids": [],
+            }
+            points[decision_time] = point
+
+        point["manual_setup_ids"].append(int(setup.id))
+
+    timeline: List[Dict[str, Any]] = []
+    for decision_time in sorted(points):
+        point = points[decision_time]
+        setup_ids = sorted(set(int(value) for value in point["manual_setup_ids"]))
+        source_candle_time = point.get("source_candle_time")
+        available_base_count = bisect_right(source_close_times, decision_time)
+        timeline.append(
+            {
+                "decision_time": int(decision_time),
+                "feature_cutoff_time": int(decision_time),
+                "source_timeframe": decision_timeframe,
+                "source_candle_time": source_candle_time,
+                "source_candle_index": point.get("source_candle_index"),
+                "sample_origin": point["sample_origin"],
+                "sample_type": "MANUAL_TRADE" if setup_ids else "MARKET_CONTEXT",
+                "manual_setup_ids": setup_ids,
+                "has_manual_trade": bool(setup_ids),
+                "available_source_candle_count": int(available_base_count),
+                "has_closed_source_candle": bool(available_base_count),
+                "point_in_time_policy": "CLOSED_CANDLES_ONLY",
+            }
+        )
+
+    return timeline
+
+
+def _build_manual_trade_targets(
+    setups: Sequence[UserSetup],
+    identity_payload: Mapping[str, str],
+) -> List[Dict[str, Any]]:
+    """Project manual Learning trades into target-only records for the new model."""
+    targets: List[Dict[str, Any]] = []
+    for setup in setups:
+        direction = "BUY" if setup.direction == "LONG" else "SELL" if setup.direction == "SHORT" else None
+        decision_time = setup.decision_time
+        entry_time = setup.entry_candle_time
+        valid_prices = all(
+            value is not None and math.isfinite(float(value)) and float(value) > 0.0
+            for value in (setup.entry, setup.sl, setup.tp)
+        )
+        geometry_valid = False
+        if valid_prices and direction == "BUY":
+            geometry_valid = float(setup.sl) < float(setup.entry) < float(setup.tp)
+        elif valid_prices and direction == "SELL":
+            geometry_valid = float(setup.tp) < float(setup.entry) < float(setup.sl)
+
+        validation_errors = list(setup.validation_errors) + list(setup.label_validation_errors)
+        if decision_time is None:
+            validation_errors.append("Manual trade has no valid decision_time.")
+        if entry_time is None:
+            validation_errors.append("Manual trade has no valid entry_time.")
+        if decision_time is not None and entry_time is not None and decision_time > entry_time:
+            validation_errors.append("Manual trade decision_time is after entry_time.")
+        if not valid_prices:
+            validation_errors.append("Manual trade requires positive finite ENTRY, SL and TP prices.")
+        elif not geometry_valid:
+            validation_errors.append("Manual trade ENTRY, SL and TP do not match its direction.")
+
+        targets.append(
+            {
+                "sample_id": f"MANUAL:{setup.id}",
+                "setup_id": int(setup.id),
+                **dict(identity_payload),
+                "decision_time": int(decision_time) if decision_time is not None else None,
+                "entry_time": int(entry_time) if entry_time is not None else None,
+                "action_target": direction,
+                "entry_target": float(setup.entry) if setup.entry is not None else None,
+                "stop_loss_target": float(setup.sl) if setup.sl is not None else None,
+                "take_profit_target": float(setup.tp) if setup.tp is not None else None,
+                "end_time": int(setup.end_time) if setup.end_time is not None else None,
+                "outcome_target": setup.actual_outcome,
+                "outcome_status": setup.outcome_status,
+                "target_source": "MANUAL_LEARNING_SETUP",
+                "training_eligible": not validation_errors,
+                "outcome_eligible": bool(setup.has_known_outcome),
+                "validation_errors": sorted(set(validation_errors)),
+            }
+        )
+
+    return targets
+
+
+def _generate_no_trade_candidates(
+    market: str,
+    candles_by_timeframe: Mapping[str, Sequence[Candle]],
+    setups: Sequence[UserSetup],
+    decision_timeframe: Optional[str],
+    *,
+    sample_every: int,
+    exclusion_seconds: int,
+    identity_payload: Mapping[str, str],
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Build market-only candidate times without assigning WAIT labels prematurely."""
+    if decision_timeframe is None:
+        return [], ["No decision timeframe is available for no-trade sampling."]
+
+    if isinstance(sample_every, bool) or int(sample_every) <= 0:
+        raise ValueError("no_trade_sample_every must be a positive integer.")
+    if isinstance(exclusion_seconds, bool) or int(exclusion_seconds) < 0:
+        raise ValueError("no_trade_exclusion_seconds must be non-negative.")
+
+    generator, issue = _load_optional_engine_function("dataset", "make_negative_times")
+    if generator is None:
+        return [], [issue or "No-trade candidate generation is unavailable."]
+
+    try:
+        raw_candidates = _invoke_with_supported_keywords(
+            generator,
+            candles_by_timeframe=candles_by_timeframe,
+            market=market,
+            setups=setups,
+            timeframe=decision_timeframe,
+            sample_every=int(sample_every),
+            exclusion_seconds=int(exclusion_seconds),
+        )
+    except Exception as error:
+        return [], [f"Could not generate no-trade candidates: {error}"]
+
+    if not isinstance(raw_candidates, Sequence) or isinstance(raw_candidates, (str, bytes)):
+        return [], ["The no-trade candidate generator returned an invalid value."]
+
+    decision_candles = list(candles_by_timeframe.get(decision_timeframe, []))
+    decision_duration = int(TIMEFRAME_SECONDS[decision_timeframe])
+    latest_market_time = (
+        int(decision_candles[-1].time) + decision_duration
+        if decision_candles
+        else None
+    )
+    positive_times = {
+        int(value)
+        for setup in setups
+        for value in (setup.decision_time, setup.entry_candle_time)
+        if value is not None
+    }
+    active_intervals: List[Tuple[int, int]] = []
+    for setup in setups:
+        entry_time = setup.entry_candle_time
+        start_time = setup.decision_time if setup.decision_time is not None else entry_time
+        if start_time is None:
+            continue
+        close_time = setup.end_time if setup.end_time is not None else latest_market_time
+        if close_time is not None and int(close_time) >= int(start_time):
+            active_intervals.append((int(start_time), int(close_time)))
+
+    candidates: List[Dict[str, Any]] = []
+    seen: set[int] = set()
+    for raw in raw_candidates:
+        if not isinstance(raw, Mapping):
+            continue
+        decision_time = parse_timestamp(raw.get("decision_time"))
+        if decision_time is None or decision_time in seen:
+            continue
+        if any(
+            abs(decision_time - positive_time) <= int(exclusion_seconds)
+            for positive_time in positive_times
+        ):
+            continue
+        if latest_market_time is not None and decision_time > latest_market_time:
+            continue
+        if any(start <= decision_time <= stop for start, stop in active_intervals):
+            continue
+        seen.add(decision_time)
+        record = copy.deepcopy(dict(raw))
+        record.update(dict(identity_payload))
+        record.update(
+            {
+                "sample_id": f"NO_TRADE:{market}:{decision_time}",
+                "decision_time": int(decision_time),
+                "sample_type": "NO_TRADE_CANDIDATE",
+                "target": None,
+                "action_target": None,
+                "label_status": "UNLABELLED_REQUIRES_WAIT_POLICY",
+                "training_eligible": False,
+                "target_source": None,
+            }
+        )
+        candidates.append(record)
+
+    candidates.sort(key=lambda item: int(item["decision_time"]))
+    return candidates, []
+
+
 # ============================================================================
 # OPTIONAL ENGINE MODULE INTEGRATION
 # ============================================================================
@@ -1326,20 +1600,31 @@ def _project_record(
     return projected
 
 
+
 def _load_market_memory(
     market: str,
     setups: Sequence[UserSetup],
+    decision_times: Optional[Sequence[int]] = None,
+    required_timeframes: Optional[Sequence[str]] = None,
 ) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, List[Dict[str, Any]]], Dict[str, Any], List[str]]:
-    """Load market patterns and events, retaining only records known at each setup."""
-    decision_times = [
-        int(setup.decision_time)
-        for setup in setups
-        if setup.decision_time is not None
-    ]
-    if not decision_times:
+
+    """Load market patterns and events known by the latest training decision."""
+    if decision_times is None:
+        resolved_decision_times = [
+            int(setup.decision_time)
+            for setup in setups
+            if setup.decision_time is not None
+        ]
+    else:
+        resolved_decision_times = []
+        for value in decision_times:
+            parsed = parse_timestamp(value)
+            if parsed is not None:
+                resolved_decision_times.append(parsed)
+    if not resolved_decision_times:
         return {}, {}, {"pattern_count": 0, "event_count": 0, "skipped_without_recognition_time": 0}, []
 
-    maximum_decision_time = max(decision_times)
+    maximum_decision_time = max(resolved_decision_times)
     storage_module, module_issue = _load_optional_engine_module("storage")
     if storage_module is None:
         return {}, {}, {}, [module_issue or "Historical storage module is unavailable."]
@@ -1359,11 +1644,20 @@ def _load_market_memory(
 
     patterns_by_timeframe: Dict[str, List[Dict[str, Any]]] = {}
     events_by_timeframe: Dict[str, List[Dict[str, Any]]] = {}
+
+
+    # Restrict market-memory reads to the timeframes used by the setups.
+    selected_timeframes = (
+        select_required_timeframes(required_timeframes)
+        if required_timeframes is not None
+        else list(SUPPORTED_TIMEFRAMES)
+    )
+
     issues: List[str] = []
     skipped_without_recognition_time = 0
     skipped_invalid_pattern_chronology = 0
 
-    for timeframe in SUPPORTED_TIMEFRAMES:
+    for timeframe in selected_timeframes:
         try:
             raw_patterns = list(
                 _invoke_with_supported_keywords(
@@ -1549,6 +1843,16 @@ def validate_training_data(bundle: Dict[str, Any]) -> Dict[str, Any]:
         "setup_results",
         "report",
     }
+    if int(bundle.get("schema_version", 0) or 0) >= 3:
+        required_keys.update(
+            {
+                "decision_timeframe",
+                "decision_timeline",
+                "manual_trade_targets",
+                "no_trade_candidates",
+                "market_memory_archive",
+            }
+        )
     missing_keys = sorted(required_keys - set(bundle))
     if missing_keys:
         errors.append("Missing bundle keys: " + ", ".join(missing_keys))
@@ -1569,6 +1873,7 @@ def validate_training_data(bundle: Dict[str, Any]) -> Dict[str, Any]:
         if identity.get("market") != bundle.get("market"):
             errors.append("Bundle market does not match its customer identity.")
 
+    identity_for_validation = identity if isinstance(identity, Mapping) else {}
     learning_setups = bundle.get("learning_setups", {})
     if not isinstance(learning_setups, Mapping):
         errors.append("learning_setups must be a dictionary.")
@@ -1710,6 +2015,191 @@ def validate_training_data(bundle: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(setup_labels, list):
         errors.append("setup_labels must be a list.")
 
+    if int(bundle.get("schema_version", 0) or 0) >= 3:
+        normalized_setups = (
+            learning_setups.get("normalized", [])
+            if isinstance(learning_setups, Mapping)
+            else []
+        )
+        known_setup_ids = {
+            int(setup.id)
+            for setup in normalized_setups
+            if getattr(setup, "id", None) is not None
+        }
+
+        decision_timeline = bundle.get("decision_timeline")
+        if not isinstance(decision_timeline, list):
+            errors.append("decision_timeline must be a list.")
+            decision_timeline = []
+        previous_decision_time: Optional[int] = None
+        for index, point in enumerate(decision_timeline):
+            if not isinstance(point, Mapping):
+                errors.append(f"Decision timeline row {index} is not a mapping.")
+                continue
+            decision_time = parse_timestamp(point.get("decision_time"))
+            cutoff_time = parse_timestamp(point.get("feature_cutoff_time"))
+            if decision_time is None or cutoff_time != decision_time:
+                errors.append(f"Decision timeline row {index} has an invalid feature cutoff.")
+                continue
+            if previous_decision_time is not None and decision_time <= previous_decision_time:
+                errors.append("Decision timeline must be strictly chronological and unique.")
+            previous_decision_time = decision_time
+            timeframe = str(point.get("source_timeframe", "")).strip().upper()
+            source_candle_time = parse_timestamp(point.get("source_candle_time"))
+            if timeframe not in TIMEFRAME_SECONDS:
+                errors.append(f"Decision timeline row {index} has an unsupported source timeframe.")
+            elif source_candle_time is not None:
+                if source_candle_time + int(TIMEFRAME_SECONDS[timeframe]) > decision_time:
+                    errors.append(
+                        f"Decision timeline row {index} uses a source candle not closed by its decision time."
+                    )
+            for forbidden in (
+                "entry", "sl", "tp", "entry_target", "stop_loss_target",
+                "take_profit_target", "actual_outcome", "outcome_target",
+                "end_time", "label", "target",
+            ):
+                if forbidden in point:
+                    errors.append(
+                        f"Decision timeline row {index} contains target-only field '{forbidden}'."
+                    )
+            setup_ids = point.get("manual_setup_ids", [])
+            if not isinstance(setup_ids, list):
+                errors.append(f"Decision timeline row {index} manual_setup_ids must be a list.")
+            else:
+                for setup_id in setup_ids:
+                    try:
+                        parsed_id = int(setup_id)
+                    except (TypeError, ValueError, OverflowError):
+                        errors.append(f"Decision timeline row {index} has an invalid manual setup id.")
+                        continue
+                    if parsed_id not in known_setup_ids:
+                        errors.append(
+                            f"Decision timeline row {index} references unknown setup {parsed_id}."
+                        )
+
+        timeline_time_by_setup = {
+            int(setup_id): int(point["decision_time"])
+            for point in decision_timeline
+            if isinstance(point, Mapping)
+            for setup_id in point.get("manual_setup_ids", [])
+            if str(setup_id).strip().isdigit()
+        }
+
+        manual_targets = bundle.get("manual_trade_targets")
+        if not isinstance(manual_targets, list):
+            errors.append("manual_trade_targets must be a list.")
+            manual_targets = []
+        seen_target_ids: set[int] = set()
+        for index, target in enumerate(manual_targets):
+            if not isinstance(target, Mapping):
+                errors.append(f"Manual trade target row {index} is not a mapping.")
+                continue
+            setup_id = target.get("setup_id")
+            try:
+                parsed_setup_id = int(setup_id)
+            except (TypeError, ValueError, OverflowError):
+                errors.append(f"Manual trade target row {index} has an invalid setup_id.")
+                continue
+            if parsed_setup_id in seen_target_ids:
+                errors.append(f"Manual trade target setup_id {parsed_setup_id} is duplicated.")
+            seen_target_ids.add(parsed_setup_id)
+            if parsed_setup_id not in known_setup_ids:
+                errors.append(f"Manual trade target references unknown setup {parsed_setup_id}.")
+            decision_time = parse_timestamp(target.get("decision_time"))
+            entry_time = parse_timestamp(target.get("entry_time"))
+            if decision_time is None or entry_time is None or decision_time > entry_time:
+                errors.append(f"Manual trade target {parsed_setup_id} has invalid decision/entry chronology.")
+            if target.get("action_target") not in {"BUY", "SELL"}:
+                errors.append(f"Manual trade target {parsed_setup_id} has an invalid action_target.")
+            if target.get("training_eligible"):
+                if timeline_time_by_setup.get(parsed_setup_id) != decision_time:
+                    errors.append(
+                        f"Manual trade target {parsed_setup_id} is not aligned with its decision timeline point."
+                    )
+                prices = [
+                    to_float(target.get("entry_target")),
+                    to_float(target.get("stop_loss_target")),
+                    to_float(target.get("take_profit_target")),
+                ]
+                if any(value is None or value <= 0.0 for value in prices):
+                    errors.append(f"Manual trade target {parsed_setup_id} has invalid prices.")
+                elif target.get("action_target") == "BUY" and not prices[1] < prices[0] < prices[2]:
+                    errors.append(f"Manual BUY target {parsed_setup_id} has inconsistent ENTRY/SL/TP levels.")
+                elif target.get("action_target") == "SELL" and not prices[2] < prices[0] < prices[1]:
+                    errors.append(f"Manual SELL target {parsed_setup_id} has inconsistent ENTRY/SL/TP levels.")
+            identity_fields = ("user_id", "market", "strategy_id", "tradingbot_id")
+            for field_name in identity_fields:
+                if target.get(field_name) != identity_for_validation.get(field_name):
+                    errors.append(
+                        f"Manual trade target {parsed_setup_id} has a mismatched {field_name}."
+                    )
+
+        no_trade_candidates = bundle.get("no_trade_candidates")
+        if not isinstance(no_trade_candidates, list):
+            errors.append("no_trade_candidates must be a list.")
+            no_trade_candidates = []
+        previous_no_trade_time: Optional[int] = None
+        for index, candidate in enumerate(no_trade_candidates):
+            if not isinstance(candidate, Mapping):
+                errors.append(f"No-trade candidate row {index} is not a mapping.")
+                continue
+            decision_time = parse_timestamp(candidate.get("decision_time"))
+            if decision_time is None:
+                errors.append(f"No-trade candidate row {index} has an invalid decision_time.")
+                continue
+            if not any(
+                parse_timestamp(point.get("decision_time")) == decision_time
+                for point in decision_timeline
+                if isinstance(point, Mapping)
+            ):
+                errors.append(
+                    f"No-trade candidate row {index} is not represented in decision_timeline."
+                )
+            if previous_no_trade_time is not None and decision_time <= previous_no_trade_time:
+                errors.append("No-trade candidates must be strictly chronological and unique.")
+            previous_no_trade_time = decision_time
+            if candidate.get("target") is not None or candidate.get("action_target") is not None:
+                errors.append(f"No-trade candidate row {index} must remain unlabelled until labels.py assigns WAIT.")
+            if candidate.get("training_eligible") is not False:
+                errors.append(f"No-trade candidate row {index} cannot be training-eligible before target assignment.")
+            identity_fields = ("user_id", "market", "strategy_id", "tradingbot_id")
+            for field_name in identity_fields:
+                if candidate.get(field_name) != identity_for_validation.get(field_name):
+                    errors.append(f"No-trade candidate row {index} has a mismatched {field_name}.")
+
+        archive = bundle.get("market_memory_archive")
+        if not isinstance(archive, Mapping):
+            errors.append("market_memory_archive must be a mapping.")
+        else:
+            maximum_timeline_time = max(
+                (parse_timestamp(point.get("decision_time")) or 0 for point in decision_timeline if isinstance(point, Mapping)),
+                default=0,
+            )
+            for archive_name, time_field in (
+                ("patterns_by_timeframe", "recognized_at"),
+                ("events_by_timeframe", "recognized_at"),
+            ):
+                archive_map = archive.get(archive_name, {})
+                if not isinstance(archive_map, Mapping):
+                    errors.append(f"market_memory_archive.{archive_name} must be a mapping.")
+                    continue
+                for timeframe, records in archive_map.items():
+                    if not isinstance(records, list):
+                        errors.append(f"Market memory archive {archive_name}.{timeframe} must be a list.")
+                        continue
+                    previous_recognition: Optional[int] = None
+                    for record in records:
+                        if not isinstance(record, Mapping):
+                            errors.append(f"Market memory archive {archive_name}.{timeframe} contains an invalid row.")
+                            continue
+                        recognized_at = parse_timestamp(record.get(time_field))
+                        if recognized_at is None or recognized_at > maximum_timeline_time:
+                            errors.append(f"Market memory archive {archive_name}.{timeframe} contains data unavailable by the final decision time.")
+                            continue
+                        if previous_recognition is not None and recognized_at < previous_recognition:
+                            errors.append(f"Market memory archive {archive_name}.{timeframe} is not chronological.")
+                        previous_recognition = recognized_at
+
     return {
         "valid": not errors,
         "errors": errors,
@@ -1724,11 +2214,25 @@ def prepare_training_data(
     tradingbot_id: Optional[str] = None,
     identity: Optional[ClientIdentity] = None,
     point_in_time_candle_limit: int = DEFAULT_POINT_IN_TIME_CANDLE_LIMIT,
+    decision_timeframe: Optional[str] = None,
+    no_trade_sample_every: int = DEFAULT_NO_TRADE_SAMPLE_EVERY,
+    no_trade_exclusion_seconds: int = DEFAULT_NO_TRADE_EXCLUSION_SECONDS,
 ) -> Dict[str, Any]:
-    """Assemble customer setups, market history and strictly point-in-time inputs."""
+    """Assemble full-market history and point-in-time autonomous decision samples.
+
+    Manual Learning trades are projected into a separate target collection.
+    Candle decision points and no-trade candidates contain input metadata only;
+    their WAIT/BUY/SELL targets are assigned later by engine.labels.
+    """
+    if isinstance(point_in_time_candle_limit, bool):
+        raise ValueError("point_in_time_candle_limit must be a positive integer.")
     candle_limit = int(point_in_time_candle_limit)
     if candle_limit <= 0:
         raise ValueError("point_in_time_candle_limit must be greater than zero.")
+    if isinstance(no_trade_sample_every, bool) or int(no_trade_sample_every) <= 0:
+        raise ValueError("no_trade_sample_every must be a positive integer.")
+    if isinstance(no_trade_exclusion_seconds, bool) or int(no_trade_exclusion_seconds) < 0:
+        raise ValueError("no_trade_exclusion_seconds must be non-negative.")
 
     resolved = _resolve_ai_identity(
         market,
@@ -1746,12 +2250,81 @@ def prepare_training_data(
     )
     setups = normalize_learning_setups(raw_records)
 
+    
     required_timeframes = collect_required_timeframes(setups)
+
+    # Load only the timeframes referenced by the Learning setups.
+    # An explicitly requested decision timeframe must also be loaded.
+    load_timeframes = list(required_timeframes)
+
+    if decision_timeframe is not None:
+        requested_decision_timeframe = str(decision_timeframe).strip().upper()
+
+        if requested_decision_timeframe not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported decision timeframe "
+                f"'{requested_decision_timeframe}' for the current runtime."
+            )
+
+        load_timeframes = select_required_timeframes(
+            [*load_timeframes, requested_decision_timeframe]
+        )
+
     candles_by_timeframe, history_reports, history_issues = _load_historical_data(
         normalized_market,
-        required_timeframes,
+        load_timeframes,
         resolved,
     )
+
+
+    selected_decision_timeframe = _select_decision_timeframe(
+        candles_by_timeframe,
+        decision_timeframe,
+    )
+    decision_timeline = _build_decision_timeline(
+        candles_by_timeframe,
+        setups,
+        selected_decision_timeframe,
+    )
+    manual_trade_targets = _build_manual_trade_targets(
+        setups,
+        identity_payload,
+    )
+    timeline_setup_ids = {
+        int(setup_id)
+        for point in decision_timeline
+        for setup_id in point.get("manual_setup_ids", [])
+    }
+    for target in manual_trade_targets:
+        if int(target["setup_id"]) not in timeline_setup_ids:
+            target["training_eligible"] = False
+            target["validation_errors"] = sorted(
+                set(target.get("validation_errors", []))
+                | {"Manual trade has no usable historical decision point."}
+            )
+    no_trade_candidates, no_trade_issues = _generate_no_trade_candidates(
+        normalized_market,
+        candles_by_timeframe,
+        setups,
+        selected_decision_timeframe,
+        sample_every=int(no_trade_sample_every),
+        exclusion_seconds=int(no_trade_exclusion_seconds),
+        identity_payload=identity_payload,
+    )
+
+    no_trade_times = {
+        int(candidate["decision_time"])
+        for candidate in no_trade_candidates
+        if candidate.get("decision_time") is not None
+    }
+    for point in decision_timeline:
+        point["no_trade_sample_candidate"] = int(point["decision_time"]) in no_trade_times
+        if point["manual_setup_ids"]:
+            point["sample_type"] = "MANUAL_TRADE"
+        elif point["no_trade_sample_candidate"]:
+            point["sample_type"] = "NO_TRADE_CANDIDATE"
+        else:
+            point["sample_type"] = "MARKET_CONTEXT"
 
     auto_levels_by_setup, feature_issues = _build_automatic_levels(
         candles_by_timeframe,
@@ -1761,19 +2334,36 @@ def prepare_training_data(
 
     candle_counts = {
         timeframe: len(candles_by_timeframe.get(timeframe, []))
-        for timeframe in required_timeframes
+        for timeframe in load_timeframes
     }
     missing_timeframes = [
         timeframe
         for timeframe in required_timeframes
         if not candles_by_timeframe.get(timeframe)
     ]
+    optional_missing_timeframes = [
+        timeframe
+        for timeframe in load_timeframes
+        if timeframe not in required_timeframes and not candles_by_timeframe.get(timeframe)
+    ]
     coverage_by_timeframe = {
         timeframe: _candle_coverage(candles_by_timeframe.get(timeframe, []))
-        for timeframe in required_timeframes
+        for timeframe in load_timeframes
+    }
+   
+    # Precompute candle close-time indexes only once per timeframe.
+    # These indexes are reused for every Learning setup.
+    close_times_by_timeframe = {
+        timeframe: [
+            int(candle.time) + int(TIMEFRAME_SECONDS[timeframe])
+            for candle in candles_by_timeframe.get(timeframe, [])
+        ]
+        for timeframe in SUPPORTED_TIMEFRAMES
     }
 
     timeframe_data: List[Dict[str, Any]] = []
+    # Full archives are stored once. The dataset builder slices them per decision_time.
+    # This avoids copying thousands of candles for every manual setup.
     point_in_time_candles_by_setup: Dict[str, Dict[str, List[Candle]]] = {}
     history_alignment_issues: List[str] = []
 
@@ -1787,51 +2377,45 @@ def prepare_training_data(
             )
             if timeframe and timeframe in SUPPORTED_TIMEFRAMES
         ]
-        feature_timeframes = list(
-            dict.fromkeys(
-                timeframe
-                for timeframe in (setup.setup_timeframe, setup.entry_timeframe)
-                if timeframe and timeframe in SUPPORTED_TIMEFRAMES
-            )
-        )
-        available_at_decision: Dict[str, Dict[str, Any]] = {}
-        input_candles: Dict[str, List[Candle]] = {}
         decision_time = setup.decision_time
-
-        for timeframe in feature_timeframes:
+        available_at_decision: Dict[str, Dict[str, Any]] = {}
+   
+        for timeframe in SUPPORTED_TIMEFRAMES:
             full_history = candles_by_timeframe.get(timeframe, [])
-            closed_history = candles_available_at(
-                full_history,
-                timeframe,
-                decision_time,
-                max_count=candle_limit,
+            duration = int(TIMEFRAME_SECONDS[timeframe])
+
+            # Reuse the precomputed index instead of rebuilding it per setup.
+            close_times = close_times_by_timeframe[timeframe]
+
+            closed_count = (
+                bisect_right(close_times, int(decision_time))
+                if decision_time is not None
+                else 0
             )
-            input_candles[timeframe] = closed_history
-            duration = TIMEFRAME_SECONDS[timeframe]
-            closed_count = sum(
-                1
-                for candle in full_history
-                if candle.time + duration <= (decision_time if decision_time is not None else -1)
-            )
-            latest_closed = closed_history[-1] if closed_history else None
+            latest_closed = full_history[closed_count - 1] if closed_count > 0 else None
             available_at_decision[timeframe] = {
-                "closed_candle_count": closed_count,
-                "feature_candle_count": len(closed_history),
+                "closed_candle_count": int(closed_count),
+                "feature_candle_count": min(int(closed_count), candle_limit),
                 "latest_closed_candle_time": (
-                    latest_closed.time if latest_closed is not None else None
+                    int(latest_closed.time) if latest_closed is not None else None
                 ),
                 "latest_closed_candle_close_time": (
-                    latest_closed.time + duration if latest_closed is not None else None
+                    int(latest_closed.time) + duration if latest_closed is not None else None
                 ),
+                "available": latest_closed is not None,
             }
 
-            if decision_time is not None and full_history and not closed_count:
+            if (
+                timeframe in setup_required_timeframes
+                and decision_time is not None
+                and full_history
+                and closed_count == 0
+            ):
                 history_alignment_issues.append(
                     f"Setup {setup.id} has no fully closed {timeframe} "
-                    "candle available at its prediction time."
+                    "candle available at its decision time."
                 )
 
-        point_in_time_candles_by_setup[str(setup.id)] = input_candles
         timeframe_data.append(
             {
                 "id": setup.id,
@@ -1841,8 +2425,9 @@ def prepare_training_data(
                 "entry_timeframe": setup.entry_timeframe,
                 "resolution_timeframe": setup.resolution_timeframe,
                 "required_timeframes": setup_required_timeframes,
-                "feature_timeframes": feature_timeframes,
+                "feature_timeframes": list(SUPPORTED_TIMEFRAMES),
                 "available_at_decision": available_at_decision,
+                "feature_candle_limit": candle_limit,
             }
         )
 
@@ -1863,6 +2448,8 @@ def prepare_training_data(
         if result is not None
     ]
 
+    # Keep the legacy binary label records during the engine migration.
+    # engine.labels will replace their use with the autonomous multi-output targets.
     setup_labels = [
         {
             "id": result["id"],
@@ -1878,14 +2465,26 @@ def prepare_training_data(
         for result in setup_results
     ]
 
+    timeline_times = [int(point["decision_time"]) for point in decision_timeline]
+    
     patterns_by_timeframe, events_by_timeframe, market_memory_report, market_memory_issues = (
-        _load_market_memory(normalized_market, setups)
+        _load_market_memory(
+            normalized_market,
+            setups,
+            decision_times=timeline_times,
+            required_timeframes=required_timeframes,
+        )
     )
+
     market_memory_by_setup = _market_memory_by_setup(
         setups,
         patterns_by_timeframe,
         events_by_timeframe,
-    )    
+    )
+    market_memory_archive = {
+        "patterns_by_timeframe": patterns_by_timeframe,
+        "events_by_timeframe": events_by_timeframe,
+    }
 
     invalid_setup_count = sum(1 for setup in setups if setup.validation_errors)
     label_validation_error_count = sum(
@@ -1911,6 +2510,9 @@ def prepare_training_data(
         for levels in auto_levels_by_setup.values()
     )
     prediction_count = len(setup_prediction_records)
+    eligible_manual_target_count = sum(
+        1 for target in manual_trade_targets if target.get("training_eligible")
+    )
 
     pending_components: List[str] = []
     if history_issues:
@@ -1919,24 +2521,34 @@ def prepare_training_data(
         pending_components.append("engine.features")
     if market_memory_issues:
         pending_components.append("engine.storage")
+    if no_trade_issues:
+        pending_components.append("engine.dataset.no_trade_sampling")
 
-    warnings = (
-        history_issues
-        + feature_issues
-        + market_memory_issues
-    )
-    
+    warnings = history_issues + feature_issues + market_memory_issues + no_trade_issues
+    if optional_missing_timeframes:
+        warnings.append(
+            "Optional feature history is missing for: "
+            + ", ".join(optional_missing_timeframes)
+            + ". Missing timeframe feature blocks will be zero-filled."
+        )
     if market_memory_report and not market_memory_report.get("pattern_count"):
         warnings.append("No recognized market pattern occurrences are available in storage.")
     if market_memory_report and not market_memory_report.get("event_count"):
         warnings.append("No recognized market events are available in storage.")
     if label_validation_error_count:
         warnings.append(
-            f"{label_validation_error_count} trade-label issue(s) were excluded from binary labels."
+            f"{label_validation_error_count} trade-label issue(s) were excluded from legacy binary labels."
+        )
+    ineligible_target_count = len(manual_trade_targets) - eligible_manual_target_count
+    if ineligible_target_count:
+        warnings.append(
+            f"{ineligible_target_count} manual trade target(s) require correction before autonomous training."
         )
 
     ready_for_next_stage = (
         bool(setups)
+        and bool(decision_timeline)
+        and eligible_manual_target_count > 0
         and invalid_setup_count == 0
         and not missing_timeframes
         and not history_alignment_issues
@@ -1950,11 +2562,23 @@ def prepare_training_data(
         "valid_setup_count": len(setups) - invalid_setup_count,
         "invalid_setup_count": invalid_setup_count,
         "required_timeframes": list(required_timeframes),
-        "loaded_timeframes": sorted(candles_by_timeframe),
+        "loaded_timeframes": [
+            timeframe for timeframe in load_timeframes if candles_by_timeframe.get(timeframe)
+        ],
+        "feature_timeframes": list(SUPPORTED_TIMEFRAMES),
+        "decision_timeframe": selected_decision_timeframe,
+        "decision_timeline_schema_version": DECISION_TIMELINE_SCHEMA_VERSION,
+        "decision_point_count": len(decision_timeline),
+        "manual_trade_target_count": len(manual_trade_targets),
+        "eligible_manual_trade_target_count": eligible_manual_target_count,
+        "no_trade_candidate_count": len(no_trade_candidates),
+        "no_trade_sample_every": int(no_trade_sample_every),
+        "no_trade_exclusion_seconds": int(no_trade_exclusion_seconds),
         "candle_counts": candle_counts,
         "coverage_by_timeframe": coverage_by_timeframe,
         "history_load_reports": history_reports,
         "missing_timeframes": missing_timeframes,
+        "optional_missing_timeframes": optional_missing_timeframes,
         "history_alignment_issues": history_alignment_issues,
         "point_in_time_candle_limit": candle_limit,
         "manual_zone_count": manual_support_count + manual_resistance_count,
@@ -1963,8 +2587,8 @@ def prepare_training_data(
         "manual_zone_validation_errors": manual_zone_error_count,
         "automatic_level_count": automatic_level_count,
         "automatic_level_counts_by_setup": {
-            str(id): len(levels)
-            for id, levels in auto_levels_by_setup.items()
+            str(setup_id): len(levels)
+            for setup_id, levels in auto_levels_by_setup.items()
         },
         "prediction_record_count": prediction_count,
         "setup_label_count": labelled_setup_count,
@@ -1974,12 +2598,12 @@ def prepare_training_data(
         "setup_result_count": len(setup_results),
         "market_memory": market_memory_report,
         "market_pattern_counts_by_setup": {
-            id: len(records.get("patterns", []))
-            for id, records in market_memory_by_setup.items()
+            setup_id: len(records.get("patterns", []))
+            for setup_id, records in market_memory_by_setup.items()
         },
         "market_event_counts_by_setup": {
-            id: len(records.get("events", []))
-            for id, records in market_memory_by_setup.items()
+            setup_id: len(records.get("events", []))
+            for setup_id, records in market_memory_by_setup.items()
         },
         "pending_components": pending_components,
         "warnings": warnings,
@@ -1989,6 +2613,7 @@ def prepare_training_data(
 
     bundle: Dict[str, Any] = {
         "schema_version": DATA_BUNDLE_SCHEMA_VERSION,
+        "decision_timeline_schema_version": DECISION_TIMELINE_SCHEMA_VERSION,
         "status": "READY_FOR_NEXT_STAGE" if ready_for_next_stage else "INCOMPLETE",
         "identity": identity_payload,
         "market": normalized_market,
@@ -2000,9 +2625,13 @@ def prepare_training_data(
         "setup_input_records": setup_input_records,
         "setup_prediction_records": setup_prediction_records,
         "setup_labels": setup_labels,
+        "manual_trade_targets": manual_trade_targets,
+        "decision_timeframe": selected_decision_timeframe,
+        "decision_timeline": decision_timeline,
+        "no_trade_candidates": no_trade_candidates,
         "setup_results": setup_results,
         "historical_data": {
-            "timeframes": list(required_timeframes),
+            "timeframes": list(load_timeframes),
             "candles_by_timeframe": candles_by_timeframe,
             "point_in_time_candles_by_setup": point_in_time_candles_by_setup,
         },
@@ -2010,11 +2639,14 @@ def prepare_training_data(
         "manual_levels_by_setup": manual_levels_by_setup,
         "timeframe_data": timeframe_data,
         "market_memory_by_setup": market_memory_by_setup,
+        "market_memory_archive": market_memory_archive,
         "report": report,
         "model_training_started": False,
     }
 
     bundle["validation"] = validate_training_data(bundle)
+    if not bundle["validation"].get("valid"):
+        bundle["status"] = "INVALID"
     return bundle
 
 
@@ -2044,7 +2676,10 @@ def build_training_dataset(*args: Any, **kwargs: Any) -> Any:
 
 __all__ = [
     "DATA_BUNDLE_SCHEMA_VERSION",
+    "DECISION_TIMELINE_SCHEMA_VERSION",
     "DEFAULT_POINT_IN_TIME_CANDLE_LIMIT",
+    "DEFAULT_NO_TRADE_SAMPLE_EVERY",
+    "DEFAULT_NO_TRADE_EXCLUSION_SECONDS",
     "RESOLUTION_TIMEFRAME_FIELD",
     "PREDICTION_TIME_FIELD",
     "PREDICTED_PROBABILITY_FIELD",
