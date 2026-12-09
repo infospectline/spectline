@@ -1201,6 +1201,254 @@ div:has(> [id="home"])
 }
 
 /* --------------------------------------------------
+   SERVICES - TWO VISUAL STATES
+-------------------------------------------------- */
+
+.services-feature-card {
+  position: relative;
+  isolation: isolate;
+  z-index: 1;
+
+  display: block;
+
+  width: 100%;
+  max-width: 460px;
+  min-width: 0;
+
+  /* Invisible layout area stays fixed */
+  height: 210px;
+  min-height: 210px;
+
+  margin: 0;
+
+  overflow: visible;
+
+  border: none;
+  border-radius: 0;
+  background: transparent;
+
+  pointer-events: none;
+}
+
+/* --------------------------------------------------
+   STATE 1 - SMALL IMAGE CARD
+-------------------------------------------------- */
+
+.services-feature-card__face {
+  position: absolute;
+  
+  left: 50%;
+  top: 50%;
+
+  width: 160px;
+  height: 150px;
+
+  display: grid;
+  place-items: center;
+
+  box-sizing: border-box;
+
+  border: 1px solid rgba(244, 244, 244, 0.16);
+  border-radius: 20px;
+
+  background: #111111;
+
+  transform: translate(-50%, -50%);
+
+  opacity: 1;
+  visibility: visible;
+
+  pointer-events: auto;
+
+  transition:
+    opacity 280ms ease,
+    border-color 280ms ease,
+    transform 350ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* ICON SIZE */
+
+.services-feature-card__icon {
+  position: relative;
+
+  width: 40%;
+  height: 40%;
+}
+
+/* INVERT BLACK PNG TO WHITE */
+
+.services-feature-card__image {
+  object-fit: contain;
+
+  filter: invert(1);
+
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+/* ACTIVE IMAGE CARD */
+
+.services-feature-card--active .services-feature-card__face {
+  border-color: rgba(244, 244, 244, 0.25);
+  background: transparent;
+
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
+/* --------------------------------------------------
+   STATE 2 - TEXT BUBBLE
+-------------------------------------------------- */
+
+.services-feature-card__content {
+  position: absolute;
+
+  left: 50%;
+  top: 50%;
+
+  z-index: 2;
+
+  box-sizing: border-box;
+
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+
+  /* IMAGE STATE */
+  width: 160px;
+  max-width: min(460px, calc(100vw - 40px));
+
+  height: 150px;
+  min-height: 150px;
+
+  padding: 21px 23px;
+
+  border: 1px solid rgba(244, 244, 244, 0.20);
+  border-radius: 20px;
+
+  background: rgba(25, 25, 26, 0.97);
+  color: #F4F4F4;
+
+  transform: translate(-50%, calc(-50% + 8px));
+
+  opacity: 0;
+  visibility: hidden;
+
+  overflow: hidden;
+  pointer-events: none;
+
+  /* ENABLE SMOOTH AUTO HEIGHT */
+  interpolate-size: allow-keywords;
+
+  transition:
+  width 480ms cubic-bezier(0.22, 1, 0.36, 1) 160ms,
+  height 480ms cubic-bezier(0.22, 1, 0.36, 1) 160ms,
+  opacity 160ms ease 0ms,
+  transform 480ms cubic-bezier(0.22, 1, 0.36, 1) 160ms,
+  visibility 0s linear 160ms;
+}
+
+/* TITLE - ORIGINAL SIZE */
+
+.services-feature-card__title {
+  margin: 0;
+
+  color: #F4F4F4;
+
+  font-size: 18px;
+  line-height: 1.3;
+
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+
+  font-weight: 500;
+}
+
+/* --------------------------------------------------
+   DESCRIPTION - RESTORE ORIGINAL 18PX TEXT
+-------------------------------------------------- */
+
+.services-feature-card__description > div {
+  display: flex;
+  flex-direction: column;
+
+  gap: 7px;
+
+  color: rgba(244, 244, 244, 0.86);
+
+  font-size: 18px;
+  line-height: 1.42;
+
+  overflow: visible;
+}
+
+.services-feature-card__description > div > p {
+  margin: 0 !important;
+}
+
+.services-feature-card__description > div > p > span:first-child {
+  flex-shrink: 0;
+  color: rgba(244, 244, 244, 0.70);
+}
+
+/* --------------------------------------------------
+   HOVER - IMAGE DISAPPEARS
+-------------------------------------------------- */
+
+.services-feature-card:hover,
+.services-feature-card:focus-visible {
+  z-index: 20;
+}
+
+.services-feature-card:hover .services-feature-card__face,
+.services-feature-card:focus-visible .services-feature-card__face {
+  opacity: 0;
+
+  transform: translate(-50%, -50%) scale(0.92);
+
+  pointer-events: none;
+}
+
+/* --------------------------------------------------
+   HOVER - TEXT BUBBLE APPEARS
+-------------------------------------------------- */
+
+.services-feature-card:hover .services-feature-card__content,
+.services-feature-card:focus-visible .services-feature-card__content {
+
+  /* TEXT STATE */
+  width: min(460px, calc(100vw - 40px));
+  height: auto;
+
+  opacity: 1;
+  visibility: visible;
+
+  transform: translate(-50%, -50%);
+
+  pointer-events: auto;
+  background: transparent;
+
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+
+  box-shadow:
+    0 12px 35px rgba(0, 0, 0, 0.28);
+
+  transition-delay: 0s;
+}
+
+/* --------------------------------------------------
+   REDUCED MOTION
+-------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .services-feature-card__face,
+  .services-feature-card__content {
+    transition: none;
+  }
+}
+
+/* --------------------------------------------------
    PORTFOLIO LIGHTBOX
 -------------------------------------------------- */
 

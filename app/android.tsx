@@ -229,6 +229,13 @@ export default function AndroidBasic({
   const testingPlan = servicesPlans[2];
   const exportPlan = servicesPlans[3];
 
+  const servicesPlanImages = [
+    "/images/dataset.png",
+    "/images/training.png",
+    "/images/testing.png",
+    "/images/export.png",
+  ] as const;
+
   const desktopLeftPlans = [
     { plan: datasetPlan, index: 0 },
     { plan: testingPlan, index: 2 },
@@ -2581,20 +2588,32 @@ export default function AndroidBasic({
 
               {/* LEFT CARDS */}
               {desktopLeftPlans.map(({ plan, index }) => {
-                const active = hoveredPlan !== null
-                  ? index === hoveredPlan
-                  : index === displayedActivePlan;
+                const active =
+                  hoveredPlan !== null
+                    ? index === hoveredPlan
+                    : index === displayedActivePlan;
 
                 const isBottomLeft = index === 2;
 
+                const imageSrc =
+                  servicesPlanImages[index] ?? servicesPlanImages[0];
+
                 return (
-                  <div
+                  <article
                     key={plan.name}
+                    tabIndex={0}
+                    role="group"
+                    aria-label={plan.name}
                     onMouseEnter={() => {
                       setHoveredPlan(index);
                       setActivePlan(index);
                     }}
                     onMouseLeave={() => setHoveredPlan(null)}
+                    onFocus={() => {
+                      setHoveredPlan(index);
+                      setActivePlan(index);
+                    }}
+                    onBlur={() => setHoveredPlan(null)}
                     onClick={() => setActivePlan(index)}
                     style={
                       isBottomLeft
@@ -2605,42 +2624,71 @@ export default function AndroidBasic({
                         : undefined
                     }
                     className={[
-                      "w-full max-w-[460px] flex flex-col rounded-2xl border px-5 py-3.5 xl:px-6 xl:py-4 transition duration-200 text-[#F4F4F4] cursor-pointer",
-                      "border-[#F4F4F4]/15 bg-[#19191A]/80 backdrop-blur-md",
-                      "hover:scale-[1.02] hover:border-[#F4F4F4]/35 hover:bg-[#19191A]/60",
-                      active ? "scale-[1.03] border-[#F4F4F4]/40 bg-[#19191A]/55" : "",
+                      "services-feature-card services-feature-card--left",
+                      active ? "services-feature-card--active" : "",
                       isBottomLeft
                         ? "col-start-1 row-start-3 justify-self-start"
                         : "col-start-1 row-start-2 justify-self-start",
                     ].join(" ")}
                   >
-                    <div className="text-[#F4F4F4] font-semibold text-lg tracking-[0.06em] uppercase">
-                      {plan.name}
+                    <div className="services-feature-card__face">
+                      <div
+                        className="services-feature-card__icon"
+                        aria-hidden="true"
+                      >
+                        <Image
+                          src={imageSrc}
+                          alt=""
+                          fill
+                          sizes="(min-width: 1200px) 184px, 160px"
+                          className="services-feature-card__image"
+                        />
+                      </div>
                     </div>
 
-                    <div className="text-[#F4F4F4]/80 mt-1 text-lg leading-snug">
-                      {plan.desc}
+                    <div className="services-feature-card__content">
+                      <h3 className="services-feature-card__title">
+                        {plan.name}
+                      </h3>
+
+                      <div className="services-feature-card__description">
+                        <MobilePlanDescription
+                          description={plan.desc}
+                        />
+                      </div>
                     </div>
-                  </div>
+                  </article>
                 );
               })}
 
               {/* RIGHT CARDS */}
               {desktopRightPlans.map(({ plan, index }) => {
-                const active = hoveredPlan !== null
-                  ? index === hoveredPlan
-                  : index === displayedActivePlan;
+                const active =
+                  hoveredPlan !== null
+                    ? index === hoveredPlan
+                    : index === displayedActivePlan;
 
                 const isBottomRight = index === 3;
 
+                const imageSrc =
+                  servicesPlanImages[index] ?? servicesPlanImages[0];
+
                 return (
-                  <div
+                  <article
                     key={plan.name}
+                    tabIndex={0}
+                    role="group"
+                    aria-label={plan.name}
                     onMouseEnter={() => {
                       setHoveredPlan(index);
                       setActivePlan(index);
                     }}
                     onMouseLeave={() => setHoveredPlan(null)}
+                    onFocus={() => {
+                      setHoveredPlan(index);
+                      setActivePlan(index);
+                    }}
+                    onBlur={() => setHoveredPlan(null)}
                     onClick={() => setActivePlan(index)}
                     style={
                       isBottomRight
@@ -2651,23 +2699,40 @@ export default function AndroidBasic({
                         : undefined
                     }
                     className={[
-                      "w-full max-w-[460px] flex flex-col rounded-2xl border px-5 py-3.5 xl:px-6 xl:py-4 transition duration-200 text-[#F4F4F4] cursor-pointer",
-                      "border-[#F4F4F4]/15 bg-[#19191A]/80 backdrop-blur-md",
-                      "hover:scale-[1.02] hover:border-[#F4F4F4]/35 hover:bg-[#19191A]/60",
-                      active ? "scale-[1.03] border-[#F4F4F4]/40 bg-[#19191A]/55" : "",
+                      "services-feature-card services-feature-card--right",
+                      active ? "services-feature-card--active" : "",
                       isBottomRight
                         ? "col-start-3 row-start-3 justify-self-start"
                         : "col-start-3 row-start-2 justify-self-end",
                     ].join(" ")}
                   >
-                    <div className="text-[#F4F4F4] font-semibold text-sm xl:text-base tracking-[0.06em] uppercase">
-                      {plan.name}
+                    <div className="services-feature-card__face">
+                      <div
+                        className="services-feature-card__icon"
+                        aria-hidden="true"
+                      >
+                        <Image
+                          src={imageSrc}
+                          alt=""
+                          fill
+                          sizes="(min-width: 1200px) 184px, 160px"
+                          className="services-feature-card__image"
+                        />
+                      </div>
                     </div>
 
-                    <div className="text-[#F4F4F4]/80 mt-1 text-lg leading-snug">
-                      {plan.desc}
+                    <div className="services-feature-card__content">
+                      <h3 className="services-feature-card__title">
+                        {plan.name}
+                      </h3>
+
+                      <div className="services-feature-card__description">
+                        <MobilePlanDescription
+                          description={plan.desc}
+                        />
+                      </div>
                     </div>
-                  </div>
+                  </article>
                 );
               })}
 
