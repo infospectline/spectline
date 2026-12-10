@@ -354,7 +354,7 @@ export default function AndroidBasic({
       "summary",
       "details",
       "[role='button']",
-
+      ".services-feature-card",
       ".rounded-2xl",
       ".first_section__left",
       ".first_section__right",
