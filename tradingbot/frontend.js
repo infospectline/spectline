@@ -242,9 +242,17 @@ function bindEvent(element, eventName, handler, options = {}) {
 }
 
 function setStatus(message) {
-    if (elements.status) {
-        elements.status.textContent = String(message ?? "");
+    if (!elements.status) {
+        return;
     }
+
+    // The ANALYSIS view only displays its progress percentage.
+    if (state.testing?.viewOpen) {
+        elements.status.textContent = "";
+        return;
+    }
+
+    elements.status.textContent = String(message ?? "");
 }
 
 function isMobileTouchDevice() {
@@ -1406,24 +1414,33 @@ function handleTraining() {
 function handleMarketChange() {
     if (!isSocketConnected()) {
         setStatus("Backend is not connected.");
-        return;
+        return false;
     }
 
     const symbol = elements.marketSelect?.value || "";
     const timeframe = elements.timeframeSelect?.value || "";
 
-    if (!sendSocketAction("symbol", { symbol })) {
+    if (!symbol || !sendSocketAction("symbol", { symbol })) {
         setStatus("Market change request could not be sent.");
-        return;
+        return false;
     }
 
     state.chart.pendingSessionId = `${symbol}|${timeframe}`;
-    if (testingModule && typeof testingModule.syncTestingMarket === "function") {
+
+    if (
+        testingModule &&
+        typeof testingModule.syncTestingMarket === "function"
+    ) {
         testingModule.syncTestingMarket(symbol, { refresh: false });
     }
+
     resetChartView();
+
     setStatus(`Loading ${symbol} ${timeframe}...`);
+
     updateLearningHeader();
+
+    return true;
 }
 
 function handleTimeframeChange() {
@@ -1556,6 +1573,15 @@ function handleManualAnalysis() {
 // ============================================================================
 
 function closeLearningDetailBeforeNavigation() {
+
+    // Close nested TESTING view before switching top-level sections.
+    if (
+        state.testing?.viewOpen &&
+        typeof testingModule?.closeTestingView === "function"
+    ) {
+        testingModule.closeTestingView();
+    }
+
     const detailIsOpen =
         state.learning.mode &&
         elements.learningDetailView?.style.display !== "none" &&
@@ -1601,16 +1627,29 @@ function handleSidebarToggle() {
     }
 
     if (state.learning.mode) {
+
+        // TESTING -> CORE
+        if (
+            state.testing?.viewOpen &&
+            typeof testingModule?.closeTestingView === "function"
+        ) {
+            testingModule.closeTestingView();
+            return;
+        }
+
+        // DETAIL -> LEARNING LIST
         if (elements.learningDetailView?.style.display !== "none") {
             closeLearningDetailBeforeNavigation();
             return;
         }
 
+        // LEARNING LIST -> CORE
         if (elements.learningListView?.style.display !== "none") {
             openLearningMode();
             return;
         }
 
+        // CORE -> RESULTS
         closeLearningMode();
         return;
     }
@@ -1703,26 +1742,39 @@ async function initializeTestingModule() {
         try {
             const module = await import("./testing.js");
             const initializedTesting = module.initializeTesting({
+                
                 getMarket: () => (
                     elements.marketSelect?.value ||
                     state.chart.lastData?.symbol ||
                     state.testing?.market ||
                     ""
                 ),
+
                 isChartReady: () => (
                     state.chart.lastData?.ready === true &&
                     !state.chart.pendingSessionId &&
                     !trainingRequestPending &&
                     !state.analysis.manualAnalysisActive
                 ),
-                onStatusChange: (message, type) => {
-                    if (type === "error" && message) {
-                        setStatus(message);
+
+                onMarketChange: market => {
+                    const hasMarketOption = Array.from(
+                        elements.marketSelect?.options || []
+                    ).some(option => option.value === market);
+
+                    if (!hasMarketOption || !elements.marketSelect) {
+                        return false;
                     }
+
+                    elements.marketSelect.value = market;
+
+                    return handleMarketChange();
                 },
+
                 onViewChange: () => {
                     requestOverlayRender();
                 },
+
                 onSnapshot: () => {
                     requestOverlayRender();
                 }

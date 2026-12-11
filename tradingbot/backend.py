@@ -2193,22 +2193,79 @@ async def testing_loop(runtime: RuntimeContext, model_filename: Optional[str] = 
             runtime,
             selected_filename,
         )
+
+        candles = runtime.get_chart_data()
+
+        if len(candles) < 2:
+            await _load_runtime_chart(runtime)
+            candles = runtime.get_chart_data()
+
+        if len(candles) < 2:
+            raise RuntimeError(
+                "At least two chart candles are required for autonomous TESTING."
+            )
+
         if not callable(getattr(ai, "load_all_market_candles", None)):
-            raise AIIntegrationPending("ai.py does not expose load_all_market_candles().")
+            raise AIIntegrationPending(
+                "ai.py does not expose load_all_market_candles()."
+            )
+
         market_candles = await asyncio.to_thread(
             ai.load_all_market_candles,
             runtime.market,
             identity=runtime.identity,
         )
-        if not isinstance(market_candles, dict) or not any(market_candles.values()):
-            raise RuntimeError(f"No historical market candles are available for {runtime.market}.")
 
-        candles = runtime.get_chart_data()
-        if len(candles) < 2:
-            await _load_runtime_chart(runtime)
-            candles = runtime.get_chart_data()
-        if len(candles) < 2:
-            raise RuntimeError("At least two chart candles are required for autonomous TESTING.")
+        if not isinstance(market_candles, dict) or not any(market_candles.values()):
+
+            load_for_timeframes = getattr(
+                ai,
+                "load_candles_for_timeframes",
+                None,
+            )
+
+            if callable(load_for_timeframes):
+                timeframe_list = list(
+                    getattr(
+                        ai,
+                        "SUPPORTED_TIMEFRAMES",
+                        (runtime.active_timeframe,),
+                    )
+                )
+
+                market_candles = await asyncio.to_thread(
+                    load_for_timeframes,
+                    runtime.market,
+                    timeframe_list,
+                    identity=runtime.identity,
+                )
+            else:
+                market_candles = {}
+
+        if not isinstance(market_candles, dict) or not any(market_candles.values()):
+
+            active_timeframe = str(
+                runtime.active_timeframe
+            ).strip().upper()
+
+            market_candles = {
+                active_timeframe: list(candles)
+            }
+
+            LOGGER.warning(
+                "No supplemental candle archives were found for %s; "
+                "TESTING will use the active %s chart (%d candles).",
+                runtime.market,
+                active_timeframe,
+                len(candles),
+            )
+
+        LOGGER.info(
+            "AI TESTING chart source ready: market=%s timeframe=%s candles=%d",
+            runtime.market,
+            str(runtime.active_timeframe).strip().upper(),
+            len(candles),
+        )
 
         model_version_id = str(metadata.get("model_version_id") or "").strip() or None
         model_version_status = str(
@@ -2248,11 +2305,26 @@ async def testing_loop(runtime: RuntimeContext, model_filename: Optional[str] = 
         session.analysis_completed = False
         session.trading_enabled = True
         runtime.results_source = "testing"
-        runtime.set_startup_progress(
-            "AI Testing",
+        runtime.update_testing_progress(
             0,
-            f"Starting {selected_filename} on {runtime.market}...",
+            len(candles),
+            message="Loading...",
         )
+
+        runtime.set_startup_progress(
+            "ANALYSIS",
+            0,
+            "",
+        )
+
+        LOGGER.info(
+            "AI ANALYSIS started: market=%s timeframe=%s model=%s candles=%d",
+            runtime.market,
+            runtime.active_timeframe,
+            selected_filename,
+            len(candles),
+        )
+
         await broadcast_snapshot(runtime)
 
         last_reported_progress = -1
@@ -2271,7 +2343,7 @@ async def testing_loop(runtime: RuntimeContext, model_filename: Optional[str] = 
             progress = runtime.update_testing_progress(
                 session.current_index,
                 total,
-                message=f"Processing chart: {session.current_index + 1:,}/{total:,} candles",
+                message="Loading...",
             )
             await asyncio.to_thread(
                 _attach_testing_run_id,
@@ -2281,13 +2353,29 @@ async def testing_loop(runtime: RuntimeContext, model_filename: Optional[str] = 
             )
 
             trade_count = len(state.current_trades)
+
             if progress != last_reported_progress or trade_count != last_saved_trade_count:
-                runtime.set_startup_progress(
-                    "AI Testing",
+
+                LOGGER.info(
+                    "AI ANALYSIS progress: market=%s timeframe=%s "
+                    "model=%s progress=%d%% candles=%d/%d trades=%d",
+                    runtime.market,
+                    runtime.active_timeframe,
+                    selected_filename,
                     progress,
-                    f"{selected_filename}: {progress}% | Trades: {trade_count}",
+                    session.current_index + 1,
+                    total,
+                    trade_count,
                 )
+
+                runtime.set_startup_progress(
+                    "ANALYSIS",
+                    progress,
+                    "",
+                )
+
                 await broadcast_snapshot(runtime)
+
                 last_reported_progress = progress
                 last_saved_trade_count = trade_count
 
@@ -2303,6 +2391,7 @@ async def testing_loop(runtime: RuntimeContext, model_filename: Optional[str] = 
         results["run_id"] = run_id
         results["testing_mode"] = "AUTONOMOUS_CHART_CANDLE_REPLAY"
         results["future_candles_used_for_decisions"] = False
+        results["message"] = ""
         runtime.complete_testing_analysis(results)
         session.running = False
         session.analysis_status = "completed"
@@ -2310,9 +2399,9 @@ async def testing_loop(runtime: RuntimeContext, model_filename: Optional[str] = 
         session.analysis_started = True
         session.analysis_completed = True
         runtime.set_startup_progress(
-            "AI Testing complete",
+            "ANALYSIS",
             100,
-            f"{selected_filename} completed {total:,} chart candles and generated {len(state.current_trades)} AI trades.",
+            "",
         )
         LOGGER.info(
             "AI chart TESTING completed for %s model=%s run=%s trades=%d",
@@ -2327,17 +2416,34 @@ async def testing_loop(runtime: RuntimeContext, model_filename: Optional[str] = 
         session.analysis_status = "paused"
         session.analysis_phase = "autonomous_backtest_paused"
         session.analysis_completed = False
-        runtime.pause_testing_analysis("AI backtest was cancelled.")
-        runtime.set_startup_progress("AI Testing paused", state.progress, "AI backtest was cancelled.")
+
+        runtime.pause_testing_analysis("")
+        runtime.set_startup_progress("ANALYSIS", state.progress, "")
+
+        LOGGER.info(
+            "AI ANALYSIS cancelled for %s at %d%%",
+            runtime.key,
+            state.progress,
+        )
+
         raise
-    except Exception as error:
+
+    except Exception:
         session.running = False
         session.analysis_status = "error"
         session.analysis_phase = "autonomous_backtest_error"
         session.analysis_completed = False
-        runtime.fail_testing_analysis(error)
-        runtime.set_startup_progress("AI Testing error", state.progress, str(error))
-        LOGGER.exception("Autonomous AI testing failed for %s", runtime.key)
+
+        runtime.fail_testing_analysis("")
+        runtime.set_startup_progress("ANALYSIS", state.progress, "")
+
+        LOGGER.exception(
+            "AI ANALYSIS failed for %s market=%s timeframe=%s",
+            runtime.key,
+            runtime.market,
+            runtime.active_timeframe,
+        )
+        
     finally:
         session.trading_enabled = previous_trading_enabled
         session.running = False

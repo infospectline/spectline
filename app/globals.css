@@ -1437,6 +1437,12 @@ div:has(> [id="home"])
   transition-delay: 0s;
 }
 
+/* Disable inactive CORE/ENGINE card hit areas. */
+[data-layer="services"][aria-hidden="true"] .services-feature-card,
+[data-layer="services"][aria-hidden="true"] .services-feature-card * {
+    pointer-events: none;
+}
+
 /* --------------------------------------------------
    REDUCED MOTION
 -------------------------------------------------- */

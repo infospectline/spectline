@@ -68,6 +68,7 @@ export const state = {
 
     // Autonomous model selection and historical AI backtesting state.
     testing: {
+        viewOpen: false,
         models: [],
         modelsMarket: null,
         modelsLoading: false,

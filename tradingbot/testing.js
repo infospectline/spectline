@@ -146,26 +146,27 @@ function clampProgress(value) {
     return Math.max(0, Math.min(100, Math.round(numeric)));
 }
 
-function emitStatus(message, type = "info") {
-    const text = String(message ?? "");
-
+function emitStatus() {
+    // Keep diagnostic messages out of the ANALYSIS panel.
     if (elements.testingStatus) {
-        elements.testingStatus.textContent = text;
-        elements.testingStatus.dataset.statusType = type;
+        elements.testingStatus.textContent = "";
+        elements.testingStatus.hidden = true;
+        delete elements.testingStatus.dataset.statusType;
     }
 
-    if (elements.status) {
-        elements.status.textContent = text;
-        elements.status.dataset.statusType = type;
+    if (viewOpen && elements.status) {
+        elements.status.textContent = "";
+    }
+}
+
+function clearTestingStatus() {
+    if (!elements.testingStatus) {
+        return;
     }
 
-    if (typeof options.onStatusChange === "function") {
-        try {
-            options.onStatusChange(text, type);
-        } catch (error) {
-            console.error("Testing status callback failed:", error);
-        }
-    }
+    elements.testingStatus.textContent = "";
+    elements.testingStatus.hidden = true;
+    delete elements.testingStatus.dataset.statusType;
 }
 
 function bindEvent(element, eventName, handler) {
@@ -185,9 +186,8 @@ function cacheElements() {
         "testingMainView",
         "testingAnalysisButton",
         "testingAnalysisButtonLabel",
-        "testingMarket",
-        "testingSelectedModel",
-        "testingModelList",
+        "testingMarketSelect",
+        "testingModelSelect",
         "testingEmptyState",
         "testingStatus",
         "status",
@@ -206,163 +206,110 @@ function cacheElements() {
     return Boolean(
         elements.testingView &&
         elements.testingAnalysisButton &&
-        elements.testingModelList
+        elements.testingMarketSelect &&
+        elements.testingModelSelect
     );
 }
 
-
 // ============================================================================
-// MODEL LIST RENDERING
+// DROPDOWN RENDERING
 // ============================================================================
 
-function setEmptyState(visible, message = DEFAULT_LABELS.noModels) {
-    if (!elements.testingEmptyState) {
-        return;
-    }
+function syncMarketOptions() {
+    const source = elements.marketSelect;
+    const target = elements.testingMarketSelect;
 
-    elements.testingEmptyState.hidden = !visible;
-    elements.testingEmptyState.textContent = message;
-}
-
-function applyModelButtonStyle(button, selected) {
-    button.className = selected
-        ? "testing-model-option is-selected"
-        : "testing-model-option";
-
-    button.style.display = "flex";
-    button.style.alignItems = "center";
-    button.style.justifyContent = "center";
-    button.style.width = "100%";
-    button.style.minHeight = "42px";
-    button.style.padding = "10px 12px";
-    button.style.borderRadius = "8px";
-    button.style.border = selected
-        ? "2px solid var(--testing-selected-border, #16a34a)"
-        : "1px solid var(--testing-border, rgba(127, 127, 127, 0.45))";
-    button.style.background = selected
-        ? "var(--testing-selected-background, rgba(22, 163, 74, 0.10))"
-        : "var(--testing-cell-background, transparent)";
-    button.style.color = "inherit";
-    button.style.font = "inherit";
-    button.style.fontSize = "0.9rem";
-    button.style.fontWeight = selected ? "600" : "500";
-    button.style.textAlign = "center";
-    button.style.cursor = selected ? "default" : "pointer";
-    button.style.transition = "border-color 120ms ease, background 120ms ease";
-}
-
-function updateModelSelectionAppearance() {
-    const selectedFilename = state.testing?.selectedModelFilename || null;
-
-    elements.testingModelList?.querySelectorAll(
-        "button[data-model-filename]"
-    ).forEach(button => {
-        const selected = button.dataset.modelFilename === selectedFilename;
-        button.setAttribute("aria-selected", String(selected));
-        button.tabIndex = selected ? 0 : -1;
-        applyModelButtonStyle(button, selected);
-    });
-
-    if (elements.testingSelectedModel) {
-        elements.testingSelectedModel.textContent = selectedFilename || "-";
-    }
-}
-
-function renderModelList() {
-    const container = elements.testingModelList;
-    if (!container) {
+    if (!source || !target) {
         return false;
     }
 
-    const models = normalizeModelList(state.testing?.models);
-    const selectedFilename = state.testing?.selectedModelFilename || null;
+    const selectedMarket = target.value || getCurrentMarket();
     const fragment = document.createDocumentFragment();
 
-    container.style.display = "grid";
-    container.style.gridTemplateColumns = "repeat(2, minmax(0, 1fr))";
-    container.style.gap = "8px";
-    container.setAttribute("role", "listbox");
-    container.setAttribute("aria-multiselectable", "false");
-
-    for (const filename of models) {
-        const button = document.createElement("button");
-        const selected = filename === selectedFilename;
-
-        button.type = "button";
-        button.textContent = filename;
-        button.dataset.modelFilename = filename;
-        button.setAttribute("role", "option");
-        button.setAttribute("aria-selected", String(selected));
-        button.tabIndex = selected ? 0 : -1;
-        button.title = `Select ${filename}`;
-        applyModelButtonStyle(button, selected);
-
-        button.addEventListener("click", () => {
-            selectTestingModel(filename);
-        }, {
-            signal: controller?.signal
-        });
-
-        button.addEventListener("keydown", event => {
-            handleModelListKeydown(event, button);
-        }, {
-            signal: controller?.signal
-        });
-
-        fragment.appendChild(button);
+    for (const sourceOption of Array.from(source.options)) {
+        fragment.appendChild(sourceOption.cloneNode(true));
     }
 
-    container.replaceChildren(fragment);
+    target.replaceChildren(fragment);
 
-    const loading = Boolean(state.testing?.modelsLoading);
-    const hasModels = models.length > 0;
-
-    if (loading) {
-        setEmptyState(true, DEFAULT_LABELS.loadingModels);
-    } else if (!hasModels) {
-        setEmptyState(true, DEFAULT_LABELS.noModels);
-    } else {
-        setEmptyState(false);
+    if (Array.from(target.options).some(option => option.value === selectedMarket)) {
+        target.value = selectedMarket;
     }
-
-    updateModelSelectionAppearance();
-    updateAnalysisButton();
 
     return true;
 }
 
-function handleModelListKeydown(event, currentButton) {
-    const buttons = Array.from(
-        elements.testingModelList?.querySelectorAll(
-            "button[data-model-filename]"
-        ) || []
+function updateModelSelectionAppearance() {
+    const select = elements.testingModelSelect;
+
+    if (!select) {
+        return;
+    }
+
+    const selectedFilename = state.testing?.selectedModelFilename || "";
+
+    const hasSelectedOption = Array.from(select.options).some(
+        option => option.value === selectedFilename
     );
 
-    if (!buttons.length) {
-        return;
+    select.value = hasSelectedOption ? selectedFilename : "";
+}
+
+function renderModelList() {
+    const select = elements.testingModelSelect;
+
+    if (!select) {
+        return false;
     }
 
-    const currentIndex = buttons.indexOf(currentButton);
-    if (currentIndex < 0) {
-        return;
+    const models = normalizeModelList(state.testing?.models);
+    const selectedFilename = state.testing?.selectedModelFilename || "";
+    const loading = Boolean(state.testing?.modelsLoading);
+
+    const fragment = document.createDocumentFragment();
+    const placeholder = document.createElement("option");
+
+    placeholder.value = "";
+    placeholder.textContent = "Select model";
+    placeholder.disabled = true;
+    placeholder.selected = true;
+
+    fragment.appendChild(placeholder);
+
+    for (const filename of models) {
+        const option = document.createElement("option");
+
+        option.value = filename;
+        option.textContent = filename;
+
+        fragment.appendChild(option);
     }
 
-    let nextIndex = currentIndex;
+    select.replaceChildren(fragment);
 
-    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
-        nextIndex = Math.min(buttons.length - 1, currentIndex + 1);
-    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
-        nextIndex = Math.max(0, currentIndex - 1);
-    } else if (event.key === "Home") {
-        nextIndex = 0;
-    } else if (event.key === "End") {
-        nextIndex = buttons.length - 1;
-    } else {
-        return;
+    select.value = models.includes(selectedFilename)
+        ? selectedFilename
+        : "";
+
+    select.disabled = (
+        loading ||
+        models.length === 0 ||
+        isAnalysisRunning()
+    );
+
+    if (elements.testingEmptyState) {
+        elements.testingEmptyState.hidden = true;
+        elements.testingEmptyState.textContent = "";
     }
 
-    event.preventDefault();
-    buttons[nextIndex].focus();
+    if (elements.testingStatus) {
+        elements.testingStatus.hidden = true;
+        elements.testingStatus.textContent = "";
+    }
+
+    updateAnalysisButton();
+
+    return true;
 }
 
 
@@ -449,9 +396,19 @@ export function syncTestingMarket(market, { refresh = true } = {}) {
 
     if (normalizeMarket(state.testing.market) === normalizeMarket(nextMarket)) {
         state.testing.market = nextMarket;
-        if (elements.testingMarket) {
-            elements.testingMarket.textContent = nextMarket;
+
+        if (elements.testingMarketSelect) {
+            elements.testingMarketSelect.value = nextMarket;
         }
+
+        if (
+            viewOpen &&
+            refresh &&
+            normalizeMarket(state.testing.modelsMarket) !== normalizeMarket(nextMarket)
+        ) {
+            refreshTestingModels(nextMarket);
+        }
+
         return false;
     }
 
@@ -481,8 +438,8 @@ export function syncTestingMarket(market, { refresh = true } = {}) {
     pendingModelFilename = null;
     pendingModelsMarket = null;
 
-    if (elements.testingMarket) {
-        elements.testingMarket.textContent = nextMarket;
+    if (elements.testingMarketSelect) {
+        elements.testingMarketSelect.value = nextMarket;
     }
 
     renderModelList();
@@ -598,6 +555,19 @@ function updateAnalysisButton() {
 
     button.disabled = !canStart;
 
+    if (elements.testingMarketSelect) {
+        elements.testingMarketSelect.disabled = running;
+    }
+
+    if (elements.testingModelSelect) {
+        elements.testingModelSelect.disabled = (
+            running ||
+            Boolean(state.testing?.modelsLoading) ||
+            !Array.isArray(state.testing?.models) ||
+            state.testing.models.length === 0
+        );
+    }
+
     const progress = clampProgress(state.testing?.progress ?? 0);
     const label = running
         ? `${DEFAULT_LABELS.analysis} ${progress}%`
@@ -612,9 +582,7 @@ function updateAnalysisButton() {
     }
 
     button.setAttribute("aria-busy", String(running));
-    button.title = running
-        ? `AI backtest progress: ${progress}%`
-        : "Run the selected AI model over the loaded historical chart";
+    button.title = "ANALYSIS";
 }
 
 function startTestingAnalysis() {
@@ -927,13 +895,15 @@ export function handleTestingMessage(data) {
             emitStatus(`Selected ${state.testing.selectedModelFilename}. Ready for ANALYSIS.`, "success");
         } else if (state.testing.analysisStatus === "paused") {
             emitStatus(state.testing.message || DEFAULT_LABELS.paused, "warning");
+        } else if (state.testing.analysisStatus === "error") {
+            clearTestingStatus();
         } else if (state.testing.error) {
             emitStatus(state.testing.error, "error");
         }
     }
 
-    if (elements.testingMarket && state.testing.market) {
-        elements.testingMarket.textContent = state.testing.market;
+    if (elements.testingMarketSelect && state.testing.market) {
+        elements.testingMarketSelect.value = state.testing.market;
     }
 
     updateModelSelectionAppearance();
@@ -982,11 +952,15 @@ export function openTestingView() {
     elements.testingView.style.display = "block";
     elements.openTestingViewButton?.setAttribute("aria-expanded", "true");
 
+    syncMarketOptions();
+
     const market = getCurrentMarket();
+
     if (market) {
         state.testing.market = market;
-        if (elements.testingMarket) {
-            elements.testingMarket.textContent = market;
+
+        if (elements.testingMarketSelect) {
+            elements.testingMarketSelect.value = market;
         }
     }
 
@@ -1052,30 +1026,68 @@ export function initializeTesting(configuration = {}) {
         openTestingView();
     });
 
-    bindEvent(elements.testingBackButton, "click", event => {
-        event.preventDefault();
-        closeTestingView();
-    });
-
     bindEvent(elements.testingAnalysisButton, "click", event => {
         event.preventDefault();
         startTestingAnalysis();
     });
 
+    syncMarketOptions();
+
+    bindEvent(elements.testingMarketSelect, "change", () => {
+        const market = String(elements.testingMarketSelect.value || "").trim();
+        const previousMarket = getCurrentMarket();
+
+        if (!market || isAnalysisRunning()) {
+            elements.testingMarketSelect.value = previousMarket;
+            return;
+        }
+
+        const accepted = typeof options.onMarketChange === "function"
+            ? options.onMarketChange(market)
+            : false;
+
+        if (accepted === false) {
+            elements.testingMarketSelect.value = previousMarket;
+            return;
+        }
+
+        syncTestingMarket(market, { refresh: false });
+        refreshTestingModels(market);
+    });
+
+    bindEvent(elements.testingModelSelect, "change", () => {
+        const filename = elements.testingModelSelect.value;
+
+        if (!filename) {
+            updateModelSelectionAppearance();
+            return;
+        }
+
+        if (!selectTestingModel(filename)) {
+            updateModelSelectionAppearance();
+        }
+    });
+
     bindEvent(elements.marketSelect, "change", () => {
         const market = getCurrentMarket();
-        if (market) {
-            state.testing.market = market;
-            updateAnalysisButton();
+
+        if (!market) {
+            return;
         }
+
+        syncTestingMarket(market, { refresh: false });
+
+        if (viewOpen) {
+            refreshTestingModels(market);
+        }
+
+        updateAnalysisButton();
     });
 
     const initialMarket = getCurrentMarket();
     if (initialMarket) {
         state.testing.market = initialMarket;
-        if (elements.testingMarket) {
-            elements.testingMarket.textContent = initialMarket;
-        }
+        elements.testingMarketSelect.value = initialMarket;
     }
 
     if (latestSnapshot) {

@@ -727,7 +727,9 @@ html, body {
     }
 
     #marketSelect,
-    #timeframeSelect {
+    #timeframeSelect,
+    #testingMarketSelect,
+    #testingModelSelect {
         width: 100%;
         box-sizing: border-box;
         padding: 10px 12px;
@@ -2363,132 +2365,8 @@ html, body {
         }
     }
 
-    #testingMarket,
-    #testingSelectedModel {
-        min-width: 0;
-        overflow-wrap: anywhere;
-    }
-
-    #testingSelectedModel {
-        font-family: Consolas, "Courier New", monospace;
-        font-size: 12px;
-    }
-
-    #testingModelList.testing-model-list {
-        display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        align-items: stretch;
-        gap: 8px;
-        width: 100%;
-        min-width: 0;
-        margin-top: 14px;
-    }
-
-    #testingModelList .testing-model-option {
-        box-sizing: border-box;
-        min-width: 0;
-        overflow: hidden;
-        white-space: nowrap;
-        text-overflow: ellipsis;
-        overflow-wrap: normal;
-        user-select: none;
-        -webkit-tap-highlight-color: transparent;
-    }
-
-    #testingModelList .testing-model-option:not(:disabled):hover {
-        filter: brightness(1.2);
-    }
-
-    #testingModelList .testing-model-option.is-selected,
-    #testingModelList .testing-model-option[aria-selected="true"] {
-        box-shadow:
-            0 0 0 1px rgba(22, 163, 74, 0.2),
-            0 0 12px rgba(22, 163, 74, 0.10);
-    }
-
-    #testingModelList .testing-model-option:focus-visible {
-        outline: 2px solid #9aefb3;
-        outline-offset: 3px;
-        position: relative;
-        z-index: 1;
-    }
-
-    #testingModelList .testing-model-option:disabled {
-        opacity: 0.5;
-        cursor: not-allowed;
-    }
-
-    #testingEmptyState[hidden] {
-        display: none !important;
-    }
-
-    #testingEmptyState:not([hidden]) {
-        display: block;
-        margin-top: 12px;
-        text-align: center;
-    }
-
-    #testingStatus {
-        min-width: 0;
-        margin-top: 10px;
-        overflow-wrap: anywhere;
-        white-space: pre-wrap;
-    }
-
-    #testingStatus[data-status-type="success"] {
-        color: #8fe0a7;
-        border-color: rgba(67, 212, 111, 0.25);
-        background: rgba(30, 148, 66, 0.07);
-    }
-
-    #testingStatus[data-status-type="warning"] {
-        color: #f0c77a;
-        border-color: rgba(240, 178, 70, 0.25);
-        background: rgba(240, 178, 70, 0.06);
-    }
-
-    #testingStatus[data-status-type="error"] {
-        color: #ff9aa7;
-        border-color: rgba(255, 82, 104, 0.3);
-        background: rgba(221, 21, 48, 0.07);
-    }
-
-    #testingBackButton {
-        width: 100%;
-        height: 36px;
-        margin-top: 14px;
-        border: 1px solid #383838;
-        border-radius: 7px;
-        background: #222;
-        color: #aaa;
-        cursor: pointer;
-    }
-
-    #testingBackButton:hover {
-        background: #303030;
-        border-color: #505050;
-        color: #fff;
-    }
-
-    #testingBackButton:focus-visible {
-        outline: 2px solid #8050f0;
-        outline-offset: 3px;
-    }
-
     #sidebar.collapsed #testingView {
         display: none !important;
-    }
-
-    @media (max-width: 420px) {
-        #testingModelList.testing-model-list {
-            gap: 6px;
-        }
-
-        #testingModelList .testing-model-option {
-            padding-left: 7px;
-            padding-right: 7px;
-            font-size: 11px;
-        }
     }
 
     @media (prefers-reduced-motion: reduce) {

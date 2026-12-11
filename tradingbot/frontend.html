@@ -54,9 +54,9 @@
                     <button
                         id="learningTabButton"
                         type="button"
-                        title="LEARNING"
+                        title="CORE"
                     >
-                        <img src="images/learning.png" alt="LEARNING">
+                        <img src="images/learning.png" alt="CORE">
                     </button>
 
                 </div>
@@ -232,7 +232,7 @@
 
             <div id="learningMainView">
 
-            <h1>LEARNING</h1>
+            <h1>CORE</h1>
 
             <label class="market-selector-label">Manually entered trades for AI machine learning</label>
 
@@ -321,58 +321,44 @@
                         class="testing-button"
                         type="button"
                         disabled
-                        aria-describedby="testingStatus"
                     >
                         <span id="testingAnalysisButtonLabel">ANALYSIS</span>
                     </button>
 
                     <div class="learning-market-info">
-                        <label class="market-selector-label">MARKET</label>
-                        <div id="testingMarket" class="learning-market-value">
-                            EURUSD
-                        </div>
+
+                        <label
+                            class="market-selector-label"
+                            for="testingMarketSelect"
+                        >
+                            MARKET
+                        </label>
+
+                        <select
+                            id="testingMarketSelect"
+                            aria-label="Analysis market"
+                        ></select>
+
                     </div>
 
                     <div class="learning-market-info">
-                        <label class="market-selector-label">MODEL</label>
-                        <div id="testingSelectedModel" class="learning-market-value">
-                            -
-                        </div>
+
+                        <label
+                            class="market-selector-label"
+                            for="testingModelSelect"
+                        >
+                            MODEL
+                        </label>
+
+                        <select
+                            id="testingModelSelect"
+                            aria-label="AI model"
+                            disabled
+                        >
+                            <option value="">Loading models...</option>
+                        </select>
+
                     </div>
-
-                    <div
-                        id="testingModelList"
-                        class="learning-trade-list testing-model-list"
-                        role="listbox"
-                        aria-label="Models available for the active market"
-                        aria-multiselectable="false"
-                    ></div>
-
-                    <div
-                        id="testingEmptyState"
-                        class="learning-geometry-summary"
-                        role="status"
-                        hidden
-                    >
-                        NO MODELS AVAILABLE
-                    </div>
-
-                    <div
-                        id="testingStatus"
-                        class="learning-geometry-summary"
-                        role="status"
-                        aria-live="polite"
-                    ></div>
-
-                    <button
-                        id="testingBackButton"
-                        class="learning-accordion-expand"
-                        type="button"
-                        title="Back to LEARNING"
-                        aria-label="Back to LEARNING"
-                    >
-                        ←
-                    </button>
 
                 </div>
 
