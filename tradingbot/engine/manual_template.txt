@@ -1,0 +1,543 @@
+SPECTLINE MODEL EXPORT
+TRADING CONFIGURATION MANUAL
+========================================
+
+PURPOSE
+-------
+This manual explains every setting in configurations.json.
+Edit the values in configurations.json, not this manual.
+The ONNX file contains the AI model. The JSON file contains user-editable
+trading settings.
+
+IMPORTANT
+---------
+The account currency must match the deposit currency of the connected MT5
+account. The EA must implement and read each setting for that setting to
+affect trading. Settings that depend on an external news calendar or a
+volatility detector also require those services or filters to be available.
+
+GENERAL SETTINGS
+----------------
+
+1. account_currency
+   What it does:
+   Identifies the currency used by the connected trading account. Monetary
+   loss limits are interpreted in this currency when loss_limit_mode is
+   "amount".
+
+   Unit:
+   Three-letter ISO currency code.
+
+   Allowed values:
+   Any three-letter currency code supported by the broker, for example
+   EUR, USD, GBP, CHF, PLN or CZK.
+
+   Example:
+   "account_currency": "EUR"
+
+   Important:
+   This value must match the MT5 account's deposit currency. It does not
+   convert money between currencies.
+
+2. distance_unit
+   What it does:
+   Sets the unit used by max_spread, max_slippage, break-even distances and
+   trailing-stop distances.
+
+   Allowed values:
+   "pips", "points" or "ticks".
+
+   Meaning:
+   - pips: Commonly used for Forex price distances.
+   - points: MT5 symbol points, based on the symbol's _Point value.
+   - ticks: Minimum tradable price movement for the symbol.
+
+   Example:
+   "distance_unit": "pips"
+
+   Important:
+   The conversion depends on the symbol. For many five-digit Forex quotes,
+   10 points equal 1 pip. This is not a universal rule for indices,
+   commodities or cryptocurrencies. Use a unit supported by the MT5 EA.
+
+3. loss_limit_mode
+   What it does:
+   Selects how max_daily_loss and total_max_loss are measured.
+
+   Allowed values:
+   "amount" or "percent".
+
+   Meaning:
+   - amount: The limits are monetary amounts in account_currency.
+   - percent: The limits are percentages of account equity.
+
+   Example:
+   "loss_limit_mode": "amount"
+
+   Important:
+   When using "percent", enter percentage values such as 2.0 for 2%.
+   The limits must be greater than 0 and cannot exceed 100%.
+
+TRADING SCHEDULE
+----------------
+
+4. trading_hours_enabled
+   What it does:
+   Turns the trading schedule on or off.
+
+   Allowed values:
+   true or false.
+
+   Example:
+   "trading_hours_enabled": true
+
+   Important:
+   When false, trading_hours and trading_days do not restrict new entries.
+
+5. trading_hours
+   What it does:
+   Defines the daily time window when the EA may open new trades.
+
+   Unit and format:
+   24-hour time in HH:MM-HH:MM format.
+
+   Allowed values:
+   Valid times from 00:00 to 23:59.
+
+   Examples:
+   "trading_hours": "08:00-20:00"
+   "trading_hours": "00:00-00:00"
+
+   Important:
+   Use "00:00-00:00" for trading throughout the full day. A range that ends
+   earlier than it starts represents a session that continues past midnight.
+   The times are interpreted using trading_timezone.
+
+6. trading_days
+   What it does:
+   Selects the days when the trading schedule is active.
+
+   Allowed values:
+   "MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN".
+
+   Example:
+   "trading_days": ["MON", "TUE", "WED", "THU", "FRI"]
+
+   Important:
+   Enter each day only once. For a session that passes midnight, the day is
+   the day on which the session starts.
+
+7. trading_timezone
+   What it does:
+   Defines the timezone used to interpret trading_hours.
+
+   Unit:
+   IANA timezone name.
+
+   Examples:
+   "UTC"
+   "Europe/Bratislava"
+   "America/New_York"
+   "Asia/Tokyo"
+
+   Important:
+   Use a valid timezone name. Timezones with daylight-saving changes follow
+   the rules of the selected timezone when supported by the MT5 EA.
+
+RISK MANAGEMENT
+---------------
+
+8. risk_percent_per_trade
+   What it does:
+   Sets the percentage of account equity the EA may risk on one trade.
+
+   Unit:
+   Percent (%).
+
+   Allowed values:
+   Greater than 0 and up to 100.
+
+   Example:
+   "risk_percent_per_trade": 1.0
+
+   Meaning:
+   1.0 means 1% of account equity.
+
+   Important:
+   This is a risk limit, not a guaranteed loss amount. Actual position sizing
+   also depends on the stop-loss distance, symbol contract specifications and
+   broker volume limits.
+
+9. max_daily_loss
+   What it does:
+   Sets the maximum permitted loss for one trading day.
+
+   Unit:
+   Depends on loss_limit_mode.
+
+   Allowed values:
+   A positive number. When loss_limit_mode is "percent", the value must not
+   exceed 100.
+
+   Example:
+   "max_daily_loss": 200.0
+
+   Meaning:
+   - If loss_limit_mode is "amount" and account_currency is "EUR", 200.0
+     means EUR 200.
+   - If loss_limit_mode is "percent", 2.0 means 2% of account equity.
+
+   Important:
+   The daily reset time and the exact profit/loss calculation are determined
+   by the MT5 EA's risk-management implementation.
+
+10. total_max_loss
+    What it does:
+    Sets the maximum cumulative loss allowed before the EA stops opening
+    new trades or enters its configured stop state.
+
+    Unit:
+    Depends on loss_limit_mode.
+
+    Allowed values:
+    A positive number. When loss_limit_mode is "percent", the value must not
+    exceed 100.
+
+    Example:
+    "total_max_loss": 1000.0
+
+    Meaning:
+    - In amount mode with an EUR account, 1000.0 means EUR 1,000.
+    - In percent mode, 10.0 means 10% of account equity.
+
+    Important:
+    The reference point and reset procedure must follow the MT5 EA's
+    risk-management implementation. Do not assume that restarting the
+    terminal resets this limit.
+
+11. max_consecutive_losses
+    What it does:
+    Sets how many losing trades may occur in a row before the EA pauses
+    opening new trades.
+
+    Unit:
+    Number of consecutive losing trades.
+
+    Allowed values:
+    Whole numbers starting at 1.
+
+    Example:
+    "max_consecutive_losses": 3
+
+POSITION MANAGEMENT
+-------------------
+
+12. max_open_trades
+    What it does:
+    Sets the maximum number of positions the EA may keep open at the same
+    time.
+
+    Unit:
+    Number of open positions.
+
+    Allowed values:
+    Whole numbers starting at 1.
+
+    Example:
+    "max_open_trades": 3
+
+    Important:
+    Which positions count toward this limit depends on the EA's symbol and
+    trade-identifier filtering rules.
+
+13. max_lot_size
+    What it does:
+    Sets the maximum volume allowed for one position.
+
+    Unit:
+    Lots.
+
+    Allowed values:
+    A positive number that also satisfies the broker's minimum volume,
+    maximum volume and volume-step rules.
+
+    Examples:
+    0.01, 0.10, 0.50, 1.00
+
+    Example setting:
+    "max_lot_size": 1.0
+
+NEWS FILTER
+-----------
+
+14. allow_trading_during_news
+    What it does:
+    Controls whether the EA may open new trades during scheduled news events.
+
+    Allowed values:
+    true or false.
+
+    Example:
+    "allow_trading_during_news": false
+
+    Meaning:
+    - false: Block new entries during the configured pause window.
+    - true: Allow new entries during news events.
+
+    Important:
+    The news filter requires a working economic-calendar or news-event
+    source in the MT5 EA. Existing open positions may continue to be managed.
+
+15. pause_news_minutes_before
+    What it does:
+    Sets how long before a scheduled news event new entries are paused.
+
+    Unit:
+    Minutes.
+
+    Allowed values:
+    Whole numbers starting at 0.
+
+    Example:
+    "pause_news_minutes_before": 60
+
+16. pause_news_minutes_after
+    What it does:
+    Sets how long after a scheduled news event new entries remain paused.
+
+    Unit:
+    Minutes.
+
+    Allowed values:
+    Whole numbers starting at 0.
+
+    Example:
+    "pause_news_minutes_after": 60
+
+    Important:
+    The pause values apply when allow_trading_during_news is false.
+
+MARKET CONDITIONS
+-----------------
+
+17. allow_high_volatility
+    What it does:
+    Controls whether the EA may open new trades when its volatility filter
+    detects unusually high volatility.
+
+    Allowed values:
+    true or false.
+
+    Example:
+    "allow_high_volatility": false
+
+    Meaning:
+    - false: Block new entries during conditions classified as high volatility.
+    - true: Allow new entries during those conditions.
+
+    Important:
+    The volatility threshold and detection method are defined by the MT5 EA.
+
+18. allow_wide_spread
+    What it does:
+    Controls whether the EA may open trades when the spread is above
+    max_spread.
+
+    Allowed values:
+    true or false.
+
+    Example:
+    "allow_wide_spread": false
+
+    Meaning:
+    - false: Enforce the max_spread limit.
+    - true: Allow entries even when the spread exceeds max_spread.
+
+19. max_spread
+    What it does:
+    Sets the maximum spread accepted when wide-spread entries are blocked.
+
+    Unit:
+    The unit selected by distance_unit.
+
+    Allowed values:
+    A number greater than or equal to 0.
+
+    Example:
+    "max_spread": 2.5
+
+    Meaning:
+    If distance_unit is "pips", 2.5 means 2.5 pips.
+
+    Important:
+    This limit is bypassed when allow_wide_spread is true.
+
+BREAK-EVEN
+-----------
+
+20. break_even_enabled
+    What it does:
+    Turns automatic break-even stop-loss movement on or off.
+
+    Allowed values:
+    true or false.
+
+    Example:
+    "break_even_enabled": true
+
+21. break_even_trigger_distance
+    What it does:
+    Sets how far the trade must move in profit before break-even is triggered.
+
+    Unit:
+    The unit selected by distance_unit.
+
+    Allowed values:
+    A number greater than or equal to 0.
+
+    Example:
+    "break_even_trigger_distance": 20.0
+
+    Important:
+    This setting is used only when break_even_enabled is true.
+
+22. break_even_offset_distance
+    What it does:
+    Sets how far beyond the entry price the stop loss is placed after
+    break-even is triggered.
+
+    Unit:
+    The unit selected by distance_unit.
+
+    Allowed values:
+    A number greater than or equal to 0.
+
+    Example:
+    "break_even_offset_distance": 1.0
+
+    Meaning:
+    A positive value can lock in a small profit beyond the entry price.
+    A value of 0 moves the stop loss to the entry price.
+
+    Important:
+    This setting is used only when break_even_enabled is true.
+
+TRAILING STOP
+-------------
+
+23. trailing_stop_enabled
+    What it does:
+    Turns the trailing stop on or off.
+
+    Allowed values:
+    true or false.
+
+    Example:
+    "trailing_stop_enabled": true
+
+24. trailing_stop_distance
+    What it does:
+    Sets the distance maintained between the current price and the trailing
+    stop loss.
+
+    Unit:
+    The unit selected by distance_unit.
+
+    Allowed values:
+    A number greater than or equal to 0.
+
+    Example:
+    "trailing_stop_distance": 15.0
+
+    Important:
+    This setting is used only when trailing_stop_enabled is true.
+
+25. trailing_stop_step
+    What it does:
+    Sets the minimum price movement required before the trailing stop is
+    moved again.
+
+    Unit:
+    The unit selected by distance_unit.
+
+    Allowed values:
+    A number greater than or equal to 0.
+
+    Example:
+    "trailing_stop_step": 5.0
+
+    Important:
+    This setting is used only when trailing_stop_enabled is true.
+
+EXECUTION PROTECTION
+--------------------
+
+26. max_slippage
+    What it does:
+    Sets the maximum permitted difference between the requested price and
+    the executed price for a trade.
+
+    Unit:
+    The unit selected by distance_unit.
+
+    Allowed values:
+    A number greater than or equal to 0.
+
+    Example:
+    "max_slippage": 1.0
+
+    Important:
+    Actual execution control also depends on broker execution rules and
+    the slippage-protection logic implemented by the MT5 EA.
+
+GENERAL EDITING RULES
+---------------------
+
+- Keep every setting name exactly as written in configurations.json.
+- Use true or false for Boolean settings. Do not use quotes around them.
+- Use numbers for numeric settings. Do not add currency symbols or unit text.
+- Use a three-letter currency code for account_currency.
+- Keep trading_hours in HH:MM-HH:MM format.
+- Use only the listed day codes in trading_days.
+- Keep the JSON syntax valid: use double quotes and commas between fields.
+- Do not add comments inside the JSON file.
+- Save configurations.json as UTF-8 after editing.
+- Make a backup before changing risk limits.
+
+DEFAULT VALUES
+--------------
+The exporter creates the following initial values:
+
+account_currency: EUR
+distance_unit: pips
+loss_limit_mode: amount
+trading_hours_enabled: true
+trading_hours: 08:00-20:00
+trading_days: MON, TUE, WED, THU, FRI
+trading_timezone: Europe/Bratislava
+risk_percent_per_trade: 1.0
+max_daily_loss: 200.0
+total_max_loss: 1000.0
+max_consecutive_losses: 3
+max_open_trades: 3
+max_lot_size: 1.0
+allow_trading_during_news: false
+pause_news_minutes_before: 60
+pause_news_minutes_after: 60
+allow_high_volatility: false
+allow_wide_spread: false
+max_spread: 2.5
+break_even_enabled: true
+break_even_trigger_distance: 20.0
+break_even_offset_distance: 1.0
+trailing_stop_enabled: true
+trailing_stop_distance: 15.0
+trailing_stop_step: 5.0
+max_slippage: 1.0
+
+RISK NOTICE
+-----------
+Trading involves risk. Risk limits reduce or constrain exposure but do not
+guarantee that losses will remain within configured values. Gaps, slippage,
+market closures, liquidity limitations and broker execution rules can cause
+actual results to differ from configured limits.

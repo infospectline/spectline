@@ -1,8 +1,14 @@
+
 fastapi
-numpy
+numpy==1.26.4
 uvicorn[standard]
 python-dotenv
 psycopg[binary]
 resend
 pydantic
 torch
+
+# ONNX Export
+onnx
+onnxscript
+onnxruntime==1.18.1

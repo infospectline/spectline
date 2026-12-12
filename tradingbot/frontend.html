@@ -301,6 +301,20 @@
                 TESTING
             </button>
 
+            <label class="market-selector-label">
+                Export the selected AI model for MetaTrader 5
+            </label>
+
+            <button
+                id="openExportViewButton"
+                class="export-button"
+                type="button"
+                aria-controls="exportView"
+                aria-expanded="false"
+            >
+                EXPORT
+            </button>
+
             <h1>UPDATE DATA</h1>
             
             <label class="market-selector-label">All data in the charts you interacted with will be updated</label>
@@ -353,6 +367,43 @@
                         <select
                             id="testingModelSelect"
                             aria-label="AI model"
+                            disabled
+                        >
+                            <option value="">Loading models...</option>
+                        </select>
+
+                    </div>
+
+                </div>
+
+            </div>
+
+            <!-- EXPORT VIEW -->
+            <div id="exportView" style="display: none;">
+
+                <div id="exportMainView">
+
+                    <button
+                        id="exportDownloadButton"
+                        class="export-button"
+                        type="button"
+                        disabled
+                    >
+                        <span id="exportDownloadButtonLabel">DOWNLOAD</span>
+                    </button>
+
+                    <div class="learning-market-info">
+
+                        <label
+                            class="market-selector-label"
+                            for="exportModelSelect"
+                        >
+                            MODEL
+                        </label>
+
+                        <select
+                            id="exportModelSelect"
+                            aria-label="Export model"
                             disabled
                         >
                             <option value="">Loading models...</option>
@@ -705,7 +756,6 @@
                 <img src="images/right.png" alt="">
             </button>
 
-            <div id="status">Connecting...</div>
         </aside>
     </div>
     

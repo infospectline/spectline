@@ -12,7 +12,10 @@ import json
 import logging
 import math
 import os
+import secrets
 import shutil
+import sys
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,6 +24,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.background import BackgroundTask
 
 try:
     import ai
@@ -94,6 +98,28 @@ except ImportError:
 
 LOGGER = logging.getLogger("spectline.backend")
 
+LOGGER.setLevel(logging.INFO)
+LOGGER.propagate = False
+
+if not any(
+    getattr(handler, "_spectline_backend_console", False)
+    for handler in LOGGER.handlers
+):
+    console_handler = logging.StreamHandler(sys.stdout)
+
+    console_handler.setLevel(logging.INFO)
+
+    console_handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s | %(levelname)s | %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+    )
+
+    console_handler._spectline_backend_console = True
+
+    LOGGER.addHandler(console_handler)
+
 DEFAULT_MARKET = os.getenv("SPECTLINE_DEFAULT_MARKET", "EURUSD").strip().upper()
 DEFAULT_TIMEFRAME = os.getenv("SPECTLINE_DEFAULT_TIMEFRAME", "H1").strip().upper()
 DEFAULT_PROBABILITY_THRESHOLD = float(os.getenv("SPECTLINE_PROBABILITY_THRESHOLD", "0.50"))
@@ -111,6 +137,10 @@ AUTONOMOUS_MODEL_FORMAT_VERSION = 5
 CHART_IO_LOCK = asyncio.Lock()
 LEARNING_ARCHIVE_LOCKS: Dict[str, asyncio.Lock] = {}
 
+EXPORT_DOWNLOAD_TTL_SECONDS = 15 * 60
+EXPORT_DOWNLOAD_TOKENS: Dict[str, Dict[str, Any]] = {}
+EXPORT_LOCKS: Dict[str, asyncio.Lock] = {}
+
 FRONTEND_HTML_CANDIDATES = (
     "frontend.html",
 )
@@ -126,6 +156,7 @@ FRONTEND_MODULE_FILES = frozenset({
     "gestures.js",
     "socket.js",
     "testing.js",
+    "export.js",
 })
 FRONTEND_CSS_CANDIDATES = (
     "frontend.css",
@@ -957,6 +988,79 @@ def _safe_model_filename(runtime: RuntimeContext, value: Any) -> str:
         raise ValueError(f"Model {raw!r} is not available in MODELS/{runtime.market}/.")
     return match
 
+
+# ============================================================================
+# MODEL EXPORT HELPERS
+# ============================================================================
+
+def _get_export_lock(
+    runtime: RuntimeContext,
+    model_filename: str,
+) -> asyncio.Lock:
+    """Return a dedicated lock for one TradingBot model export."""
+    lock_key = f"{runtime.identity.key}:{model_filename.casefold()}"
+
+    lock = EXPORT_LOCKS.get(lock_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        EXPORT_LOCKS[lock_key] = lock
+
+    return lock
+
+
+def _remove_export_download_file(path: Path) -> None:
+    """Remove a temporary export file and its empty directories."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        LOGGER.warning(
+            "Could not remove temporary export file %s: %s",
+            path.name,
+            error,
+        )
+
+    for directory in (path.parent, path.parent.parent):
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+
+
+def _purge_expired_export_downloads() -> None:
+    """Remove expired download tokens and their temporary files."""
+    current_time = time.time()
+
+    for token, record in list(EXPORT_DOWNLOAD_TOKENS.items()):
+        expires_at = float(record.get("expires_at", 0))
+
+        if expires_at <= current_time:
+            EXPORT_DOWNLOAD_TOKENS.pop(token, None)
+
+            _remove_export_download_file(
+                Path(record["path"])
+            )
+
+
+def _register_export_download(path: Path) -> str:
+    """Create a short-lived, single-use download token."""
+    candidate = Path(path)
+
+    if candidate.is_symlink() or not candidate.is_file():
+        raise FileNotFoundError(
+            "The requested export file is unavailable."
+        )
+
+    resolved_path = candidate.resolve(strict=True)
+
+    token = secrets.token_urlsafe(32)
+
+    EXPORT_DOWNLOAD_TOKENS[token] = {
+        "path": str(resolved_path),
+        "filename": resolved_path.name,
+        "expires_at": time.time() + EXPORT_DOWNLOAD_TTL_SECONDS,
+    }
+
+    return token
 
 def _build_ai_result_summary(
     runtime: RuntimeContext,
@@ -2953,6 +3057,202 @@ async def _handle_action(
         await websocket.send_text(_json_dumps(response))
         return runtime
 
+    
+    if action in {"export_model", "export"}:
+        selected_filename = None
+
+        try:
+            requested_filename = (
+                message.get("model_filename")
+                or message.get("filename")
+            )
+
+            selected_filename = _resolve_testing_model_filename(
+                runtime,
+                requested_filename,
+            )
+
+            LOGGER.info(
+                "MODEL EXPORT STARTED | runtime=%s | market=%s | model=%s",
+                runtime.key,
+                runtime.market,
+                selected_filename,
+            )
+
+            active_operation = _active_model_operation(runtime)
+
+            if active_operation is not None:
+                raise RuntimeError(
+                    f"Model export is unavailable while "
+                    f"{active_operation} is running."
+                )
+
+            if ai is None or not callable(getattr(ai, "export_model", None)):
+                raise AIIntegrationPending(
+                    "ai.py does not expose export_model(). "
+                    "Check the export module registration."
+                )
+
+            async with _get_export_lock(runtime, selected_filename):
+                _purge_expired_export_downloads()
+
+                output_root: Optional[Path] = None
+
+                if WEB_MODE:
+                    client_paths = ensure_client_directories(
+                        runtime.identity
+                    )
+
+                    protected_directories = (
+                        Path(client_paths.customer_root),
+                        Path(client_paths.market_root),
+                        Path(client_paths.strategy_root),
+                        Path(client_paths.tradingbot_root),
+                    )
+
+                    if any(
+                        directory.is_symlink()
+                        for directory in protected_directories
+                    ):
+                        raise RuntimeError(
+                            "Symbolic-link export directories are not allowed."
+                        )
+
+                    customer_root = protected_directories[0].resolve()
+                    tradingbot_root = protected_directories[-1]
+
+                    tradingbot_root.mkdir(
+                        parents=True,
+                        exist_ok=True,
+                    )
+
+                    expected_root = (
+                        customer_root
+                        / runtime.identity.market
+                        / runtime.identity.strategy_id
+                        / runtime.identity.tradingbot_id
+                    )
+
+                    if tradingbot_root.resolve() != expected_root.resolve():
+                        raise RuntimeError(
+                            "The export directory does not match the authenticated TradingBot."
+                        )
+
+                    export_parent = tradingbot_root / "EXPORTS"
+
+                    if export_parent.is_symlink():
+                        raise RuntimeError(
+                            "Symbolic-link export directories are not allowed."
+                        )
+
+                    export_parent.mkdir(
+                        parents=True,
+                        exist_ok=True,
+                    )
+
+                    output_root = export_parent / uuid.uuid4().hex
+
+                    if output_root.exists() or output_root.is_symlink():
+                        raise RuntimeError(
+                            "The temporary export directory already exists."
+                        )
+
+                export_result = await asyncio.to_thread(
+                    ai.export_model,
+                    runtime.market,
+                    selected_filename,
+                    identity=runtime.identity,
+                    output_root=output_root,
+                )
+
+            if not isinstance(export_result, dict) or not export_result.get("success"):
+                raise RuntimeError(
+                    "The model export returned an invalid result."
+                )
+
+            export_payload = {
+                "market": export_result["market"],
+                "model_filename": export_result["model_filename"],
+                "onnx_filename": Path(
+                    export_result["onnx_path"]
+                ).name,
+                "configuration_filename": Path(
+                    export_result["configuration_path"]
+                ).name,
+                "manual_filename": Path(
+                    export_result["manual_path"]
+                ).name,
+                "feature_count": export_result["feature_count"],
+                "opset_version": export_result["opset_version"],
+                "validation": export_result["validation"],
+            }
+
+            if WEB_MODE:
+                onnx_token = _register_export_download(
+                    Path(export_result["onnx_path"])
+                )
+
+                configuration_token = _register_export_download(
+                    Path(export_result["configuration_path"])
+                )
+
+                manual_token = _register_export_download(
+                    Path(export_result["manual_path"])
+                )
+
+                export_payload["downloads"] = {
+                    "onnx": f"/api/export-download/{onnx_token}",
+                    "configuration": (
+                        f"/api/export-download/{configuration_token}"
+                    ),
+                    "manual": f"/api/export-download/{manual_token}",
+                }
+
+                export_payload["download_expires_in"] = (
+                    EXPORT_DOWNLOAD_TTL_SECONDS
+                )
+
+            else:
+                export_payload["output_directory"] = (
+                    export_result["output_directory"]
+                )
+
+            LOGGER.info(
+                "MODEL EXPORT COMPLETED | runtime=%s | market=%s | model=%s | onnx=%s | configuration=%s | manual=%s",
+                runtime.key,
+                runtime.market,
+                selected_filename,
+                Path(export_result["onnx_path"]).name,
+                Path(export_result["configuration_path"]).name,
+                Path(export_result["manual_path"]).name,
+            )
+
+            response = snapshot(runtime)
+            response["type"] = "export_result"
+            response["success"] = True
+            response["export"] = export_payload
+            response["error"] = None
+
+        except Exception as error:
+            LOGGER.exception(
+                "MODEL EXPORT FAILED | runtime=%s | market=%s | model=%s",
+                runtime.key,
+                runtime.market,
+                selected_filename or "UNKNOWN",
+            )
+
+            response = snapshot(runtime)
+            response["type"] = "export_result"
+            response["success"] = False
+            response["error"] = None
+
+        await websocket.send_text(
+            _json_dumps(response)
+        )
+
+        return runtime
+
+
     if action in {"trade_display_source", "set_trade_display_source", "trade_source"}:
         selected_source = runtime.set_trade_display_source(
             str(message.get("source", message.get("value", ""))).strip().lower().replace(" ", "_")
@@ -3425,7 +3725,7 @@ async def get_config() -> Dict[str, Any]:
         "probability_threshold": DEFAULT_PROBABILITY_THRESHOLD,
         "supported_ai_actions": [
             "prepare_ai_data", "training", "evaluation", "testing", "testing_models",
-            "select_testing_model", "trade_display_source", "stop_testing",
+            "select_testing_model", "export_model", "trade_display_source", "stop_testing",
             "historical_test", "approve_model", "reload_model", "timeline",
         ],
     }
@@ -3440,6 +3740,64 @@ async def health_check() -> Dict[str, Any]:
         "ai_facade_available": ai is not None,
         "ai_target": AUTONOMOUS_MODEL_TARGET_SCHEMA,
     }
+
+
+# ============================================================================
+# EXPORT DOWNLOAD ENDPOINT
+# ============================================================================
+
+@app.get("/api/export-download/{token}")
+async def download_export_file(token: str):
+    """Serve one temporary export file through a single-use token."""
+    _purge_expired_export_downloads()
+
+    record = EXPORT_DOWNLOAD_TOKENS.pop(token, None)
+
+    if record is None:
+        LOGGER.warning(
+            "EXPORT DOWNLOAD REJECTED | reason=invalid_or_expired_token"
+        )
+        return JSONResponse(
+            status_code=404,
+            content={
+                "success": False,
+                "error": "The export download link is invalid or expired.",
+            },
+        )
+
+    export_path = Path(record["path"])
+
+    if export_path.is_symlink() or not export_path.is_file():
+        LOGGER.warning(
+            "EXPORT DOWNLOAD FAILED | file=%s | reason=file_unavailable",
+            record["filename"],
+        )
+        _remove_export_download_file(export_path)
+
+        return JSONResponse(
+            status_code=404,
+            content={
+                "success": False,
+                "error": "The requested export file is unavailable.",
+            },
+        )
+
+    LOGGER.info(
+        "EXPORT DOWNLOAD SERVED | file=%s",
+        record["filename"],
+    )
+
+    return FileResponse(
+        export_path,
+        filename=record["filename"],
+        headers={
+            "Cache-Control": "no-store",
+        },
+        background=BackgroundTask(
+            _remove_export_download_file,
+            export_path,
+        ),
+    )
 
 
 @app.get("/")

@@ -84,6 +84,7 @@ _ENGINE_MODULES = (
     "testing",
     "finetune",
     "inference",
+    "export",
 )
 
 _ENGINE_EXPORTS: Dict[str, str] = {
@@ -423,6 +424,15 @@ _ENGINE_EXPORTS: Dict[str, str] = {
     "predict_feature_row": "inference",
     "predict_setup": "inference",
     "predict_setup_from_context": "inference",
+    "DEFAULT_CONFIGURATION": "export",
+    "DEFAULT_ONNX_OPSET": "export",
+    "CONFIGURATION_COMMENTS": "export",
+    "ExportDependencyError": "export",
+    "ExportError": "export",
+    "ExportIntegrityError": "export",
+    "ExportValidationError": "export",
+    "build_default_configuration": "export",
+    "export_model": "export",
 }
 
 

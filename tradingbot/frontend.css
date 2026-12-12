@@ -326,8 +326,7 @@ html, body {
         display: none;
     }
 
-    #sidebar.collapsed h1,
-    #sidebar.collapsed #status {
+    #sidebar.collapsed h1 {
         display: none;
     }
 
@@ -729,7 +728,8 @@ html, body {
     #marketSelect,
     #timeframeSelect,
     #testingMarketSelect,
-    #testingModelSelect {
+    #testingModelSelect,
+    #exportModelSelect {
         width: 100%;
         box-sizing: border-box;
         padding: 10px 12px;
@@ -805,6 +805,30 @@ html, body {
         opacity: 0.55;
         cursor: default;
     }
+
+    /* ============================================================================
+    EXPORT BUTTON
+    ============================================================================ */
+
+    .export-button {
+        width: 100%;
+        height: 42px;
+        margin-top: 5px;
+        margin-bottom: 14px;
+
+        border: 0;
+        border-radius: 6px;
+
+        font-size: 12px;
+        font-weight: 700;
+
+        cursor: pointer;
+    }
+
+    .export-button:disabled {
+        opacity: 0.55;
+        cursor: default;
+    }
     
     .learning-button {
         width: 100%;
@@ -858,7 +882,8 @@ html, body {
     .learning-button,
     .training-button,
     .testing-button,
-    .update-data-button {
+    .update-data-button,
+    .export-button {
         box-sizing: border-box;
         border: 1px solid transparent;
 
@@ -917,6 +942,114 @@ html, body {
         box-shadow:
             inset 0 1px 0 rgba(255, 255, 255, 0.12),
             0 0 16px rgba(221, 21, 48, 0.18);
+    }
+
+    /* ============================================================================
+    EXPORT: IVORY
+    ============================================================================ */
+
+    .export-button {
+        background: rgba(245, 239, 226, 0.46);
+        border-color: rgba(255, 248, 235, 0.95);
+        color: #FFFFFF;
+    }
+
+    .export-button:not(:disabled):hover {
+        background: rgba(245, 239, 226, 0.58);
+        border-color: #fffdf7;
+        color: #FFFFFF;
+
+        box-shadow:
+            inset 0 1px 0 rgba(255, 255, 255, 0.12),
+            0 0 16px rgba(245, 239, 226, 0.18);
+    }
+
+    .export-button:disabled {
+        opacity: 0.55;
+        cursor: default;
+    }
+
+    .export-button:focus-visible {
+        outline: 2px solid #fff4dc;
+        outline-offset: 3px;
+    }
+
+    #exportView {
+        width: 100%;
+        min-width: 0;
+    }
+
+    #exportMainView {
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        min-width: 0;
+    }
+
+    #exportDownloadButton {
+        position: relative;
+        isolation: isolate;
+        overflow: hidden;
+        min-width: 0;
+        margin-top: 5px;
+        margin-bottom: 16px;
+    }
+
+    #exportDownloadButton > span {
+        position: relative;
+        z-index: 1;
+        display: inline-block;
+        pointer-events: none;
+    }
+
+    #exportDownloadButton[aria-busy="true"] {
+        cursor: progress;
+
+        box-shadow:
+            inset 0 1px 0 rgba(255, 255, 255, 0.9),
+            0 0 14px rgba(245, 239, 226, 0.3);
+    }
+
+    #exportDownloadButton[aria-busy="true"]::after {
+        content: "";
+        position: absolute;
+        z-index: 0;
+        top: 0;
+        bottom: 0;
+        left: -38%;
+        width: 38%;
+        pointer-events: none;
+
+        background: linear-gradient(
+            90deg,
+            transparent,
+            rgba(255, 255, 255, 0.65),
+            transparent
+        );
+
+        animation: export-progress-sweep 1.35s ease-in-out infinite;
+    }
+
+    @keyframes export-progress-sweep {
+        from {
+            transform: translateX(0);
+        }
+
+        to {
+            transform: translateX(365%);
+        }
+    }
+
+    #sidebar.collapsed #openExportViewButton,
+    #sidebar.collapsed #exportView {
+        display: none !important;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+        #exportDownloadButton[aria-busy="true"]::after {
+            animation: none;
+            display: none;
+        }
     }
 
     /* UPDATE DATA: BLUE */

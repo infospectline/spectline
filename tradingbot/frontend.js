@@ -74,6 +74,9 @@ let trainingObservedRunning = false;
 let testingModule = null;
 let testingModuleLoadPromise = null;
 let testingModuleLoadError = null;
+let exportModule = null;
+let exportModuleLoadPromise = null;
+let exportModuleLoadError = null;
 // Tracks whether initial Learning trades were loaded from backend.
 let learningTradesInitialized = false;
 
@@ -129,6 +132,13 @@ function cacheElements() {
 
     for (const id of ids) {
         elements[id] = document.getElementById(id);
+    }
+
+    // Keep global status messages hidden throughout the application.
+    if (elements.status) {
+        elements.status.textContent = "";
+        elements.status.hidden = true;
+        elements.status.setAttribute("aria-hidden", "true");
     }
 
     // Keep a reference to the single existing toolbar.
@@ -241,18 +251,14 @@ function bindEvent(element, eventName, handler, options = {}) {
     });
 }
 
-function setStatus(message) {
+function setStatus() {
     if (!elements.status) {
         return;
     }
 
-    // The ANALYSIS view only displays its progress percentage.
-    if (state.testing?.viewOpen) {
-        elements.status.textContent = "";
-        return;
-    }
-
-    elements.status.textContent = String(message ?? "");
+    elements.status.textContent = "";
+    elements.status.hidden = true;
+    elements.status.setAttribute("aria-hidden", "true");
 }
 
 function isMobileTouchDevice() {
@@ -1170,6 +1176,11 @@ function processBackendData(data) {
         testingModule.handleTestingMessage(data);
     }
 
+    // EXPORT consumes model-list updates and export result messages.
+    if (exportModule && typeof exportModule.handleExportMessage === "function") {
+        exportModule.handleExportMessage(data);
+    }
+
     const isLoading =
         data?.startup_stage === "Loading market data" ||
         data?.startup_stage === "Starting" ||
@@ -1582,6 +1593,14 @@ function closeLearningDetailBeforeNavigation() {
         testingModule.closeTestingView();
     }
 
+    // Close the EXPORT view before switching to another top-level section.
+    if (
+        typeof exportModule?.isExportViewOpen === "function" &&
+        exportModule.isExportViewOpen()
+    ) {
+        exportModule.closeExportView();
+    }
+
     const detailIsOpen =
         state.learning.mode &&
         elements.learningDetailView?.style.display !== "none" &&
@@ -1623,6 +1642,15 @@ function handleSidebarToggle() {
     ) {
         sidebar.classList.remove("collapsed");
         setSidebarIcon(state.learning.mode ? "images/left.png" : "images/right.png");
+        return;
+    }
+
+    // Close EXPORT before collapsing or changing the sidebar view.
+    if (
+        typeof exportModule?.isExportViewOpen === "function" &&
+        exportModule.isExportViewOpen()
+    ) {
+        exportModule.closeExportView();
         return;
     }
 
@@ -1685,6 +1713,26 @@ function initializeUIEvents() {
     bindEvent(elements.updateDataButton, "click", handleUpdateData);
     bindEvent(elements.manualAnalysisButton, "click", handleManualAnalysis);
     bindEvent(elements.sidebarToggle, "click", handleSidebarToggle);
+
+    // Close EXPORT before opening another CORE view.
+    for (const navigationButton of [
+        elements.openTestingViewButton,
+        elements.learningButton
+    ]) {
+        bindEvent(
+            navigationButton,
+            "click",
+            () => {
+                if (
+                    typeof exportModule?.isExportViewOpen === "function" &&
+                    exportModule.isExportViewOpen()
+                ) {
+                    exportModule.closeExportView();
+                }
+            },
+            { capture: true }
+        );
+    }
 
     // Close active Learning EDIT before switching top-level views.
     // Capture phase runs before the existing Learning module handlers.
@@ -1806,6 +1854,74 @@ async function initializeTestingModule() {
     return testingModuleLoadPromise;
 }
 
+// ============================================================================
+// EXPORT MODULE INITIALIZATION
+// ============================================================================
+
+async function initializeExportModule() {
+    if (exportModule) {
+        return true;
+    }
+
+    if (exportModuleLoadPromise) {
+        return exportModuleLoadPromise;
+    }
+
+    exportModuleLoadPromise = (async () => {
+        try {
+            const module = await import("./export.js");
+
+            const initializedExport = module.initializeExport({
+                getMarket: () => (
+                    elements.marketSelect?.value ||
+                    state.chart.lastData?.symbol ||
+                    state.testing?.market ||
+                    ""
+                ),
+
+                onViewChange: () => {
+                    requestOverlayRender();
+                }
+            });
+
+            if (!initializedExport) {
+                throw new Error(
+                    "EXPORT module could not initialize its required HTML elements."
+                );
+            }
+
+            exportModule = module;
+            exportModuleLoadError = null;
+
+            if (state.chart.lastData) {
+                exportModule.handleExportMessage(state.chart.lastData);
+            }
+
+            return true;
+
+        } catch (error) {
+            exportModuleLoadError = error;
+            exportModule = null;
+
+            console.error(
+                "EXPORT module could not be loaded:",
+                error
+            );
+
+            setStatus(
+                "EXPORT is unavailable. Check export.js and the EXPORT HTML elements."
+            );
+
+            return false;
+
+        } finally {
+            exportModuleLoadPromise = null;
+        }
+    })();
+
+    return exportModuleLoadPromise;
+}
+
 
 // ============================================================================
 // MODULE INITIALIZATION
@@ -1878,10 +1994,25 @@ function initializeSocketModule() {
         launchTicket: state.app.launchTicket,
         handlers: {
             onStatusChange: status => {
+                if (exportModule && state.chart.lastData) {
+                    exportModule.handleExportMessage(state.chart.lastData);
+                }
                 if (status === "connected") {
-                    setStatus(testingModuleLoadError
-                        ? "Connected. TESTING is unavailable until the backend allows testing.js."
-                        : "Connected");
+                    const unavailableModules = [];
+
+                if (testingModuleLoadError) {
+                    unavailableModules.push("TESTING");
+                }
+
+                if (exportModuleLoadError) {
+                    unavailableModules.push("EXPORT");
+                }
+
+                setStatus(
+                    unavailableModules.length
+                        ? `Connected. ${unavailableModules.join(" and ")} module initialization failed.`
+                        : "Connected"
+                );
                     if (testingModule && state.chart.lastData) {
                         testingModule.handleTestingMessage(state.chart.lastData);
                     }
@@ -1958,7 +2089,9 @@ export async function initializeApp() {
             initializeLearningModule();
             initializeGesturesModule();
             initializeUIEvents();
+
             await initializeTestingModule();
+            await initializeExportModule();
 
             await loadWebMode();
             initializeSocketModule();
@@ -2019,6 +2152,15 @@ export function destroyApp() {
     destroyGestures();
     destroyLearning();
     destroyGeometry();
+
+    if (exportModule && typeof exportModule.destroyExport === "function") {
+        exportModule.destroyExport();
+    }
+
+    exportModule = null;
+    exportModuleLoadPromise = null;
+    exportModuleLoadError = null;
+    
     if (testingModule && typeof testingModule.destroyTesting === "function") {
         testingModule.destroyTesting();
     }
