@@ -1094,10 +1094,20 @@ function syncUpdateDataButton(data) {
                 incomingRequestId || updateDataRequestId;
         }
 
+        
         updateDataRequestPending = true;
         button.disabled = true;
 
+        const rawProgress = Number(data.startup_progress ?? 0);
+
+        const progress = Number.isFinite(rawProgress)
+            ? Math.max(0, Math.min(100, Math.floor(rawProgress)))
+            : 0;
+
+        button.textContent = `${progress}%`;
+
         return;
+
     }
 
     // =====================================================
@@ -1128,6 +1138,7 @@ function syncUpdateDataButton(data) {
 
     updateDataRequestPending = false;
     button.disabled = false;
+    button.textContent = "UPDATE DATA";
 }
 
 function processBackendData(data) {
@@ -1521,6 +1532,7 @@ function handleUpdateData() {
 
     if (elements.updateDataButton) {
         elements.updateDataButton.disabled = true;
+        elements.updateDataButton.textContent = "0%";
     }
 
     // Send the update request together with its unique ID.
@@ -1533,6 +1545,7 @@ function handleUpdateData() {
 
         if (elements.updateDataButton) {
             elements.updateDataButton.disabled = false;
+            elements.updateDataButton.textContent = "UPDATE DATA";
         }
 
         setStatus("Data update request could not be sent.");
@@ -2134,6 +2147,7 @@ export function destroyApp() {
 
     if (elements.updateDataButton) {
         elements.updateDataButton.disabled = false;
+        elements.updateDataButton.textContent = "UPDATE DATA";
     }
 
     if (uiController) {

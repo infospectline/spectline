@@ -897,6 +897,7 @@ class ChartService:
     # BULK ARCHIVE SYNCHRONIZATION
     # ========================================================================
 
+    
     def update_all_chart_data(
         self,
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -929,7 +930,17 @@ class ChartService:
             for folder in self.charts_root.iterdir()
             if folder.is_dir()
         )
-        total_markets = max(len(market_folders), 1)
+
+        total_charts = sum(
+            1
+            for market_path in market_folders
+            for timeframe in SUPPORTED_TIMEFRAMES
+            if (
+                market_path / timeframe / LOCAL_CHART_FILENAME
+            ).is_file()
+        )
+
+        processed_charts = 0
 
         updated_candles = 0
         backfilled_candles = 0
@@ -940,6 +951,7 @@ class ChartService:
         def report(stage: str, progress: int, message: str) -> None:
             if progress_callback is None:
                 return
+
             progress_callback(
                 {
                     "startup_stage": stage,
@@ -948,20 +960,63 @@ class ChartService:
                 }
             )
 
-        report("Updating chart data", 5, "Updating shared market archives...")
+        def report_chart_progress(market: str, timeframe: str) -> None:
+            nonlocal processed_charts
 
-        for market_index, market_path in enumerate(market_folders, start=1):
+            processed_charts += 1
+
+            progress = (
+                processed_charts * 100 // total_charts
+                if total_charts > 0
+                else 100
+            )
+
+            report(
+                "Updating chart data",
+                progress,
+                f"Processed chart {processed_charts}/{total_charts}: "
+                f"{market} {timeframe}",
+            )
+
+        def report_skipped_market(market_path: Path) -> None:
+            for timeframe in SUPPORTED_TIMEFRAMES:
+                archive_path = (
+                    market_path / timeframe / LOCAL_CHART_FILENAME
+                )
+
+                if archive_path.is_file():
+                    report_chart_progress(
+                        market_path.name,
+                        timeframe,
+                    )
+
+        report(
+            "Updating chart data",
+            0,
+            "Preparing shared market archives...",
+        )
+
+        for market_path in market_folders:
             market_folder = market_path.name
+
             try:
                 normalized_market = normalize_market(market_folder)
                 mt5_symbol = self.resolve_symbol(normalized_market)
+
             except Exception as error:
                 errors.append(
-                    {"market": market_folder, "timeframe": "", "error": str(error)}
+                    {
+                        "market": market_folder,
+                        "timeframe": "",
+                        "error": str(error),
+                    }
                 )
+
+                report_skipped_market(market_path)
                 continue
 
             mt5 = self._get_mt5()
+
             if not mt5.symbol_select(mt5_symbol, True):
                 errors.append(
                     {
@@ -970,16 +1025,24 @@ class ChartService:
                         "error": f"Cannot select MT5 symbol: {mt5_symbol}",
                     }
                 )
+
+                report_skipped_market(market_path)
                 continue
 
             for timeframe in SUPPORTED_TIMEFRAMES:
-                archive_path = self.history_path(normalized_market, timeframe)
+                archive_path = self.history_path(
+                    normalized_market,
+                    timeframe,
+                )
+
                 if not archive_path.is_file():
                     continue
 
                 checked_charts += 1
+
                 try:
                     local_data = self.load_local_history(archive_path)
+
                     if not local_data:
                         continue
 
@@ -989,14 +1052,18 @@ class ChartService:
                         archive_path,
                         local_data,
                     )
+
                     if backfilled or appended:
                         backfilled_candles += backfilled
                         updated_candles += appended
                         updated_charts += 1
+
                         print(
                             f"[UPDATE] {normalized_market} {timeframe}: "
-                            f"{backfilled:,} backfilled, {appended:,} new candles"
+                            f"{backfilled:,} backfilled, "
+                            f"{appended:,} new candles"
                         )
+
                 except Exception as error:
                     errors.append(
                         {
@@ -1005,27 +1072,30 @@ class ChartService:
                             "error": str(error),
                         }
                     )
+
                     print(
-                        f"[UPDATE] {normalized_market} {timeframe} failed: {error}"
+                        f"[UPDATE] {normalized_market} "
+                        f"{timeframe} failed: {error}"
                     )
 
-            progress = 5 + int((market_index / total_markets) * 90)
-            report(
-                "Updating chart data",
-                progress,
-                f"Processed market {market_index}/{len(market_folders)}: "
-                f"{normalized_market}",
-            )
+                finally:
+                    report_chart_progress(
+                        normalized_market,
+                        timeframe,
+                    )
 
         success = not errors
+
         message = (
             f"Chart update complete. {updated_candles:,} new candles and "
             f"{backfilled_candles:,} backfilled candles added."
         )
+
         if errors:
             message += f" {len(errors)} archive synchronization error(s)."
 
         report("Chart ready", 100, message)
+
         return {
             "success": success,
             "updated": updated_candles,
@@ -1035,6 +1105,7 @@ class ChartService:
             "errors": errors,
             "message": message,
         }
+
 
 
 # ============================================================================

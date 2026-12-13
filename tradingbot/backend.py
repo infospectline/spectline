@@ -3018,7 +3018,7 @@ async def _handle_action(
 
         runtime.set_startup_progress(
             "Updating chart data",
-            5,
+            0,
             "Synchronizing local chart archives with MT5...",
         )
 
@@ -3030,12 +3030,40 @@ async def _handle_action(
                 "WebSocket disconnected during chart update startup."
             )
 
+        
+        # Forward chart update progress through the existing WebSocket snapshots.
+        progress_loop = asyncio.get_running_loop()
+
+        def on_chart_update_progress(
+            progress_data: Dict[str, Any],
+        ) -> None:
+            if not isinstance(progress_data, dict):
+                return
+
+            runtime.set_startup_progress(
+                str(
+                    progress_data.get(
+                        "startup_stage",
+                        "Updating chart data",
+                    )
+                ),
+                int(progress_data.get("startup_progress", 0)),
+                str(progress_data.get("startup_message", "")),
+            )
+
+            asyncio.run_coroutine_threadsafe(
+                broadcast_snapshot(runtime),
+                progress_loop,
+            )
+
+
         try:
             await _cancel_runtime_task(runtime, "testing")
 
             async with CHART_IO_LOCK:
                 result = await asyncio.to_thread(
-                    CHART_SERVICE.update_all_chart_data
+                    CHART_SERVICE.update_all_chart_data,
+                    progress_callback=on_chart_update_progress,
                 )
 
                 if not isinstance(result, dict):
