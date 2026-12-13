@@ -764,128 +764,23 @@ html, body {
         color: #ffffff;
     } 
 
-    .training-button {
-        width: 100%;
-        height: 42px;
-        margin-top: 5px;
-        margin-bottom: 8px;
-        border: 0;
-        border-radius: 6px;
-        background: #8152f0;
-        color: #fff;
-        font-size: 12px;
-        font-weight: 700;
-        cursor: pointer;
-    }
-
-    .training-button:disabled {
-        opacity: 0.55;
-        cursor: default;
-    }
-
-    .testing-button {
-        width: 100%;
-        height: 42px;
-        margin-top: 5px;
-        margin-bottom: 14px;
-        border: 0;
-        border-radius: 6px;
-        background: #dd1530;
-        color: #fff;
-        font-size: 12px;
-        font-weight: 700;
-        cursor: pointer;
-    }
-
-    .testing-button:hover {
-        background: #ec3c54;
-    }
-
-    .testing-button:disabled {
-        opacity: 0.55;
-        cursor: default;
-    }
-
     /* ============================================================================
-    EXPORT BUTTON
+    UNIVERSAL BUTTONS
     ============================================================================ */
 
-    .export-button {
+    .universal_button {
         width: 100%;
         height: 42px;
         margin-top: 5px;
         margin-bottom: 14px;
 
-        border: 0;
-        border-radius: 6px;
-
-        font-size: 12px;
-        font-weight: 700;
-
-        cursor: pointer;
-    }
-
-    .export-button:disabled {
-        opacity: 0.55;
-        cursor: default;
-    }
-    
-    .learning-button {
-        width: 100%;
-        height: 42px;
-        margin-top: 5px;
-        margin-bottom: 14px;
-        border: 0;
-        border-radius: 8px;
-        background: #1e9442;
-        color: #ffffff;
-        font-size: 13px;
-        font-weight: 700;
-        cursor: pointer;
-        transition:
-            opacity 0.15s ease,
-            background 0.15s ease;
-    }
-
-    .learning-button:hover {
-        background: #49b168;
-    }
-
-    .update-data-button {
-        width: 100%;
-        height: 42px;
-        margin-top: 5px;
-        margin-bottom: 14px;
-        border: 0;
-        border-radius: 8px;
-        background: #18caf7;
-        color: #ffffff;
-        font-size: 13px;
-        font-weight: 700;
-        cursor: pointer;
-        transition:
-            opacity 0.15s ease,
-            background 0.15s ease;
-    }
-
-    .update-data-button:hover {
-        background: #51d0f0;
-    }
-
-    .update-data-button:disabled {
-        opacity: 0.55;
-        cursor: default;
-    }
-        
-    /* GLASS EFFECT: LEARNING, TRAINING, TESTING, UPDATE DATA */
-
-    .learning-button,
-    .training-button,
-    .testing-button,
-    .update-data-button,
-    .export-button {
         box-sizing: border-box;
         border: 1px solid transparent;
+        border-radius: 8px;
+
+        font-size: 13px;
+        font-weight: 700;
+        cursor: pointer;
 
         -webkit-backdrop-filter: blur(10px);
         backdrop-filter: blur(10px);
@@ -899,14 +794,19 @@ html, body {
             color 0.2s ease;
     }
 
+    .universal_button:disabled {
+        opacity: 0.55;
+        cursor: default;
+    }
+
     /* LEARNING: GREEN */
-    .learning-button {
+    .learning_button {
         background: rgba(30, 148, 66, 0.16);
         border-color: rgba(67, 212, 111, 0.95);
         color: #eaffef;
     }
 
-    .learning-button:not(:disabled):hover {
+    .learning_button:not(:disabled):hover {
         background: rgba(30, 148, 66, 0.42);
         border-color: #6bff9e;
         box-shadow:
@@ -915,13 +815,13 @@ html, body {
     }
 
     /* TRAINING: ORANGE */
-    .training-button {
+    .training_button {
         background: rgba(255, 145, 48, 0.16);
         border-color: rgba(255, 166, 82, 0.95);
         color: #fff0df;
     }
 
-    .training-button:not(:disabled):hover {
+    .training_button:not(:disabled):hover {
         background: rgba(255, 145, 48, 0.42);
         border-color: #ffc184;
         box-shadow:
@@ -930,13 +830,13 @@ html, body {
     }
 
     /* TESTING: RED */
-    .testing-button {
+    .testing_button {
         background: rgba(221, 21, 48, 0.16);
         border-color: rgba(255, 82, 104, 0.95);
         color: #ffe5e9;
     }
 
-    .testing-button:not(:disabled):hover {
+    .testing_button:not(:disabled):hover {
         background: rgba(221, 21, 48, 0.42);
         border-color: #ff8999;
         box-shadow:
@@ -944,34 +844,55 @@ html, body {
             0 0 16px rgba(221, 21, 48, 0.18);
     }
 
-    /* ============================================================================
-    EXPORT: IVORY
-    ============================================================================ */
-
-    .export-button {
+    /* EXPORT: IVORY */
+    .export_button {
         background: rgba(245, 239, 226, 0.46);
         border-color: rgba(255, 248, 235, 0.95);
         color: #FFFFFF;
     }
 
-    .export-button:not(:disabled):hover {
+    .export_button:not(:disabled):hover {
         background: rgba(245, 239, 226, 0.58);
         border-color: #fffdf7;
         color: #FFFFFF;
-
         box-shadow:
             inset 0 1px 0 rgba(255, 255, 255, 0.12),
             0 0 16px rgba(245, 239, 226, 0.18);
     }
 
-    .export-button:disabled {
-        opacity: 0.55;
-        cursor: default;
-    }
-
-    .export-button:focus-visible {
+    .export_button:focus-visible {
         outline: 2px solid #fff4dc;
         outline-offset: 3px;
+    }
+
+    /* UPDATE DATA: BLUE */
+    .update_data_button {
+        background: rgba(24, 202, 247, 0.16);
+        border-color: rgba(41, 197, 246, 0.95);
+        color: #e0f9ff;
+    }
+
+    .update_data_button:not(:disabled):hover {
+        background: rgba(24, 202, 247, 0.42);
+        border-color: #8cecff;
+        box-shadow:
+            inset 0 1px 0 rgba(255, 255, 255, 0.12),
+            0 0 16px rgba(24, 202, 247, 0.18);
+    }
+
+    /* PLUS BUTTON: PURPLE */
+    .plus_button {
+        background: rgba(98, 40, 233, 0.16);
+        border-color: rgba(165, 125, 255, 0.95);
+        color: #ffffff;
+    }
+
+    .plus_button:not(:disabled):hover {
+        background: rgba(98, 40, 233, 0.42);
+        border-color: #c4a9ff;
+        box-shadow:
+            inset 0 1px 0 rgba(255, 255, 255, 0.12),
+            0 0 16px rgba(98, 40, 233, 0.20);
     }
 
     #exportView {
@@ -991,8 +912,6 @@ html, body {
         isolation: isolate;
         overflow: hidden;
         min-width: 0;
-        margin-top: 5px;
-        margin-bottom: 16px;
     }
 
     #exportDownloadButton > span {
@@ -1013,21 +932,6 @@ html, body {
     #sidebar.collapsed #openExportViewButton,
     #sidebar.collapsed #exportView {
         display: none !important;
-    }
-
-    /* UPDATE DATA: BLUE */
-    .update-data-button {
-        background: rgba(24, 202, 247, 0.16);
-        border-color: rgba(41, 197, 246, 0.95);
-        color: #e0f9ff;
-    }
-
-    .update-data-button:not(:disabled):hover {
-        background: rgba(24, 202, 247, 0.42);
-        border-color: #8cecff;
-        box-shadow:
-            inset 0 1px 0 rgba(255, 255, 255, 0.12),
-            0 0 16px rgba(24, 202, 247, 0.18);
     }
 
     .learning-market-info {
@@ -1051,106 +955,9 @@ html, body {
         margin-bottom: 14px;
     }
 
-    .learning-add-button {
-        width: 100%;
-        height: 42px;
-        border: 0;
-        border-radius: 8px;
-        background: #6228e9;
-        color: #ffffff;
-        font-size: 16px;
-        font-weight: 700;
-        cursor: pointer;
-    }
-
-    .manual-analysis-button {
-        width: 100%;
-        height: 42px;
-        margin-bottom: 14px;
-
-        border: 0;
-        border-radius: 8px;
-
-        background: #1e9442;
-        color: #ffffff;
-
-        font-size: 13px;
-        font-weight: 700;
-
-        cursor: pointer;
-
-        transition:
-            opacity 0.15s ease,
-            background 0.15s ease;
-    }
-
-    .manual-analysis-button:hover {
-        background: #49b168;
-    }
-
-    .manual-analysis-button:disabled {
-        opacity: 0.55;
-        cursor: default;
-    }
-
     .manual-setup-view-only {
         pointer-events: none;
         cursor: default;
-    }
-
-    .learning-add-button:hover {
-        background: #8050f0;
-    }
-      
-    /* GLASS EFFECT: ANALYSIS AND ADD BUTTON */
-
-    /* common effect */
-    .manual-analysis-button,
-    .learning-add-button {
-        box-sizing: border-box;
-        border: 1px solid transparent;
-
-        -webkit-backdrop-filter: blur(10px);
-        backdrop-filter: blur(10px);
-
-        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
-
-        transition:
-            background 0.2s ease,
-            border-color 0.2s ease,
-            box-shadow 0.2s ease;
-    }
-
-    /* ANALYSIS: GREEN */
-    .manual-analysis-button {
-        background: rgba(30, 148, 66, 0.16);
-        border-color: rgba(67, 212, 111, 0.95);
-        color: #eaffef;
-    }
-
-    .manual-analysis-button:not(:disabled):hover {
-        background: rgba(30, 148, 66, 0.42);
-        border-color: #6bff9e;
-
-        box-shadow:
-            inset 0 1px 0 rgba(255, 255, 255, 0.12),
-            0 0 16px rgba(30, 148, 66, 0.18);
-    }
-
-    /* PLUS BUTTON: PURPLE */
-    .learning-add-button {
-        background: rgba(98, 40, 233, 0.16);
-        border-color: rgba(165, 125, 255, 0.95);
-        color: #ffffff;
-    }
-
-    .learning-add-button:hover {
-        background: rgba(98, 40, 233, 0.42);
-        border-color: #c4a9ff;
-
-        box-shadow:
-            inset 0 1px 0 rgba(255, 255, 255, 0.12),
-            0 0 16px rgba(98, 40, 233, 0.20);
     }
 
     .learning-trade-list {
@@ -1366,98 +1173,6 @@ html, body {
 
     .learning-detail-row > div {
         flex: 1;
-    }
-
-    .learning-save-button {
-        width: 100%;
-        height: 40px;
-        margin-top: 8px;
-
-        border: 0;
-        border-radius: 8px;
-
-        background: #6228e9;
-        color: #fff;
-
-        font-size: 12px;
-        font-weight: 700;
-        cursor: pointer;
-    }
-
-    .learning-save-button:hover {
-        background: #8050f0;
-    }
-   
-    /* GLASS EFFECT: SAVE + DELETE */
-
-    .learning-save-button,
-    .learning-delete-button {
-        box-sizing: border-box;
-        border: 1px solid transparent;
-
-        -webkit-backdrop-filter: blur(10px);
-        backdrop-filter: blur(10px);
-
-        box-shadow:
-            inset 0 1px 0 rgba(255, 255, 255, 0.08);
-
-        transition:
-            background 0.2s ease,
-            border-color 0.2s ease,
-            box-shadow 0.2s ease,
-            color 0.2s ease;
-    }
-
-    /* SAVE: GREEN */
-    .learning-save-button {
-        background: rgba(30, 148, 66, 0.16);
-        border-color: rgba(67, 212, 111, 0.95);
-        color: #eaffef;
-    }
-
-    .learning-save-button:not(:disabled):hover {
-        background: rgba(30, 148, 66, 0.42);
-        border-color: #6bff9e;
-
-        box-shadow:
-            inset 0 1px 0 rgba(255, 255, 255, 0.12),
-            0 0 16px rgba(30, 148, 66, 0.18);
-    }
-
-    .learning-delete-button {
-        width: 100%;
-        height: 40px;
-        margin-top: 8px;
-
-        border: 0;
-        border-radius: 8px;
-
-        background: #c91919;
-        color: #fff;
-
-        font-size: 12px;
-        font-weight: 700;
-        cursor: pointer;
-    }
-
-    .learning-delete-button:hover {
-        background: #c03838;
-    }
-
-    /* DELETE: RED */
-    .learning-delete-button {
-        background: rgba(221, 21, 48, 0.16);
-        border: 1px solid rgba(255, 82, 104, 0.95);
-        color: #ffe5e9;
-    }
-
-    .learning-delete-button:not(:disabled):hover {
-        background: rgba(221, 21, 48, 0.42);
-        border-color: #ff8999;
-
-        box-shadow:
-            inset 0 1px 0 rgba(255, 255, 255, 0.12),
-            0 0 16px rgba(221, 21, 48, 0.18);
     }
 
     #sidebar.collapsed .market-selector {
@@ -2332,44 +2047,6 @@ html, body {
         cursor: move;
     }
 
-    .logout-button {
-        width: 100%;
-        height: 42px;
-        margin-top: 5px;
-        margin-bottom: 14px;
-
-        box-sizing: border-box;
-        border: 1px solid rgba(255, 82, 104, 0.95);
-        border-radius: 8px;
-
-        background: rgba(221, 21, 48, 0.16);
-        color: #ffe5e9;
-
-        font-size: 13px;
-        font-weight: 700;
-        cursor: pointer;
-
-        -webkit-backdrop-filter: blur(10px);
-        backdrop-filter: blur(10px);
-
-        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
-
-        transition:
-            background 0.2s ease,
-            border-color 0.2s ease,
-            box-shadow 0.2s ease,
-            color 0.2s ease;
-    }
-
-    .logout-button:hover {
-        background: rgba(221, 21, 48, 0.42);
-        border-color: #ff8999;
-
-        box-shadow:
-            inset 0 1px 0 rgba(255, 255, 255, 0.12),
-            0 0 16px rgba(221, 21, 48, 0.18);
-    }
-
     #sidebar.collapsed .logout-button {
         display: none !important;
     }
@@ -2416,8 +2093,6 @@ html, body {
         isolation: isolate;
         overflow: hidden;
         min-width: 0;
-        margin-top: 5px;
-        margin-bottom: 16px;
     }
 
     #testingAnalysisButton > span {

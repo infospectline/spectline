@@ -310,9 +310,7 @@ async function loadWebMode() {
     }
 
     if (elements.logoutButton) {
-        elements.logoutButton.style.display = state.app.webMode
-            ? "block"
-            : "none";
+        elements.logoutButton.style.display = "block";
     }
 
     applyWebTimeframeRestrictions();
