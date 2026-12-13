@@ -129,3 +129,6 @@ Thumbs.db
 # Tradingbot log files
 /tradingbot/*.log
 /tradingbot/**/*.log
+
+# Exported AI models and configurations
+/tradingbot/engine/ARTIFACTS/
