@@ -13,7 +13,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -478,7 +478,7 @@ def _resolve_artifact_root(output_root: Optional[Path | str]) -> Path:
             raise ExportValidationError(
                 "WEB_MODE requires an explicit temporary output_root supplied by the backend."
             )
-        root = Path(settings_engine.ENGINE_ROOT) / DEFAULT_ARTIFACT_DIRECTORY
+        root = Path(settings_engine.ENGINE_ROOT).parent / DEFAULT_ARTIFACT_DIRECTORY
     else:
         root = Path(output_root).expanduser()
     try:
@@ -701,6 +701,30 @@ def _write_manual_file(path: Path) -> None:
         file_handle.flush()
         os.fsync(file_handle.fileno())
 
+def _report_export_progress(
+    progress_callback: Optional[Callable[[int, str], None]],
+    progress: int,
+    phase: str,
+) -> None:
+    """Forward export progress to the backend without generating UI notifications."""
+    if progress_callback is None:
+        return
+
+    if not callable(progress_callback):
+        raise ExportValidationError(
+            "progress_callback must be callable."
+        )
+
+    normalized_progress = max(
+        0,
+        min(99, int(progress)),
+    )
+
+    progress_callback(
+        normalized_progress,
+        str(phase),
+    )
+
 
 def _embed_onnx_metadata(
     onnx_path: Path,
@@ -769,6 +793,7 @@ def _validate_onnx_export(
     wrapper: nn.Module,
     validation_cases: Sequence[Tuple[str, Tensor]],
     expected_opset: int,
+    progress_callback: Optional[Callable[[int, str], None]] = None,
 ) -> Dict[str, Any]:
     try:
         if not validation_cases:
@@ -830,7 +855,7 @@ def _validate_onnx_export(
             name: 0.0 for name in expected_output_names
         }
 
-        for case_name, case_input in validation_cases:
+        for case_index, (case_name, case_input) in enumerate(validation_cases):
 
             if not isinstance(case_input, Tensor):
                 raise ExportIntegrityError(
@@ -933,6 +958,18 @@ def _validate_onnx_export(
                     f"The ONNX output shapes changed for validation case {case_name!r}."
                 )
 
+            validation_progress = 55 + int(
+                round(
+                    ((case_index + 1) / len(validation_cases)) * 30
+                )
+            )
+
+            _report_export_progress(
+                progress_callback,
+                validation_progress,
+                f"ONNX validation {case_index + 1}/{len(validation_cases)}",
+            )
+
         return {
             "valid": True,
             "onnx_ir_version": int(onnx_model.ir_version),
@@ -974,6 +1011,7 @@ def export_model(
     output_root: Optional[Path | str] = None,
     configuration: Optional[Mapping[str, Any]] = None,
     opset_version: int = DEFAULT_ONNX_OPSET,
+    progress_callback: Optional[Callable[[int, str], None]] = None,
 ) -> Dict[str, Any]:
     """Export one selected .pth model with ONNX, JSON settings, and a manual.
 
@@ -991,15 +1029,33 @@ def export_model(
         raise ExportValidationError("opset_version must be an integer of at least 13.")
     selected_opset = int(opset_version)
 
+    if progress_callback is not None and not callable(progress_callback):
+        raise ExportValidationError(
+            "progress_callback must be callable."
+        )
+
+    _report_export_progress(
+        progress_callback,
+        0,
+        "Starting export",
+    )
+
     onnx_module, onnxruntime_module = _require_onnx_dependencies()
 
     try:
+        _report_export_progress(
+            progress_callback,
+            5,
+            "Loading model",
+        )
+
         model, scaler, checkpoint = memory_engine.load_model(
             normalized_market,
             identity=identity,
             model_filename=normalized_filename,
             require_approved=False,
         )
+        
     except Exception as error:
         raise ExportError(f"The selected model could not be loaded: {error}") from error
 
@@ -1008,6 +1064,12 @@ def export_model(
     if model is None or scaler is None:
         raise ExportIntegrityError("The selected checkpoint does not contain both a model and a fitted scaler.")
 
+    _report_export_progress(
+        progress_callback,
+        10,
+        "Model loaded",
+    )
+
     input_size, feature_names, feature_schema_hash = _validate_model_contract(
         model,
         scaler,
@@ -1015,6 +1077,12 @@ def export_model(
     )
     model.eval()
     wrapper = _OnnxInferenceModule(model, scaler).eval()
+
+    _report_export_progress(
+        progress_callback,
+        15,
+        "Model contract validated",
+    )
 
     export_root = _resolve_artifact_root(output_root)
     artifact_directory = export_root / _artifact_name(normalized_filename)
@@ -1054,6 +1122,11 @@ def export_model(
         ) as temporary_file:
             temporary_onnx_path = Path(temporary_file.name)
 
+        _report_export_progress(
+            progress_callback,
+            20,
+            "ONNX graph export started",
+        )
         onnx_program = torch.onnx.export(
             wrapper,
             (sample_input,),
@@ -1072,6 +1145,12 @@ def export_model(
             raise ExportIntegrityError("The installed PyTorch ONNX exporter did not return a saveable ONNX program.")
         save_onnx(str(temporary_onnx_path), external_data=False)
 
+        _report_export_progress(
+            progress_callback,
+            45,
+            "ONNX graph exported",
+        )
+
         if not temporary_onnx_path.is_file() or temporary_onnx_path.stat().st_size <= 0:
             raise ExportIntegrityError("The ONNX exporter did not create a valid model file.")
 
@@ -1081,6 +1160,18 @@ def export_model(
             model_metadata,
         )
 
+        _report_export_progress(
+            progress_callback,
+            50,
+            "ONNX metadata embedded",
+        )
+
+        _report_export_progress(
+            progress_callback,
+            55,
+            "ONNX validation started",
+        )
+
         validation = _validate_onnx_export(
             temporary_onnx_path,
             onnx_module,
@@ -1088,6 +1179,13 @@ def export_model(
             wrapper,
             validation_cases,
             selected_opset,
+            progress_callback=progress_callback,
+        )
+
+        _report_export_progress(
+            progress_callback,
+            88,
+            "ONNX validation completed",
         )
 
         with tempfile.NamedTemporaryFile(
@@ -1101,6 +1199,12 @@ def export_model(
             temporary_configuration_path = Path(temporary_file.name)
         _write_json_file(temporary_configuration_path, export_configuration)
 
+        _report_export_progress(
+            progress_callback,
+            91,
+            "Configuration created",
+        )
+
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
@@ -1112,12 +1216,24 @@ def export_model(
             temporary_manual_path = Path(temporary_file.name)
         _write_manual_file(temporary_manual_path)
 
+        _report_export_progress(
+            progress_callback,
+            95,
+            "Manual created",
+        )
+
         os.replace(temporary_onnx_path, final_onnx_path)
         temporary_onnx_path = None
         os.replace(temporary_configuration_path, final_configuration_path)
         temporary_configuration_path = None
         os.replace(temporary_manual_path, final_manual_path)
         temporary_manual_path = None
+
+        _report_export_progress(
+            progress_callback,
+            99,
+            "Export artifacts finalized",
+        )
 
     except ExportError:
         raise

@@ -1010,46 +1010,9 @@ html, body {
             0 0 14px rgba(245, 239, 226, 0.3);
     }
 
-    #exportDownloadButton[aria-busy="true"]::after {
-        content: "";
-        position: absolute;
-        z-index: 0;
-        top: 0;
-        bottom: 0;
-        left: -38%;
-        width: 38%;
-        pointer-events: none;
-
-        background: linear-gradient(
-            90deg,
-            transparent,
-            rgba(255, 255, 255, 0.65),
-            transparent
-        );
-
-        animation: export-progress-sweep 1.35s ease-in-out infinite;
-    }
-
-    @keyframes export-progress-sweep {
-        from {
-            transform: translateX(0);
-        }
-
-        to {
-            transform: translateX(365%);
-        }
-    }
-
     #sidebar.collapsed #openExportViewButton,
     #sidebar.collapsed #exportView {
         display: none !important;
-    }
-
-    @media (prefers-reduced-motion: reduce) {
-        #exportDownloadButton[aria-busy="true"]::after {
-            animation: none;
-            display: none;
-        }
     }
 
     /* UPDATE DATA: BLUE */

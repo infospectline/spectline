@@ -941,6 +941,10 @@ function syncSelectorsFromBackend(data) {
 // ============================================================================
 
 function updateLoading(data) {
+    if (data?.type === "export_progress") {
+        return;
+    }
+
     const screen = elements["loading-screen"];
 
     if (!screen) {

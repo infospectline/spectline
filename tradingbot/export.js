@@ -40,6 +40,7 @@ let controller = null;
 let initialized = false;
 let viewOpen = false;
 let exportPending = false;
+let exportProgress = 0;
 let pendingModelFilename = null;
 let selectedModelFilename = null;
 let selectedModelMarket = null;
@@ -52,6 +53,19 @@ let options = {};
 
 function normalizeMarket(value) {
     return String(value ?? "").trim().toUpperCase();
+}
+
+function clampProgress(value, maximum = 100) {
+    const numeric = Number(value);
+
+    if (!Number.isFinite(numeric)) {
+        return 0;
+    }
+
+    return Math.max(
+        0,
+        Math.min(maximum, Math.round(numeric))
+    );
 }
 
 function getCurrentMarket() {
@@ -243,6 +257,7 @@ function updateDownloadButton() {
 
     const selectedFilename = elements.exportModelSelect?.value || "";
     const models = getAvailableModels();
+
     const selectedModelIsAvailable = Boolean(
         isSafeModelFilename(selectedFilename) &&
         models.includes(selectedFilename)
@@ -260,10 +275,14 @@ function updateDownloadButton() {
     button.disabled = !canExport;
     button.setAttribute("aria-busy", String(exportPending));
 
+    const label = exportPending
+        ? `${DEFAULT_LABELS.download} ${exportProgress}%`
+        : DEFAULT_LABELS.download;
+
     if (elements.exportDownloadButtonLabel) {
-        elements.exportDownloadButtonLabel.textContent = DEFAULT_LABELS.download;
+        elements.exportDownloadButtonLabel.textContent = label;
     } else {
-        button.textContent = DEFAULT_LABELS.download;
+        button.textContent = label;
     }
 
     button.removeAttribute("title");
@@ -491,6 +510,7 @@ function startModelExport() {
     }
 
     exportPending = true;
+    exportProgress = 0;
     pendingModelFilename = filename;
     selectedModelFilename = filename;
     selectedModelMarket = currentMarket;
@@ -501,14 +521,15 @@ function startModelExport() {
 }
 
 
+
 function handleExportResult(data) {
     if (!data || data.type !== "export_result") {
         return false;
     }
 
-    exportPending = false;
-
     const requestedFilename = pendingModelFilename;
+
+    exportPending = false;
     pendingModelFilename = null;
 
     if (
@@ -516,45 +537,44 @@ function handleExportResult(data) {
         !data.export ||
         typeof data.export !== "object"
     ) {
+        exportProgress = 0;
         renderModelList();
         return true;
     }
 
     const result = data.export;
 
-    const onnxFilename = result.onnx_filename;
-    const configurationFilename = result.configuration_filename;
-    const manualFilename = result.manual_filename;
-
     if (
         requestedFilename &&
         result.model_filename &&
         result.model_filename !== requestedFilename
     ) {
+        exportProgress = 0;
         renderModelList();
         return true;
     }
 
     const downloads = result.downloads;
+    const downloadItems = [];
 
     if (downloads && typeof downloads === "object") {
-        const downloadItems = [
+        downloadItems.push(
             {
                 url: downloads.onnx,
-                filename: onnxFilename,
+                filename: result.onnx_filename,
                 extension: ".onnx"
             },
             {
                 url: downloads.configuration,
-                filename: configurationFilename,
+                filename: result.configuration_filename,
                 extension: ".json"
             },
             {
                 url: downloads.manual,
-                filename: manualFilename,
+                filename: result.manual_filename,
                 extension: ".txt"
             }
-        ];
+        );
 
         const allDownloadsValid = downloadItems.every(item => (
             resolveDownloadUrl(item.url) !== null &&
@@ -564,15 +584,23 @@ function handleExportResult(data) {
             )
         ));
 
-        if (allDownloadsValid) {
-            for (const item of downloadItems) {
-                triggerDownload(
-                    item.url,
-                    item.filename,
-                    item.extension
-                );
-            }
+        if (!allDownloadsValid) {
+            exportProgress = 0;
+            renderModelList();
+            return true;
         }
+    }
+
+    exportProgress = 100;
+
+    updateDownloadButton();
+
+    for (const item of downloadItems) {
+        triggerDownload(
+            item.url,
+            item.filename,
+            item.extension
+        );
     }
 
     if (typeof options.onExportComplete === "function") {
@@ -584,6 +612,7 @@ function handleExportResult(data) {
     }
 
     renderModelList();
+
     return true;
 }
 
@@ -677,10 +706,43 @@ export function handleExportMessage(data) {
         return false;
     }
 
+    if (data.type === "export_progress") {
+        if (!exportPending) {
+            return false;
+        }
+
+        const progressFilename = data.model_filename;
+
+        if (
+            progressFilename &&
+            pendingModelFilename &&
+            progressFilename !== pendingModelFilename
+        ) {
+            return false;
+        }
+
+        const incomingProgress = clampProgress(
+            data.export_progress,
+            99
+        );
+
+        exportProgress = Math.max(
+            exportProgress,
+            incomingProgress
+        );
+
+        updateDownloadButton();
+
+        return true;
+    }
+
     const hasModelList = (
         Array.isArray(data.testing_models) ||
         Array.isArray(data.available_models) ||
-        Object.prototype.hasOwnProperty.call(data, "selected_model_filename")
+        Object.prototype.hasOwnProperty.call(
+            data,
+            "selected_model_filename"
+        )
     );
 
     if (hasModelList) {
@@ -764,6 +826,7 @@ export function destroyExport() {
     initialized = false;
     viewOpen = false;
     exportPending = false;
+    exportProgress = 0;
     pendingModelFilename = null;
     selectedModelFilename = null;
     selectedModelMarket = null;
@@ -785,6 +848,7 @@ export function getExportState() {
     return {
         viewOpen,
         exportPending,
+        exportProgress,
         pendingModelFilename,
         selectedModelFilename,
         selectedModelMarket

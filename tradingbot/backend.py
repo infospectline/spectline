@@ -1062,6 +1062,85 @@ def _register_export_download(path: Path) -> str:
 
     return token
 
+
+# ============================================================================
+# EXPORT PROGRESS COMMUNICATION
+# ============================================================================
+
+def _build_export_progress_callback(
+    websocket: WebSocket,
+    runtime: RuntimeContext,
+    model_filename: str,
+):
+    """Forward export progress from the worker thread to the WebSocket."""
+    loop = asyncio.get_running_loop()
+
+    last_progress = -1
+    last_phase = None
+
+    async def send_progress(
+        progress: int,
+        phase: str,
+    ) -> None:
+        payload = {
+            "type": "export_progress",
+            "model_filename": model_filename,
+            "market": runtime.market,
+            "export_progress": progress,
+            "phase": phase,
+        }
+
+        await websocket.send_text(_json_dumps(payload))
+
+    def report_progress(
+        progress: Any,
+        phase: Any = "",
+    ) -> None:
+        nonlocal last_progress, last_phase
+
+        try:
+            numeric_progress = int(round(float(progress)))
+        except (TypeError, ValueError, OverflowError):
+            LOGGER.warning(
+                "Invalid export progress received for %s.",
+                model_filename,
+            )
+            return
+
+        numeric_progress = max(
+            last_progress,
+            max(0, min(99, numeric_progress)),
+        )
+
+        phase_name = str(phase or "").strip()
+
+        if (
+            numeric_progress == last_progress
+            and phase_name == last_phase
+        ):
+            return
+
+        last_progress = numeric_progress
+        last_phase = phase_name
+
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                send_progress(numeric_progress, phase_name),
+                loop,
+            )
+
+            future.result(timeout=10)
+
+        except Exception as error:
+            LOGGER.debug(
+                "Could not send export progress for %s: %s",
+                model_filename,
+                error,
+            )
+
+    return report_progress
+
+
 def _build_ai_result_summary(
     runtime: RuntimeContext,
     *,
@@ -3157,13 +3236,22 @@ async def _handle_action(
                             "The temporary export directory already exists."
                         )
 
+            
+                progress_callback = _build_export_progress_callback(
+                    websocket,
+                    runtime,
+                    selected_filename,
+                )
+
                 export_result = await asyncio.to_thread(
                     ai.export_model,
                     runtime.market,
                     selected_filename,
                     identity=runtime.identity,
                     output_root=output_root,
+                    progress_callback=progress_callback,
                 )
+
 
             if not isinstance(export_result, dict) or not export_result.get("success"):
                 raise RuntimeError(
