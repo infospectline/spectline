@@ -1102,7 +1102,7 @@ function syncUpdateDataButton(data) {
             ? Math.max(0, Math.min(100, Math.floor(rawProgress)))
             : 0;
 
-        button.textContent = `${progress}%`;
+        button.textContent = `UPDATE DATA ${progress}%`;
 
         return;
 
@@ -1530,7 +1530,7 @@ function handleUpdateData() {
 
     if (elements.updateDataButton) {
         elements.updateDataButton.disabled = true;
-        elements.updateDataButton.textContent = "0%";
+        elements.updateDataButton.textContent = "UPDATE DATA 0%";
     }
 
     // Send the update request together with its unique ID.

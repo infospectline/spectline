@@ -14,9 +14,32 @@ from __future__ import annotations
 # ============================================================================
 
 import importlib
+import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
+# ============================================================================
+# PROJECT PATH CONFIGURATION
+# ============================================================================
+
+APP_DIR = Path(__file__).resolve().parent
+
+PROJECT_ROOT = (
+    APP_DIR.parent
+    if APP_DIR.name.casefold() == "backend"
+    else APP_DIR
+)
+
+# Both directories are needed:
+# - APP_DIR contains client.py and the backend modules.
+# - PROJECT_ROOT contains the engine directory.
+
+for _search_dir in (APP_DIR, PROJECT_ROOT):
+    _search_dir_string = str(_search_dir)
+
+    if _search_dir_string not in sys.path:
+        sys.path.insert(0, _search_dir_string)
+        
 try:
     from client import (
         ClientIdentity,
@@ -37,7 +60,7 @@ except ImportError:
 # PUBLIC MODULE INFORMATION
 # ============================================================================
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = PROJECT_ROOT
 
 
 class AIEngineError(RuntimeError):
@@ -442,12 +465,15 @@ _ENGINE_EXPORTS: Dict[str, str] = {
 
 def _qualified_engine_name(module_name: str) -> str:
     normalized = str(module_name).strip().replace("/", ".")
+
     if normalized.endswith(".py"):
         normalized = normalized[:-3]
+
     if normalized not in _ENGINE_MODULES:
-        raise ValueError(f"Unknown Spectline engine module: {module_name!r}.")
-    if __package__:
-        return f"{__package__}.engine.{normalized}"
+        raise ValueError(
+            f"Unknown Spectline engine module: {module_name!r}."
+        )
+
     return f"engine.{normalized}"
 
 

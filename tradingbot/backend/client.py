@@ -20,7 +20,19 @@ from typing import Any, Dict, Optional, Tuple
 # CONFIGURATION
 # ============================================================================
 
-BASE_DIR = Path(__file__).resolve().parent
+# ============================================================================
+# PROJECT ROOT
+# ============================================================================
+
+APP_DIR = Path(__file__).resolve().parent
+
+PROJECT_ROOT = (
+    APP_DIR.parent
+    if APP_DIR.name.casefold() == "backend"
+    else APP_DIR
+)
+
+BASE_DIR = PROJECT_ROOT
 
 WEB_MODE = os.getenv("WEB_MODE", "false").strip().lower() == "true"
 
