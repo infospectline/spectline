@@ -10,8 +10,10 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import tempfile
 import threading
+import time
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -292,6 +294,167 @@ def _load_model_engine() -> Any:
     raise TrainingDependencyError("engine.model.train_market is unavailable.") from last_error
 
 
+def _load_timeframe_engine() -> Any:
+    """Load the central timeframe manager without starting data preparation."""
+    candidates = []
+    if __package__:
+        candidates.append(f"{__package__}.timeframes")
+    candidates.append("engine.timeframes")
+    candidates = list(dict.fromkeys(candidates))
+    last_error: Optional[BaseException] = None
+
+    for module_name in candidates:
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError as error:
+            last_error = error
+            continue
+
+        if not callable(getattr(module, "load_timeframe_plan", None)):
+            continue
+        if not callable(getattr(module, "log_timeframe_plan", None)):
+            continue
+        if not isinstance(getattr(module, "TimeframeLimitError", None), type):
+            continue
+        if not isinstance(getattr(module, "TimeframeError", None), type):
+            continue
+        return module
+
+    raise TrainingDependencyError(
+        "engine.timeframes.load_timeframe_plan is unavailable or incompatible."
+    ) from last_error
+
+
+def _validate_timeframe_configuration(identity: Any) -> Any:
+    """Validate and log the TradingBot timeframe plan before training starts."""
+    try:
+        timeframe_engine = _load_timeframe_engine()
+    except Exception as error:
+        print(
+            f"[TRAIN][TIMEFRAMES][ERROR] {type(error).__name__}: {error}",
+            flush=True,
+        )
+        raise
+
+    try:
+        plan = timeframe_engine.load_timeframe_plan(identity=identity)
+    except timeframe_engine.TimeframeLimitError as error:
+        detected = tuple(getattr(error, "timeframes", ()))
+        detected_text = ", ".join(str(value) for value in detected) or "unknown"
+        maximum = getattr(error, "maximum", getattr(timeframe_engine, "MAX_TIMEFRAMES_PER_BOT", 3))
+        print(
+            f"[TRAIN][TIMEFRAMES] detected=[{detected_text}] | "
+            f"maximum={maximum} | status=REJECTED",
+            flush=True,
+        )
+        raise TrainingValidationError(str(error)) from error
+    except Exception as error:
+        print(
+            f"[TRAIN][TIMEFRAMES][ERROR] {type(error).__name__}: {error}",
+            flush=True,
+        )
+        if isinstance(error, TrainingValidationError):
+            raise
+        raise TrainingValidationError(
+            f"Timeframe configuration could not be validated: {error}"
+        ) from error
+
+    timeframe_engine.log_timeframe_plan(plan)
+    return plan
+
+
+def _capture_training_device_info(model_engine: Any) -> Dict[str, Any]:
+    """Capture the selected model device and free GPU memory before training."""
+    resolver = getattr(model_engine, "_resolve_training_device", None)
+    if not callable(resolver):
+        return {}
+
+    device = resolver()
+    device_type = str(getattr(device, "type", str(device).split(":", 1)[0])).lower()
+    info: Dict[str, Any] = {
+        "training_device": str(device),
+        "training_device_type": device_type,
+        "cuda_available": False,
+        "gpu_name": None,
+        "gpu_total_memory_bytes": None,
+        "gpu_available_memory_bytes": None,
+    }
+
+    metadata_reader = getattr(model_engine, "_training_device_metadata", None)
+    if callable(metadata_reader):
+        try:
+            metadata = metadata_reader(device)
+            if isinstance(metadata, Mapping):
+                info.update(dict(metadata))
+        except Exception:
+            pass
+
+    torch_module = getattr(model_engine, "torch", None)
+    cuda_module = getattr(torch_module, "cuda", None)
+    info["cuda_available"] = bool(
+        callable(getattr(cuda_module, "is_available", None))
+        and cuda_module.is_available()
+    )
+
+    if device_type == "cuda":
+        memory_reader = getattr(cuda_module, "mem_get_info", None)
+        if callable(memory_reader):
+            try:
+                available_bytes, total_bytes = memory_reader(device)
+                info["gpu_available_memory_bytes"] = int(available_bytes)
+                info["gpu_total_memory_bytes"] = int(total_bytes)
+            except Exception:
+                pass
+
+    return info
+
+
+def _build_training_device_report(
+    training_summary: Mapping[str, Any],
+    device_snapshot: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Combine the actual model device metadata with the pre-training VRAM snapshot."""
+    actual_device = str(
+        training_summary.get("training_device")
+        or device_snapshot.get("training_device")
+        or "unknown"
+    )
+    actual_type = str(
+        training_summary.get("training_device_type")
+        or device_snapshot.get("training_device_type")
+        or actual_device.split(":", 1)[0]
+    ).lower()
+    snapshot_matches = actual_device == str(device_snapshot.get("training_device") or "")
+
+    available_memory = (
+        device_snapshot.get("gpu_available_memory_bytes")
+        if snapshot_matches and actual_type == "cuda"
+        else None
+    )
+    total_memory = (
+        training_summary.get("training_gpu_total_memory_bytes")
+        or device_snapshot.get("gpu_total_memory_bytes")
+    )
+
+    return {
+        "training_device": actual_device,
+        "training_device_type": actual_type,
+        "training_gpu_name": (
+            training_summary.get("training_gpu_name")
+            or device_snapshot.get("gpu_name")
+        ),
+        "training_gpu_available_memory_before_training_bytes": (
+            int(available_memory) if available_memory is not None else None
+        ),
+        "training_gpu_total_memory_bytes": (
+            int(total_memory) if total_memory is not None else None
+        ),
+        "cuda_available_during_training": training_summary.get(
+            "cuda_available_during_training", device_snapshot.get("cuda_available")
+        ),
+    }
+
+
 def _load_memory_engine() -> Any:
     candidates = []
     if __package__:
@@ -404,6 +567,163 @@ def _append_run_event(
         os.close(descriptor)
     return path
 
+# ============================================================================
+# PROGRESS REPORTING AND PHASE TIMING
+# ============================================================================
+
+_PHASE_STAGE_PATTERN = re.compile(r"\bPHASE\s+([A-E])\b", re.IGNORECASE)
+_PHASE_KEYS = ("A", "B", "C", "D", "E")
+
+
+class _TrainingProgressReporter:
+    """Persist and forward monotonic progress while measuring phases A-E."""
+
+    def __init__(
+        self,
+        identity: Any,
+        market: str,
+        *,
+        run_id: str,
+        config: Mapping[str, Any],
+        downstream_callback: Optional[Callable[[int, str, str], None]] = None,
+    ) -> None:
+        self.identity = identity
+        self.market = market
+        self.run_id = run_id
+        self.config = dict(config)
+        self.downstream_callback = downstream_callback
+        self.last_progress = -1
+        self.last_stage = ""
+        self.last_message = ""
+        self.current_phase = "INITIALIZATION"
+        self.current_stage = "INITIALIZATION"
+        self._active_phase_started: Optional[float] = None
+        self._phase_timings: Dict[str, float] = {}
+        self._journal_warning_emitted = False
+        self._callback_warning_emitted = False
+        self._finished = False
+
+    @staticmethod
+    def _phase_for_update(progress: int, stage: str) -> str:
+        match = _PHASE_STAGE_PATTERN.search(stage)
+        if match:
+            return match.group(1).upper()
+        if progress <= 20:
+            return "A"
+        if progress <= 40:
+            return "B"
+        if progress <= 60:
+            return "C"
+        if progress <= 80:
+            return "D"
+        return "E"
+
+    def _close_active_phase(self, now: Optional[float] = None) -> None:
+        if self.current_phase not in _PHASE_KEYS or self._active_phase_started is None:
+            self._active_phase_started = None
+            return
+        ended_at = time.perf_counter() if now is None else float(now)
+        elapsed = max(0.0, ended_at - self._active_phase_started)
+        self._phase_timings[self.current_phase] = (
+            self._phase_timings.get(self.current_phase, 0.0) + elapsed
+        )
+        self._active_phase_started = None
+
+    def __call__(self, progress: int, stage: str, message: str) -> None:
+        try:
+            normalized_progress = max(0, min(100, int(progress)))
+        except (TypeError, ValueError, OverflowError):
+            normalized_progress = self.last_progress if self.last_progress >= 0 else 0
+        normalized_progress = max(normalized_progress, self.last_progress)
+        normalized_stage = str(stage or "Training")
+        normalized_message = str(message or "")
+
+        phase = self._phase_for_update(normalized_progress, normalized_stage)
+        now = time.perf_counter()
+        if phase != self.current_phase:
+            self._close_active_phase(now)
+            self.current_phase = phase
+            self._active_phase_started = now
+        elif self._active_phase_started is None and phase in _PHASE_KEYS:
+            self._active_phase_started = now
+
+        self.current_stage = normalized_stage
+        changed = (
+            normalized_progress != self.last_progress
+            or normalized_stage != self.last_stage
+        )
+        self.last_progress = normalized_progress
+        self.last_stage = normalized_stage
+        self.last_message = normalized_message
+
+        # Avoid duplicate journal writes and downstream updates for unchanged milestones.
+        if not changed:
+            return
+
+        try:
+            _append_run_event(
+                self.identity,
+                self.market,
+                run_id=self.run_id,
+                event_type="PROGRESS",
+                status="RUNNING",
+                timestamp=_utc_now(),
+                config=self.config,
+                details={
+                    "progress": normalized_progress,
+                    "stage": normalized_stage,
+                    "message": normalized_message,
+                },
+            )
+        except Exception as error:
+            if not self._journal_warning_emitted:
+                print(
+                    f"[TRAIN][WARNING] Could not persist progress event: {error}",
+                    flush=True,
+                )
+                self._journal_warning_emitted = True
+
+        if self.downstream_callback is not None:
+            try:
+                self.downstream_callback(
+                    normalized_progress,
+                    normalized_stage,
+                    normalized_message,
+                )
+            except Exception as error:
+                if not self._callback_warning_emitted:
+                    print(
+                        f"[TRAIN][WARNING] Application progress callback failed: {error}",
+                        flush=True,
+                    )
+                    self._callback_warning_emitted = True
+
+    def finish(self) -> Dict[str, float]:
+        """Close the active phase and return measured phase durations in seconds."""
+        if not self._finished:
+            self._close_active_phase()
+            self._finished = True
+        return {
+            phase: round(float(self._phase_timings[phase]), 3)
+            for phase in _PHASE_KEYS
+            if phase in self._phase_timings
+        }
+
+    def phase_timings_snapshot(self) -> Dict[str, float]:
+        """Return completed durations plus the elapsed time of the active phase."""
+        result = dict(self._phase_timings)
+        if self.current_phase in _PHASE_KEYS and self._active_phase_started is not None:
+            result[self.current_phase] = result.get(self.current_phase, 0.0) + max(
+                0.0,
+                time.perf_counter() - self._active_phase_started,
+            )
+        return {
+            phase: round(float(result[phase]), 3)
+            for phase in _PHASE_KEYS
+            if phase in result
+        }
+
+
 def _build_progress_callback(
     identity: Any,
     market: str,
@@ -411,56 +731,15 @@ def _build_progress_callback(
     run_id: str,
     config: Mapping[str, Any],
     downstream_callback: Optional[Callable[[int, str, str], None]] = None,
-) -> Callable[[int, str, str], None]:
-    """
-    Persist training progress inside RUNTIME and forward progress
-    to the original application callback.
-    """
-
-    def _callback(progress: int, stage: str, message: str) -> None:
-
-        try:
-            normalized_progress = max(0, min(99, int(progress)))
-        except (TypeError, ValueError, OverflowError):
-            normalized_progress = 0
-
-        normalized_stage = str(stage)
-        normalized_message = str(message)
-
-        try:
-            _append_run_event(
-                identity,
-                market,
-                run_id=run_id,
-                event_type="PROGRESS",
-                status="RUNNING",
-                timestamp=_utc_now(),
-                config=config,
-                details={
-                    "progress": normalized_progress,
-                    "stage": normalized_stage,
-                    "message": normalized_message,
-                },
-            )
-
-        except Exception as error:
-
-            # Logging failure must not interrupt neural network training.
-            print(
-                f"[TRAIN][WARNING] Could not persist progress event: {error}",
-                flush=True,
-            )
-
-        if downstream_callback is not None:
-
-            downstream_callback(
-                normalized_progress,
-                normalized_stage,
-                normalized_message,
-            )
-
-    return _callback
-
+) -> _TrainingProgressReporter:
+    """Build the run-scoped progress reporter for the complete 0-100 pipeline."""
+    return _TrainingProgressReporter(
+        identity,
+        market,
+        run_id=run_id,
+        config=config,
+        downstream_callback=downstream_callback,
+    )
 
 def read_training_events(
     *,
@@ -907,6 +1186,10 @@ def train_market(
         tradingbot_id=tradingbot_id,
     )
     identity_data = _identity_values(resolved_identity)
+
+    # Validate all Learning setup timeframes before creating or preparing a training run.
+    _validate_timeframe_configuration(resolved_identity)
+
     selected_config = config or TrainingConfig(
         epochs=epochs,
         batch_size=batch_size,
@@ -924,8 +1207,10 @@ def train_market(
         raise TrainingInProgressError("A training run is already active for this TradingBot.")
 
     started_at = _utc_now()
+    run_started_clock = time.perf_counter()
     journal_path: Optional[Path] = None
     started_recorded = False
+    progress_reporter: Optional[_TrainingProgressReporter] = None
     try:
         existing_events = read_training_events(
             market=normalized_market,
@@ -948,7 +1233,8 @@ def train_market(
         started_recorded = True
 
         model_engine = _load_model_engine()
-        
+        device_snapshot = _capture_training_device_info(model_engine)
+
         model_train_kwargs: Dict[str, Any] = {
             "epochs": selected_config.epochs,
             "batch_size": selected_config.batch_size,
@@ -959,13 +1245,14 @@ def train_market(
             "wait_sample_weight": selected_config.wait_sample_weight,
         }
 
-        model_train_kwargs["progress_callback"] = _build_progress_callback(
+        progress_reporter = _build_progress_callback(
             resolved_identity,
             normalized_market,
             run_id=resolved_run_id,
             config=selected_config.to_dict(),
             downstream_callback=progress_callback,
         )
+        model_train_kwargs["progress_callback"] = progress_reporter
 
         result = model_engine.train_market(
             normalized_market,
@@ -1023,9 +1310,47 @@ def train_market(
             )
         if training_summary.get("selection_metric") == "TRAIN_COMBINED_LOSS_FALLBACK":
             warnings.append("Early stopping used training combined loss because validation data was unavailable.")
+        phase_timings = progress_reporter.finish() if progress_reporter is not None else {}
+        neural_training_seconds = phase_timings.get("D")
+        device_report = _build_training_device_report(training_summary, device_snapshot)
+
         training_summary_data = dict(training_summary)
+        training_summary_data.update(device_report)
+        training_summary_data["phase_timings_seconds"] = dict(phase_timings)
+        training_summary_data["neural_training_seconds"] = (
+            round(float(neural_training_seconds), 3)
+            if neural_training_seconds is not None
+            else None
+        )
         training_summary_data["training_warnings"] = list(dict.fromkeys(str(item) for item in warnings))
         result_data["training"] = training_summary_data
+
+        if device_report["training_device_type"] == "cuda":
+            available_vram = device_report["training_gpu_available_memory_before_training_bytes"]
+            total_vram = device_report["training_gpu_total_memory_bytes"]
+            available_vram_text = (
+                f"{available_vram / (1024.0 ** 3):.2f}GB"
+                if available_vram is not None
+                else "unavailable"
+            )
+            total_vram_text = (
+                f"{total_vram / (1024.0 ** 3):.2f}GB"
+                if total_vram is not None
+                else "unavailable"
+            )
+            print(
+                f"[TRAIN][DEVICE] selected={device_report['training_device']} | "
+                f"gpu={device_report['training_gpu_name'] or 'unknown'} | "
+                f"vram_available_before={available_vram_text} | vram_total={total_vram_text}",
+                flush=True,
+            )
+        else:
+            print(
+                f"[TRAIN][DEVICE] selected={device_report['training_device']} | "
+                "gpu=not used | vram_available=n/a",
+                flush=True,
+            )
+
         result_data["orchestration"] = {
             "module_schema_version": MODULE_SCHEMA_VERSION,
             "run_id": resolved_run_id,
@@ -1037,6 +1362,13 @@ def train_market(
             "model_format_version": MODEL_FORMAT_VERSION,
             "action_classes": list(ACTION_CLASSES),
             "price_target_fields": list(PRICE_TARGET_FIELDS),
+            "training_device": device_report["training_device"],
+            "training_gpu_name": device_report["training_gpu_name"],
+            "training_gpu_available_memory_before_training_bytes": device_report[
+                "training_gpu_available_memory_before_training_bytes"
+            ],
+            "training_gpu_total_memory_bytes": device_report["training_gpu_total_memory_bytes"],
+            "neural_training_seconds": training_summary_data["neural_training_seconds"],
             "approval_status": "NOT_APPROVED",
             "evaluation_required": True,
             "calibration_required": True,
@@ -1056,6 +1388,13 @@ def train_market(
             "price_target_fields": list(PRICE_TARGET_FIELDS),
             "best_epoch": training_summary_data.get("best_epoch"),
             "validation_metrics": training_summary_data.get("validation_metrics"),
+            "training_device": device_report["training_device"],
+            "training_gpu_name": device_report["training_gpu_name"],
+            "training_gpu_available_memory_before_training_bytes": device_report[
+                "training_gpu_available_memory_before_training_bytes"
+            ],
+            "training_gpu_total_memory_bytes": device_report["training_gpu_total_memory_bytes"],
+            "neural_training_seconds": training_summary_data["neural_training_seconds"],
         }
         _append_run_event(
             resolved_identity,
@@ -1101,14 +1440,61 @@ def train_market(
                 "The training result was produced, but its RUNTIME training-run record could not be saved: "
                 + str(error)
             )
+
+        total_elapsed = max(0.0, time.perf_counter() - run_started_clock)
+        phase_text = " | ".join(
+            f"{phase}={phase_timings[phase]:.2f}s"
+            for phase in ("A", "B", "C", "D", "E")
+            if phase in phase_timings
+        ) or "phase timings unavailable"
+        neural_time_text = (
+            f"{float(neural_training_seconds):.2f}s"
+            if neural_training_seconds is not None
+            else "unavailable"
+        )
+        print(
+            f"[TRAIN][TIMING] neural_training={neural_time_text} | "
+            f"{phase_text} | total={total_elapsed:.2f}s",
+            flush=True,
+        )
         return result_data
 
     except Exception as error:
+        if progress_reporter is not None:
+            partial_timings = progress_reporter.phase_timings_snapshot()
+            failure_phase = progress_reporter.current_phase
+            failure_stage = progress_reporter.current_stage
+        else:
+            partial_timings = {}
+            failure_phase = "INITIALIZATION"
+            failure_stage = "TRAINING SETUP"
+        total_elapsed = max(0.0, time.perf_counter() - run_started_clock)
+        neural_training_elapsed = partial_timings.get("D")
+        neural_time_text = (
+            f"{float(neural_training_elapsed):.2f}s"
+            if neural_training_elapsed is not None
+            else "unavailable"
+        )
+        print(
+            f"[TRAIN][ERROR] phase={failure_phase} | stage={failure_stage} | "
+            f"{type(error).__name__}: {error} | "
+            f"neural_training={neural_time_text} | elapsed={total_elapsed:.2f}s",
+            flush=True,
+        )
         if started_recorded:
             failed_at = _utc_now()
             failure_details = {
                 "error_type": type(error).__name__,
                 "error_message": str(error)[:2000],
+                "phase": failure_phase,
+                "stage": failure_stage,
+                "elapsed_seconds": round(total_elapsed, 3),
+                "neural_training_seconds": (
+                    round(float(neural_training_elapsed), 3)
+                    if neural_training_elapsed is not None
+                    else None
+                ),
+                "phase_timings_seconds": partial_timings,
             }
             try:
                 _append_run_event(

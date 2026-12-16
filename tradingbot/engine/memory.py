@@ -16,11 +16,12 @@ import os
 import re
 import tempfile
 import threading
+import time
 import uuid
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -217,6 +218,158 @@ class FeatureScaler:
             "std": self.std.tolist(),
             "method": "standard_legacy",
         }
+
+
+class _PhaseAStorageProgress:
+    """Coordinate Phase A progress across source checks, data preparation and storage."""
+
+    def __init__(
+        self,
+        callback: Optional[Callable[[int, str, str], None]],
+    ) -> None:
+        if callback is not None and not callable(callback):
+            raise TypeError("progress_callback must be callable.")
+        self.callback = callback
+        self.last_progress = -1
+        self.current_stage = "A0/8 START"
+        self.started_at = time.perf_counter()
+
+    def update(self, progress: float, stage: str, message: str) -> None:
+        """Emit monotonic Phase A progress in the agreed 0-20 percent range."""
+        self.current_stage = str(stage)
+        value = max(0, min(20, int(round(float(progress)))))
+        if value <= self.last_progress:
+            return
+        self.last_progress = value
+        if self.callback is None:
+            return
+        try:
+            self.callback(value, f"Phase A | {self.current_stage}", str(message))
+        except Exception as error:
+            print(
+                f"[TRAIN][WARNING] Phase A progress callback failed: {error}",
+                flush=True,
+            )
+
+    def forward_preparation_progress(
+        self,
+        progress: Any,
+        stage: str,
+        message: str,
+    ) -> None:
+        """Map engine.data progress into the preparation portion of Phase A."""
+        try:
+            source_value = max(0.0, min(20.0, float(progress)))
+        except (TypeError, ValueError):
+            source_value = 0.0
+        # Reserve the final part of Phase A for source re-checking and persistence.
+        mapped_value = 3.0 + (source_value / 20.0) * 13.0
+        normalized_stage = str(stage or "A1-A8 DATA PREPARATION")
+        prefix = "Phase A | "
+        if normalized_stage.startswith(prefix):
+            normalized_stage = normalized_stage[len(prefix):]
+        self.update(mapped_value, normalized_stage, message)
+
+    @property
+    def elapsed_seconds(self) -> float:
+        return max(0.0, time.perf_counter() - self.started_at)
+
+
+def _training_bundle_is_valid(bundle: Mapping[str, Any]) -> bool:
+    """Return whether a prepared bundle passed its own structural validation."""
+    validation = bundle.get("validation")
+    if not isinstance(validation, Mapping) or validation.get("valid") is not True:
+        return False
+    return str(bundle.get("status", "")).strip().upper() != "INVALID"
+
+
+def _find_reusable_training_data_bundle(
+    resolved: ClientIdentity,
+    current_snapshot: Mapping[str, Any],
+) -> Optional[Tuple[Dict[str, Any], Path]]:
+    """Find the newest intact and validated bundle matching the source snapshot."""
+    bundle_directory = _bundle_directory(resolved)
+    if not bundle_directory.is_dir():
+        return None
+
+    try:
+        candidates = sorted(
+            bundle_directory.glob(f"*{DEFAULT_BUNDLE_SUFFIX}"),
+            key=lambda path: path.stat().st_mtime_ns,
+            reverse=True,
+        )
+    except OSError as error:
+        raise MemoryValidationError(
+            f"Could not inspect Training Data Bundle directory: {error}"
+        ) from error
+
+    # Only inspect the newest bundle. A stale or corrupt newest bundle triggers a rebuild.
+    if not candidates:
+        return None
+
+    candidate_path = candidates[0]
+    candidate_id = candidate_path.name[: -len(DEFAULT_BUNDLE_SUFFIX)]
+    try:
+        bundle, envelope, loaded_path = _load_training_data_bundle_record(
+            candidate_id,
+            identity=resolved,
+        )
+    except PermissionError:
+        raise
+    except (FileNotFoundError, MemoryIntegrityError, MemoryValidationError, OSError, ValueError):
+        return None
+
+    if not _training_bundle_is_valid(bundle):
+        return None
+    if envelope.get("source_fingerprint_schema_version") != SOURCE_FINGERPRINT_SCHEMA_VERSION:
+        return None
+
+    stored_manifest = envelope.get("source_manifest")
+    if not isinstance(stored_manifest, Mapping):
+        return None
+    stored_fingerprint = hashlib.sha256(
+        _canonical_json(dict(stored_manifest)).encode("utf-8")
+    ).hexdigest()
+    if stored_fingerprint != envelope.get("source_fingerprint"):
+        return None
+    if stored_fingerprint != current_snapshot.get("fingerprint"):
+        return None
+    if _canonical_json(dict(stored_manifest)) != _canonical_json(current_snapshot.get("manifest", {})):
+        return None
+
+    return bundle, loaded_path
+
+
+def _function_accepts_keyword(function: Callable[..., Any], keyword: str) -> bool:
+    """Check whether a callable accepts a keyword or arbitrary keyword arguments."""
+    try:
+        parameters = inspect.signature(function).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.name == keyword or parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+
+
+def _validate_prepared_training_bundle(bundle: Any) -> Dict[str, Any]:
+    """Reject incomplete or invalid payloads before they become reusable artifacts."""
+    if not isinstance(bundle, Mapping):
+        raise MemoryValidationError("Training data preparation returned an invalid bundle.")
+    normalized = dict(bundle)
+    validation = normalized.get("validation")
+    if not isinstance(validation, Mapping):
+        raise MemoryValidationError("Training Data Bundle is missing its validation report.")
+    if validation.get("valid") is not True or str(normalized.get("status", "")).upper() == "INVALID":
+        errors = validation.get("errors", [])
+        if isinstance(errors, Sequence) and not isinstance(errors, (str, bytes)):
+            detail = "; ".join(str(item) for item in errors[:3])
+        else:
+            detail = str(errors or "No validation details were provided.")
+        raise MemoryValidationError(
+            "Training Data Bundle validation failed" + (f": {detail}" if detail else ".")
+        )
+    return normalized
 
 
 # ============================================================================
@@ -982,8 +1135,10 @@ def load_reusable_training_data_bundle(
     strategy_id: Optional[str] = None,
     tradingbot_id: Optional[str] = None,
     identity: Optional[ClientIdentity] = None,
+    progress_callback: Optional[Callable[[int, str, str], None]] = None,
 ) -> Optional[Tuple[Dict[str, Any], Path]]:
-    """Return the newest intact bundle only when all tracked inputs are unchanged."""
+    """Return the newest intact, validated bundle when all tracked inputs match."""
+    progress = _PhaseAStorageProgress(progress_callback)
     resolved = _resolve_memory_identity(
         market,
         identity=identity,
@@ -991,55 +1146,23 @@ def load_reusable_training_data_bundle(
         strategy_id=strategy_id,
         tradingbot_id=tradingbot_id,
     )
+
+    progress.update(1, "A0/8 SOURCE CHECK", "Checking whether a reusable Training Data Bundle exists.")
     current_snapshot = _build_training_source_snapshot(resolved)
-    bundle_directory = _bundle_directory(resolved)
-    if not bundle_directory.is_dir():
-        return None
-
-    try:
-        candidates = sorted(
-            bundle_directory.glob(f"*{DEFAULT_BUNDLE_SUFFIX}"),
-            key=lambda path: path.stat().st_mtime_ns,
-            reverse=True,
+    result = _find_reusable_training_data_bundle(resolved, current_snapshot)
+    if result is not None:
+        bundle, loaded_path = result
+        progress.update(20, "A8/8 BUNDLE REUSE", "A validated Training Data Bundle was reused.")
+        print(
+            "[PHASE A] Reusing valid Training Data Bundle | "
+            f"file={loaded_path.name}",
+            flush=True,
         )
-    except OSError as error:
-        raise MemoryValidationError(
-            f"Could not inspect Training Data Bundle directory: {error}"
-        ) from error
+        return bundle, loaded_path
 
-    # Only inspect the newest bundle. If it is stale/corrupt, a fresh bundle is
-    # safer than loading older data or decompressing every historical bundle.
-    if not candidates:
-        return None
-
-    candidate_path = candidates[0]
-    candidate_id = candidate_path.name[: -len(DEFAULT_BUNDLE_SUFFIX)]
-    try:
-        bundle, envelope, loaded_path = _load_training_data_bundle_record(
-            candidate_id,
-            identity=resolved,
-        )
-    except PermissionError:
-        raise
-    except (FileNotFoundError, MemoryIntegrityError, MemoryValidationError, OSError, ValueError):
-        return None
-
-    if envelope.get("source_fingerprint_schema_version") != SOURCE_FINGERPRINT_SCHEMA_VERSION:
-        return None
-    stored_manifest = envelope.get("source_manifest")
-    if not isinstance(stored_manifest, Mapping):
-        return None
-    stored_fingerprint = hashlib.sha256(
-        _canonical_json(dict(stored_manifest)).encode("utf-8")
-    ).hexdigest()
-    if stored_fingerprint != envelope.get("source_fingerprint"):
-        return None
-    if stored_fingerprint != current_snapshot.get("fingerprint"):
-        return None
-    if _canonical_json(dict(stored_manifest)) != _canonical_json(current_snapshot["manifest"]):
-        return None
-
-    return bundle, loaded_path
+    # Keep a cache miss at the initial progress value. The next orchestration
+    # call may continue preparation with the same external progress consumer.
+    return None
 
 
 def list_training_data_bundles(*, identity: ClientIdentity) -> List[Dict[str, Any]]:
@@ -1087,7 +1210,10 @@ def prepare_and_store_training_data(
     tradingbot_id: Optional[str] = None,
     identity: Optional[ClientIdentity] = None,
     bundle_id: Optional[str] = None,
+    progress_callback: Optional[Callable[[int, str, str], None]] = None,
 ) -> Tuple[Dict[str, Any], Path]:
+    """Reuse or prepare, validate and persist the Phase A Training Data Bundle."""
+    progress = _PhaseAStorageProgress(progress_callback)
     resolved = _resolve_memory_identity(
         market,
         identity=identity,
@@ -1096,40 +1222,84 @@ def prepare_and_store_training_data(
         tradingbot_id=tradingbot_id,
     )
 
-    # Calls without an explicit ID may reuse the latest bundle if all inputs match.
-    # Supplying bundle_id keeps the existing explicit-save behavior and forces a rebuild.
-    if bundle_id is None:
-        reusable = load_reusable_training_data_bundle(
-            resolved.market,
+    try:
+        progress.update(1, "A0/8 SOURCE CHECK", "Checking for an unchanged reusable Training Data Bundle.")
+        source_snapshot_before = _build_training_source_snapshot(resolved)
+        progress.update(2, "A0/8 SOURCE CHECK", "Training source fingerprint is ready.")
+
+        # Calls without an explicit ID may reuse a valid bundle if all tracked inputs match.
+        # Supplying bundle_id preserves the existing force-rebuild behavior.
+        if bundle_id is None:
+            reusable = _find_reusable_training_data_bundle(resolved, source_snapshot_before)
+            if reusable is not None:
+                bundle, loaded_path = reusable
+                progress.update(20, "A8/8 BUNDLE REUSE", "A validated Training Data Bundle was reused.")
+                print(
+                    "[PHASE A] Reusing valid Training Data Bundle | "
+                    f"file={loaded_path.name}",
+                    flush=True,
+                )
+                return bundle, loaded_path
+
+        print(
+            "[BUNDLE] No valid reusable Training Data Bundle found; rebuilding.",
+            flush=True,
+        )
+        progress.update(3, "A1/8 LEARNING DATA", "Preparing Learning records and historical market data.")
+
+        module_name = f"{__package__}.data" if __package__ else "engine.data"
+        data_module = importlib.import_module(module_name)
+        prepare_function = getattr(data_module, "prepare_training_data", None)
+        if not callable(prepare_function):
+            raise RuntimeError("engine.data.prepare_training_data is not available.")
+
+        prepare_kwargs: Dict[str, Any] = {"identity": resolved}
+        if _function_accepts_keyword(prepare_function, "progress_callback"):
+            prepare_kwargs["progress_callback"] = progress.forward_preparation_progress
+
+        bundle = prepare_function(resolved.market, **prepare_kwargs)
+        progress.update(16, "A8/8 BUNDLE VALIDATION", "Data preparation completed; checking source consistency.")
+
+        # Refuse to mark a bundle reusable if an input changed while it was built.
+        progress.update(17, "A8/8 BUNDLE VALIDATION", "Rechecking source files before persistence.")
+        source_snapshot_after = _build_training_source_snapshot(resolved)
+        if source_snapshot_before.get("fingerprint") != source_snapshot_after.get("fingerprint"):
+            raise MemoryValidationError(
+                "Training source data changed while the bundle was being prepared. "
+                "Run preparation again to create a consistent bundle."
+            )
+
+        progress.update(18, "A8/8 BUNDLE VALIDATION", "Validating the completed Training Data Bundle.")
+        validated_bundle = _validate_prepared_training_bundle(bundle)
+
+        progress.update(19, "A8/8 BUNDLE STORAGE", "Saving the validated Training Data Bundle.")
+        stored_path = save_training_data_bundle(
+            validated_bundle,
             identity=resolved,
-        )
-        if reusable is not None:
-            return reusable
-
-    source_snapshot_before = _build_training_source_snapshot(resolved)
-    module_name = f"{__package__}.data" if __package__ else "engine.data"
-    data_module = importlib.import_module(module_name)
-    prepare_function = getattr(data_module, "prepare_training_data", None)
-    if not callable(prepare_function):
-        raise RuntimeError("engine.data.prepare_training_data is not available.")
-
-    bundle = prepare_function(resolved.market, identity=resolved)
-
-    # Refuse to mark a bundle reusable if an input changed while it was built.
-    source_snapshot_after = _build_training_source_snapshot(resolved)
-    if source_snapshot_before.get("fingerprint") != source_snapshot_after.get("fingerprint"):
-        raise MemoryValidationError(
-            "Training source data changed while the bundle was being prepared. "
-            "Run preparation again to create a consistent bundle."
+            bundle_id=bundle_id,
+            source_snapshot=source_snapshot_after,
         )
 
-    stored_path = save_training_data_bundle(
-        bundle,
-        identity=resolved,
-        bundle_id=bundle_id,
-        source_snapshot=source_snapshot_after,
-    )
-    return bundle, stored_path
+        progress.update(20, "A8/8 BUNDLE STORAGE", "Training Data Bundle saved successfully.")
+        try:
+            size_bytes = stored_path.stat().st_size
+        except OSError:
+            size_bytes = 0
+        print(
+            "[BUNDLE] Saved validated Training Data Bundle | "
+            f"file={stored_path.name} | size={size_bytes} bytes | "
+            f"elapsed={progress.elapsed_seconds:.2f}s",
+            flush=True,
+        )
+        return validated_bundle, stored_path
+
+    except Exception as error:
+        print(
+            f"[PHASE A][ERROR] {progress.current_stage} | "
+            f"{type(error).__name__}: {error}",
+            flush=True,
+        )
+        raise
 
 
 # ============================================================================

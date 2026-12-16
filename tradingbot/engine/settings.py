@@ -620,6 +620,9 @@ DEFAULT_EARLY_STOPPING_PATIENCE: Final[int] = 12
 DEFAULT_MIN_DELTA: Final[float] = 1e-4
 DEFAULT_MAX_GRADIENT_NORM: Final[float] = 1.0
 
+# Neural network training device: auto, cpu, cuda or cuda:N.
+TRAIN_DEVICE: Final[str] = "auto"
+
 # Heuristic WAIT labels are not treated as ground truth by default.
 DEFAULT_ALLOW_HEURISTIC_WAIT_TRAINING: Final[bool] = False
 DEFAULT_WAIT_SAMPLE_WEIGHT: Final[float] = 0.25
@@ -656,6 +659,17 @@ SCALER_FIT_SCOPE: Final[str] = "TRAIN_SPLIT_ONLY"
 
 def validate_autonomous_configuration() -> None:
     """Validate the model, feature, dataset and training contracts."""
+    train_device = str(TRAIN_DEVICE).strip().lower()
+    if train_device not in {"auto", "cpu", "cuda"}:
+        is_indexed_cuda = (
+            train_device.startswith("cuda:")
+            and train_device[5:].isdigit()
+        )
+        if not is_indexed_cuda:
+            raise RuntimeError(
+                "TRAIN_DEVICE must be 'auto', 'cpu', 'cuda' or a CUDA device such as 'cuda:0'."
+            )
+
     if MODEL_FORMAT_VERSION <= 0 or AUTONOMOUS_DATASET_SCHEMA_VERSION <= 0:
         raise RuntimeError("Autonomous schema versions must be positive.")
     if MODEL_TARGET_SCHEMA != "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1":

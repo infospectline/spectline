@@ -6,12 +6,14 @@ from __future__ import annotations
 # IMPORTS
 # ============================================================================
 
+from bisect import bisect_left, bisect_right
 import hashlib
 import json
 import math
+import time
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -96,6 +98,69 @@ class DatasetValidationError(DatasetError, ValueError):
 
 class DatasetDependencyError(DatasetError, ImportError):
     """Raised when a required engine dependency is unavailable."""
+
+
+class _PhaseBProgress:
+    """Report monotonic overall progress for Phase B (20-40 percent)."""
+
+    def __init__(
+        self,
+        callback: Optional[Callable[[int, str, str], None]],
+    ) -> None:
+        self.callback = callback
+        self.started_at = time.perf_counter()
+        self.last_progress = 19
+        self.current_stage = "B0/8 START"
+        self._callback_warning_emitted = False
+
+    def update(self, progress: float, stage: str, message: str) -> None:
+        """Emit an integer progress value within the Phase B range."""
+        self.current_stage = str(stage)
+        normalized = max(20, min(40, int(round(float(progress)))))
+        if normalized <= self.last_progress:
+            return
+
+        self.last_progress = normalized
+        if self.callback is None:
+            return
+
+        try:
+            self.callback(
+                normalized,
+                f"Phase B | {self.current_stage}",
+                str(message),
+            )
+        except Exception as error:
+            if not self._callback_warning_emitted:
+                print(
+                    f"[TRAIN][WARNING] Phase B progress callback failed: {error}",
+                    flush=True,
+                )
+                self._callback_warning_emitted = True
+
+    def update_fraction(
+        self,
+        start: float,
+        end: float,
+        current: int,
+        total: int,
+        stage: str,
+        message: str,
+    ) -> None:
+        """Map a loop's progress into a Phase B percentage interval."""
+        if total <= 0:
+            self.update(end, stage, message)
+            return
+        fraction = max(0.0, min(1.0, float(current) / float(total)))
+        self.update(
+            float(start) + (float(end) - float(start)) * fraction,
+            stage,
+            message,
+        )
+
+    @property
+    def elapsed_seconds(self) -> float:
+        return max(0.0, time.perf_counter() - self.started_at)
 
 
 # ============================================================================
@@ -1880,7 +1945,8 @@ def dataset_to_serializable(dataset: Mapping[str, Any]) -> Dict[str, Any]:
 build_legacy_training_dataset = build_training_dataset
 _validate_legacy_training_dataset = validate_training_dataset
 
-AUTONOMOUS_DATASET_SCHEMA_VERSION = 2
+AUTONOMOUS_DATASET_SCHEMA_VERSION = 4
+AUTONOMOUS_HIERARCHICAL_EXECUTION_SCHEMA_VERSION = 1
 AUTONOMOUS_DATASET_TARGET = "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1"
 AUTONOMOUS_PRICE_TARGET_UNITS = "ATR_OFFSETS_FROM_LAST_CLOSED_CLOSE"
 AUTONOMOUS_RAW_PRICE_TARGET_UNITS = "ABSOLUTE_MARKET_PRICE"
@@ -1894,7 +1960,7 @@ DEFAULT_AUTONOMOUS_WAIT_EXCLUSION_SECONDS = 1800
 
 
 def _load_autonomous_feature_module() -> Any:
-    """Load the market-only feature module required by autonomous samples."""
+    """Load the combined market, Price Action and user-profile feature engine."""
     failures: List[str] = []
     for module_name in ("engine.features", ".features"):
         try:
@@ -1907,8 +1973,15 @@ def _load_autonomous_feature_module() -> Any:
             required = (
                 "MARKET_STATE_FEATURE_NAMES",
                 "MARKET_STATE_FEATURE_SIZE",
+                "PRICE_ACTION_SCHEMA_VERSION",
+                "PRICE_ACTION_STATE_FEATURE_SIZE",
+                "USER_PROFILE_STATE_FEATURE_SIZE",
+                "COMBINED_MARKET_FEATURE_SCHEMA_VERSION",
+                "COMBINED_MARKET_STATE_FEATURE_NAMES",
+                "COMBINED_MARKET_STATE_FEATURE_SIZE",
                 "prepare_market_history",
-                "market_state_at",
+                "combined_market_state_at",
+                "combined_market_state_metadata_at",
                 "market_state_metadata_at",
                 "current_price_at",
                 "atr_at",
@@ -1921,19 +1994,25 @@ def _load_autonomous_feature_module() -> Any:
         except Exception as error:
             failures.append(f"{module_name}: {error}")
     raise DatasetDependencyError(
-        "The autonomous market feature engine is unavailable: " + "; ".join(failures)
+        "The autonomous combined feature engine is unavailable: " + "; ".join(failures)
     )
 
 
 try:
     _autonomous_feature_schema = _load_autonomous_feature_module()
     AUTONOMOUS_FEATURE_NAMES = tuple(
-        str(item) for item in _autonomous_feature_schema.MARKET_STATE_FEATURE_NAMES
+        str(item)
+        for item in _autonomous_feature_schema.COMBINED_MARKET_STATE_FEATURE_NAMES
+    )
+    AUTONOMOUS_FEATURE_SCHEMA_VERSION = int(
+        _autonomous_feature_schema.COMBINED_MARKET_FEATURE_SCHEMA_VERSION
     )
 except DatasetDependencyError:
     AUTONOMOUS_FEATURE_NAMES = tuple()
+    AUTONOMOUS_FEATURE_SCHEMA_VERSION = 0
 
 AUTONOMOUS_FEATURE_COUNT = len(AUTONOMOUS_FEATURE_NAMES)
+AUTONOMOUS_FEATURE_SCHEMA_KIND = "MARKET_PRICE_ACTION_USER_PROFILE_POINT_IN_TIME"
 if AUTONOMOUS_FEATURE_NAMES:
     FEATURE_NAMES = AUTONOMOUS_FEATURE_NAMES
     FEATURE_COUNT = AUTONOMOUS_FEATURE_COUNT
@@ -2058,6 +2137,438 @@ def _autonomous_timeline_index(
     return indexed, ordered_times
 
 
+# ============================================================================
+# HIERARCHICAL TIMEFRAME EXECUTION
+# ============================================================================
+
+def _autonomous_timeframe_plan(
+    bundle: Mapping[str, Any],
+    candle_map: Mapping[str, Sequence[Any]],
+) -> Dict[str, Any]:
+    """Validate the schema-v4 coarse-to-fine plan supplied by engine.data."""
+    raw_plan = bundle.get("timeframe_plan")
+    if not isinstance(raw_plan, Mapping):
+        raise DatasetValidationError(
+            "Autonomous dataset construction requires a valid timeframe_plan."
+        )
+
+    raw_flow = raw_plan.get("flow", raw_plan.get("timeframes"))
+    if (
+        not isinstance(raw_flow, Sequence)
+        or isinstance(raw_flow, (str, bytes))
+        or not 1 <= len(raw_flow) <= 3
+    ):
+        raise DatasetValidationError(
+            "timeframe_plan.flow must contain one to three timeframe values."
+        )
+
+    flow: List[str] = []
+    for value in raw_flow:
+        timeframe = _normalize_timeframe(value)
+        if timeframe is None or timeframe not in SUPPORTED_TIMEFRAMES:
+            raise DatasetValidationError(
+                f"timeframe_plan contains an unsupported timeframe: {value!r}."
+            )
+        flow.append(timeframe)
+
+    if len(set(flow)) != len(flow):
+        raise DatasetValidationError("timeframe_plan.flow contains duplicate timeframes.")
+
+    expected_order = sorted(
+        flow,
+        key=lambda value: int(TIMEFRAME_SECONDS[value]),
+        reverse=True,
+    )
+    if flow != expected_order:
+        raise DatasetValidationError(
+            "timeframe_plan.flow must be ordered from largest to smallest."
+        )
+
+    setup_timeframe = flow[0]
+    entry_timeframe = flow[1] if len(flow) > 1 else setup_timeframe
+    precise_timeframe = flow[2] if len(flow) == 3 else None
+    effective_entry_timeframe = precise_timeframe or entry_timeframe
+
+    if str(raw_plan.get("setup_timeframe", "")).strip().upper() != setup_timeframe:
+        raise DatasetValidationError("timeframe_plan.setup_timeframe does not match its flow.")
+    if str(raw_plan.get("entry_timeframe", "")).strip().upper() != entry_timeframe:
+        raise DatasetValidationError("timeframe_plan.entry_timeframe does not match its flow.")
+
+    stored_precise = raw_plan.get("precise_timeframe")
+    stored_precise = (
+        str(stored_precise).strip().upper()
+        if stored_precise not in (None, "")
+        else None
+    )
+    if stored_precise != precise_timeframe:
+        raise DatasetValidationError("timeframe_plan.precise_timeframe does not match its flow.")
+
+    stored_effective_entry = str(
+        raw_plan.get("effective_entry_timeframe", "")
+    ).strip().upper()
+    if stored_effective_entry != effective_entry_timeframe:
+        raise DatasetValidationError(
+            "timeframe_plan.effective_entry_timeframe does not match its flow."
+        )
+
+    stored_timeframes = raw_plan.get("timeframes")
+    configuration_id = str(raw_plan.get("configuration_id", "")).strip()
+    if not configuration_id:
+        raise DatasetValidationError("timeframe_plan.configuration_id is missing.")
+
+    plan_version = _finite_int(raw_plan.get("version"))
+    if plan_version != 1:
+        raise DatasetValidationError(
+            f"Unsupported or missing timeframe plan version: {plan_version}."
+        )
+    if raw_plan.get("count") is None or _finite_int(raw_plan.get("count")) != len(flow):
+        raise DatasetValidationError("timeframe_plan.count is missing or does not match its flow.")
+    if not isinstance(stored_timeframes, Sequence) or isinstance(stored_timeframes, (str, bytes)):
+        raise DatasetValidationError("timeframe_plan.timeframes is missing or invalid.")
+    if [str(value).strip().upper() for value in stored_timeframes] != flow:
+        raise DatasetValidationError("timeframe_plan.timeframes does not match its flow.")
+
+    decision_timeframe = str(bundle.get("decision_timeframe", "")).strip().upper()
+    if decision_timeframe != setup_timeframe:
+        raise DatasetValidationError(
+            "Bundle decision_timeframe must match the largest setup timeframe."
+        )
+
+    historical = bundle.get("historical_data", {})
+    stored_frames = historical.get("timeframes", []) if isinstance(historical, Mapping) else []
+    if isinstance(stored_frames, Sequence) and not isinstance(stored_frames, (str, bytes)):
+        normalized_stored_frames = [str(value).strip().upper() for value in stored_frames]
+        if normalized_stored_frames != flow:
+            raise DatasetValidationError(
+                "Historical candle archives do not match timeframe_plan.flow."
+            )
+
+    for timeframe in flow:
+        if not candle_map.get(timeframe):
+            raise DatasetValidationError(
+                f"No historical candles are available for planned timeframe {timeframe}."
+            )
+
+    return {
+        "version": 1,
+        "configuration_id": configuration_id,
+        "timeframes": list(flow),
+        "flow": list(flow),
+        "count": len(flow),
+        "setup_timeframe": setup_timeframe,
+        "entry_timeframe": entry_timeframe,
+        "precise_timeframe": precise_timeframe,
+        "effective_entry_timeframe": effective_entry_timeframe,
+        "source_path": raw_plan.get("source_path"),
+    }
+
+
+def _autonomous_hierarchical_market_view(
+    timeline_point: Mapping[str, Any],
+    decision_time: int,
+    timeframe_plan: Mapping[str, Any],
+    candle_map: Mapping[str, Sequence[Any]],
+    candle_open_times: Mapping[str, Sequence[int]],
+    candle_close_times: Mapping[str, Sequence[int]],
+    lookbacks: Mapping[str, Any],
+) -> Tuple[Dict[str, List[Any]], Dict[str, Any]]:
+    """Select one setup candle and descend only through its nested child windows."""
+    flow = [str(value) for value in timeframe_plan["flow"]]
+    setup_timeframe = flow[0]
+    windows_data = timeline_point.get("coarse_to_fine_windows")
+    if not isinstance(windows_data, Mapping):
+        raise DatasetValidationError(
+            "Decision timeline point has no coarse_to_fine_windows metadata."
+        )
+    if str(windows_data.get("plan_id", "")) != str(timeframe_plan["configuration_id"]):
+        raise DatasetValidationError(
+            "Decision timeline point references a different timeframe plan."
+        )
+    raw_window_flow = windows_data.get("flow")
+    if not isinstance(raw_window_flow, Sequence) or isinstance(raw_window_flow, (str, bytes)):
+        raise DatasetValidationError("Hierarchical window flow must be a sequence.")
+    if [str(value).strip().upper() for value in raw_window_flow] != flow:
+        raise DatasetValidationError("Hierarchical window flow does not match timeframe_plan.")
+
+    setup_archive = candle_map.get(setup_timeframe, ())
+    setup_times = candle_open_times.get(setup_timeframe, ())
+    setup_closes = candle_close_times.get(setup_timeframe, ())
+    setup_index = _finite_int(windows_data.get("setup_candle_index"))
+    setup_candle_time = parse_timestamp(windows_data.get("setup_candle_time"))
+    if setup_index is None or setup_candle_time is None:
+        raise DatasetValidationError(
+            "Decision timeline point has no valid closed setup parent candle."
+        )
+    if setup_index < 0 or setup_index >= len(setup_archive):
+        raise DatasetValidationError("Setup parent candle index is outside its archive.")
+    if setup_times[setup_index] != setup_candle_time:
+        raise DatasetValidationError(
+            "Setup parent candle timestamp does not match its archive index."
+        )
+    if setup_closes[setup_index] > int(decision_time):
+        raise DatasetValidationError(
+            "Setup parent candle was not fully closed at the decision time."
+        )
+
+    closed_setup_count = bisect_right(setup_closes, int(decision_time))
+    if closed_setup_count == 0 or setup_index != closed_setup_count - 1:
+        raise DatasetValidationError(
+            "Setup parent candle is not the latest closed candle at the decision time."
+        )
+
+    scoped_candles: Dict[str, List[Any]] = {
+        timeframe: [] for timeframe in SUPPORTED_TIMEFRAMES
+    }
+    setup_lookback = _finite_int(lookbacks.get(setup_timeframe))
+    if setup_lookback is None or setup_lookback <= 0:
+        setup_lookback = 32
+    setup_start_index = max(0, closed_setup_count - setup_lookback)
+    scoped_candles[setup_timeframe] = setup_archive[
+        setup_start_index:closed_setup_count
+    ]
+
+    raw_levels = windows_data.get("levels", [])
+    if not isinstance(raw_levels, Sequence) or isinstance(raw_levels, (str, bytes)):
+        raise DatasetValidationError("Hierarchical timeframe levels must be a sequence.")
+    if len(raw_levels) != len(flow) - 1:
+        raise DatasetValidationError(
+            "Hierarchical timeframe level count does not match timeframe_plan.flow."
+        )
+
+    previous_parent_indices = {setup_index}
+    level_summaries: List[Dict[str, Any]] = []
+    total_incomplete_windows = 0
+    total_windows = 0
+
+    for level_index, raw_level in enumerate(raw_levels):
+        if not isinstance(raw_level, Mapping):
+            raise DatasetValidationError(
+                f"Hierarchical timeframe level {level_index + 1} is malformed."
+            )
+
+        parent_timeframe = flow[level_index]
+        child_timeframe = flow[level_index + 1]
+        parent_duration = int(TIMEFRAME_SECONDS[parent_timeframe])
+        child_duration = int(TIMEFRAME_SECONDS[child_timeframe])
+        if child_duration <= 0 or parent_duration % child_duration != 0:
+            raise DatasetValidationError(
+                f"{child_timeframe} does not divide evenly into {parent_timeframe}."
+            )
+        expected_child_count = parent_duration // child_duration
+
+        expected_role = (
+            "ENTRY" if len(flow) == 2
+            else "CONFIRMATION" if level_index == 0
+            else "PRECISE_ENTRY"
+        )
+        if str(raw_level.get("parent_timeframe", "")).strip().upper() != parent_timeframe:
+            raise DatasetValidationError(
+                f"Hierarchical level {level_index + 1} has the wrong parent timeframe."
+            )
+        if str(raw_level.get("child_timeframe", "")).strip().upper() != child_timeframe:
+            raise DatasetValidationError(
+                f"Hierarchical level {level_index + 1} has the wrong child timeframe."
+            )
+        if _finite_int(raw_level.get("expected_child_count_per_parent")) != expected_child_count:
+            raise DatasetValidationError(
+                f"Hierarchical level {level_index + 1} has an invalid candle ratio."
+            )
+        if str(raw_level.get("child_role", "")).strip().upper() != expected_role:
+            raise DatasetValidationError(
+                f"Hierarchical level {level_index + 1} has an invalid child role."
+            )
+
+        windows = raw_level.get("windows", [])
+        if not isinstance(windows, Sequence) or isinstance(windows, (str, bytes)):
+            raise DatasetValidationError(
+                f"Hierarchical level {level_index + 1} windows must be a sequence."
+            )
+        if len(windows) != len(previous_parent_indices):
+            raise DatasetValidationError(
+                f"Hierarchical level {level_index + 1} does not contain one window per parent candle."
+            )
+
+        parent_archive = candle_map.get(parent_timeframe, ())
+        parent_open_times = candle_open_times.get(parent_timeframe, ())
+        parent_close_times = candle_close_times.get(parent_timeframe, ())
+        child_archive = candle_map.get(child_timeframe, ())
+        child_open_times = candle_open_times.get(child_timeframe, ())
+        child_indices: List[int] = []
+        seen_parent_indices: set[int] = set()
+        seen_child_indices: set[int] = set()
+        complete_window_count = 0
+
+        for window_index, window in enumerate(windows):
+            if not isinstance(window, Mapping):
+                raise DatasetValidationError(
+                    f"Hierarchical level {level_index + 1} window {window_index} is malformed."
+                )
+
+            parent_index = _finite_int(window.get("parent_candle_index"))
+            child_start = _finite_int(window.get("child_start_index"))
+            child_end = _finite_int(window.get("child_end_index"))
+            available_count = _finite_int(window.get("available_child_count"))
+            expected_in_window = _finite_int(window.get("expected_child_count"))
+            if None in (parent_index, child_start, child_end, available_count, expected_in_window):
+                raise DatasetValidationError(
+                    f"Hierarchical level {level_index + 1} contains invalid candle indexes."
+                )
+            if parent_index not in previous_parent_indices:
+                raise DatasetValidationError(
+                    f"Hierarchical level {level_index + 1} is not nested under its selected parent candle."
+                )
+            if parent_index in seen_parent_indices:
+                raise DatasetValidationError(
+                    f"Hierarchical level {level_index + 1} repeats a parent candle window."
+                )
+            seen_parent_indices.add(parent_index)
+
+            if parent_index < 0 or parent_index >= len(parent_archive):
+                raise DatasetValidationError(
+                    f"Hierarchical level {level_index + 1} parent index is outside its archive."
+                )
+            if not (0 <= child_start <= child_end <= len(child_archive)):
+                raise DatasetValidationError(
+                    f"Hierarchical level {level_index + 1} child range is outside its archive."
+                )
+            if child_end - child_start != available_count:
+                raise DatasetValidationError(
+                    f"Hierarchical level {level_index + 1} child range count is inconsistent."
+                )
+            if expected_in_window != expected_child_count:
+                raise DatasetValidationError(
+                    f"Hierarchical level {level_index + 1} expected child count is inconsistent."
+                )
+            if available_count < 0 or available_count > expected_child_count:
+                raise DatasetValidationError(
+                    f"Hierarchical level {level_index + 1} contains too many child candles."
+                )
+
+            parent_time = parent_open_times[parent_index]
+            stored_parent_time = parse_timestamp(window.get("parent_candle_time"))
+            if stored_parent_time != parent_time:
+                raise DatasetValidationError(
+                    f"Hierarchical level {level_index + 1} parent timestamp does not match its index."
+                )
+            parent_end_time = parent_time + parent_duration
+            if parent_close_times[parent_index] > int(decision_time):
+                raise DatasetValidationError(
+                    f"Hierarchical level {level_index + 1} parent candle was not closed at the decision time."
+                )
+
+            candidate_start = bisect_left(child_open_times, parent_time)
+            candidate_end = bisect_left(child_open_times, parent_end_time)
+            if child_start != candidate_start or child_end > candidate_end:
+                raise DatasetValidationError(
+                    f"Hierarchical level {level_index + 1} child range does not belong to its parent interval."
+                )
+
+            complete_value = window.get("complete")
+            if not isinstance(complete_value, bool):
+                raise DatasetValidationError(
+                    f"Hierarchical level {level_index + 1} completeness flag must be boolean."
+                )
+            is_complete = complete_value
+            if is_complete != (available_count == expected_child_count):
+                raise DatasetValidationError(
+                    f"Hierarchical level {level_index + 1} has an inconsistent completeness flag."
+                )
+            if is_complete:
+                complete_window_count += 1
+
+            for child_index in range(child_start, child_end):
+                if child_index in seen_child_indices:
+                    raise DatasetValidationError(
+                        f"Hierarchical level {level_index + 1} repeats a child candle."
+                    )
+                seen_child_indices.add(child_index)
+                child_open_time = child_open_times[child_index]
+                child_close_time = child_open_time + child_duration
+                if (
+                    child_open_time < parent_time
+                    or child_close_time > parent_end_time
+                    or child_close_time > int(decision_time)
+                ):
+                    raise DatasetValidationError(
+                        f"A {child_timeframe} candle is outside its closed {parent_timeframe} parent window."
+                    )
+                if (child_open_time - parent_time) % child_duration != 0:
+                    raise DatasetValidationError(
+                        f"A {child_timeframe} candle is not aligned to its {parent_timeframe} parent window."
+                    )
+                if is_complete:
+                    expected_open_time = parent_time + (child_index - child_start) * child_duration
+                    if child_open_time != expected_open_time:
+                        raise DatasetValidationError(
+                            f"A complete {child_timeframe} window is not chronologically aligned."
+                        )
+                child_indices.append(child_index)
+
+        if seen_parent_indices != previous_parent_indices:
+            raise DatasetValidationError(
+                f"Hierarchical level {level_index + 1} is missing one or more parent windows."
+            )
+
+        child_indices.sort()
+        selected_child_candles = [child_archive[index] for index in child_indices]
+        scoped_candles[child_timeframe] = selected_child_candles
+        previous_parent_indices = set(child_indices)
+
+        total_windows += len(windows)
+        total_incomplete_windows += len(windows) - complete_window_count
+        level_summaries.append(
+            {
+                "level": level_index + 1,
+                "parent_timeframe": parent_timeframe,
+                "child_timeframe": child_timeframe,
+                "child_role": expected_role,
+                "parent_candle_count": len(windows),
+                "selected_child_candle_count": len(child_indices),
+                "expected_child_count_per_parent": expected_child_count,
+                "complete_parent_window_count": complete_window_count,
+                "partial_parent_window_count": len(windows) - complete_window_count,
+            }
+        )
+
+    status = str(windows_data.get("status", "")).strip().upper()
+    if len(flow) == 1:
+        if status != "SINGLE_TIMEFRAME":
+            raise DatasetValidationError(
+                "Single-timeframe decision point has an invalid hierarchy status."
+            )
+    elif status not in {"COMPLETE", "PARTIAL"}:
+        raise DatasetValidationError(
+            f"Decision point has an unusable hierarchical status: {status or 'MISSING'}."
+        )
+    if len(flow) > 1:
+        expected_status = "PARTIAL" if total_incomplete_windows else "COMPLETE"
+        if status != expected_status:
+            raise DatasetValidationError(
+                "Decision point hierarchy status does not match its child-window completeness."
+            )
+
+    selected_counts = {
+        timeframe: len(scoped_candles.get(timeframe, []))
+        for timeframe in flow
+    }
+    summary = {
+        "mode": "COARSE_TO_FINE",
+        "schema_version": AUTONOMOUS_HIERARCHICAL_EXECUTION_SCHEMA_VERSION,
+        "plan_id": str(timeframe_plan["configuration_id"]),
+        "flow": list(flow),
+        "status": status,
+        "setup_timeframe": setup_timeframe,
+        "setup_candle_index": int(setup_index),
+        "setup_candle_time": int(setup_candle_time),
+        "setup_history_candle_count": len(scoped_candles[setup_timeframe]),
+        "selected_candle_count_by_timeframe": selected_counts,
+        "parent_child_window_count": total_windows,
+        "incomplete_parent_child_window_count": total_incomplete_windows,
+        "levels": level_summaries,
+    }
+    return scoped_candles, summary
+
+
 def _autonomous_chronological_split(
     sample_metadata: Sequence[Mapping[str, Any]],
     fractions: Sequence[float],
@@ -2141,48 +2652,62 @@ def _autonomous_feature_record(
     timeline_point: Mapping[str, Any],
     market_history: Any,
     feature_module: Any,
+    *,
+    profile_trades: Sequence[Any],
+    hierarchical_scan: Mapping[str, Any],
+    manual_zones_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any], Optional[float], Optional[float]]:
-    """Build market-only features from one reusable prepared market history."""
+    """Build point-in-time combined features from prepared market history."""
 
     target_time = int(decision_time)
 
-    # Reuse prepared history, indexes and cached timeframe feature blocks.
+    # Build one combined numeric row from market, Price Action and user profile.
     vector = np.asarray(
-        feature_module.market_state_at(market_history, target_time),
+        feature_module.combined_market_state_at(
+            market_history,
+            target_time,
+            manual_trades=profile_trades,
+            manual_zones_by_timeframe=manual_zones_by_timeframe,
+        ),
         dtype=np.float32,
     ).reshape(-1)
 
     feature_names = tuple(
-        str(item) for item in feature_module.MARKET_STATE_FEATURE_NAMES
+        str(item) for item in feature_module.COMBINED_MARKET_STATE_FEATURE_NAMES
     )
-    expected_size = int(feature_module.MARKET_STATE_FEATURE_SIZE)
+    expected_size = int(feature_module.COMBINED_MARKET_STATE_FEATURE_SIZE)
 
     if vector.shape != (expected_size,) or len(feature_names) != expected_size:
         raise DatasetValidationError(
-            "The autonomous feature vector does not match MARKET_STATE_FEATURE_NAMES."
+            "The autonomous feature vector does not match COMBINED_MARKET_STATE_FEATURE_NAMES."
         )
 
     if not np.all(np.isfinite(vector)):
         raise DatasetValidationError(
-            "The autonomous feature vector contains NaN or infinity."
+            "The autonomous combined feature vector contains NaN or infinity."
         )
 
-    # Metadata also uses the prepared history instead of normalizing candles again.
-    feature_metadata = feature_module.market_state_metadata_at(
+    # Combined metadata keeps the market-history chronology contract explicit.
+    feature_metadata = feature_module.combined_market_state_metadata_at(
         market_history,
         target_time,
     )
 
     if not isinstance(feature_metadata, Mapping):
         raise DatasetValidationError(
-            "market_state_metadata_at returned invalid metadata."
+            "combined_market_state_metadata_at returned invalid metadata."
         )
 
-    timeframes = feature_metadata.get("timeframes", {})
+    market_metadata = feature_metadata.get("market_history", {})
+    if not isinstance(market_metadata, Mapping):
+        raise DatasetValidationError(
+            "Combined feature metadata has no market-history metadata."
+        )
 
+    timeframes = market_metadata.get("timeframes", {})
     if not isinstance(timeframes, Mapping):
         raise DatasetValidationError(
-            "Market feature metadata has no timeframe map."
+            "Combined market-history metadata has no timeframe map."
         )
 
     latest_close_times: Dict[str, Optional[int]] = {}
@@ -2190,14 +2715,10 @@ def _autonomous_feature_record(
 
     for timeframe in SUPPORTED_TIMEFRAMES:
         info = timeframes.get(timeframe, {})
-
         if not isinstance(info, Mapping):
             info = {}
 
-        latest_open = parse_timestamp(
-            info.get("latest_closed_candle_time")
-        )
-
+        latest_open = parse_timestamp(info.get("latest_closed_candle_time"))
         latest_close = (
             latest_open + int(TIMEFRAME_SECONDS[timeframe])
             if latest_open is not None
@@ -2210,40 +2731,129 @@ def _autonomous_feature_record(
             )
 
         latest_close_times[timeframe] = latest_close
-
         closed_counts[timeframe] = int(
             _finite_int(info.get("closed_candle_count")) or 0
         )
 
-    # Both operations reuse precomputed indexes and ATR series.
+    # Reference price and ATR remain sourced from the same closed market history.
     current_price = _finite_float(
-        feature_module.current_price_at(
-            market_history,
-            target_time,
-        )
+        feature_module.current_price_at(market_history, target_time)
     )
-
     atr = _finite_float(
-        feature_module.atr_at(
-            market_history,
-            target_time,
-        )
+        feature_module.atr_at(market_history, target_time)
     )
-
     if atr is not None and atr <= 0.0:
         atr = None
 
+    manual_zone_count = sum(
+        len(zones)
+        for zones in (manual_zones_by_timeframe or {}).values()
+        if isinstance(zones, Sequence) and not isinstance(zones, (str, bytes))
+    )
+    point_metadata = {
+        key: value
+        for key, value in timeline_point.items()
+        if key != "coarse_to_fine_windows"
+    }
     metadata = {
-        **dict(timeline_point),
+        **point_metadata,
+        "timeframe_plan_id": str(hierarchical_scan.get("plan_id", "")),
+        "timeframe_flow": list(hierarchical_scan.get("flow", [])),
+        "hierarchical_scan": dict(hierarchical_scan),
         "decision_time": target_time,
         "feature_cutoff_time": target_time,
         "latest_closed_candle_close_time_by_timeframe": latest_close_times,
         "closed_candle_counts_by_timeframe": closed_counts,
         "current_price_at_decision": current_price,
         "atr_at_decision": atr,
+        "price_action_schema_version": int(feature_module.PRICE_ACTION_SCHEMA_VERSION),
+        "combined_feature_schema_version": int(
+            feature_module.COMBINED_MARKET_FEATURE_SCHEMA_VERSION
+        ),
+        "user_profile_input_trade_count": int(len(profile_trades)),
+        "user_profile_cutoff_policy": "PRIOR_TRADES_STRICTLY_BEFORE_DECISION_TIME",
+        "user_profile_feature_scope": "PREFERENCES_ONLY_PERFORMANCE_REMAINS_SEPARATE",
+        "manual_zone_count_at_decision": int(manual_zone_count),
     }
 
     return vector, metadata, current_price, atr
+
+
+def _autonomous_learning_setups(bundle: Mapping[str, Any]) -> List[Any]:
+    """Return normalized Learning setups used as historical user-trade observations."""
+    learning = bundle.get("learning_setups", {})
+    if not isinstance(learning, Mapping):
+        raise DatasetValidationError("data_bundle.learning_setups must be a mapping.")
+    normalized = learning.get("normalized", [])
+    if normalized is None:
+        return []
+    if isinstance(normalized, (str, bytes)) or not isinstance(normalized, Sequence):
+        raise DatasetValidationError(
+            "data_bundle.learning_setups.normalized must be a sequence."
+        )
+    return list(normalized)
+
+
+def _autonomous_setup_index(setups: Sequence[Any]) -> Dict[str, Any]:
+    """Index normalized Learning setups by their stable positive setup ID."""
+    result: Dict[str, Any] = {}
+    for setup in setups:
+        setup_id = _finite_int(_get_value(setup, "id"))
+        if setup_id is None or setup_id <= 0:
+            continue
+        result[str(setup_id)] = setup
+    return result
+
+
+def _autonomous_profile_trades_before(
+    setups: Sequence[Any],
+    decision_time: int,
+) -> List[Any]:
+    """Select only earlier manual trades for the profile at a decision point."""
+    selected: List[Tuple[int, Any]] = []
+    for setup in setups:
+        trade_time = parse_timestamp(_get_value(setup, "decision_time"))
+        if trade_time is None:
+            for field_name in ("prediction_time", "entry_candle_time", "entry_time"):
+                trade_time = parse_timestamp(_get_value(setup, field_name))
+                if trade_time is not None:
+                    break
+        if trade_time is not None and trade_time < int(decision_time):
+            selected.append((trade_time, setup))
+    selected.sort(key=lambda item: item[0])
+    return [setup for _, setup in selected]
+
+
+def _autonomous_manual_zones_for_point(
+    timeline_point: Mapping[str, Any],
+    setups_by_id: Mapping[str, Any],
+) -> Dict[str, List[Any]]:
+    """Collect only manual zones attached to setups at this decision point."""
+    raw_ids = timeline_point.get("manual_setup_ids", [])
+    if not isinstance(raw_ids, Sequence) or isinstance(raw_ids, (str, bytes)):
+        return {}
+
+    result: Dict[str, List[Any]] = {}
+    for raw_id in raw_ids:
+        setup_id = _finite_int(raw_id)
+        if setup_id is None:
+            continue
+        setup = setups_by_id.get(str(setup_id))
+        if setup is None:
+            continue
+
+        timeframe = _normalize_timeframe(
+            _get_value(setup, "setup_timeframe")
+            or _get_value(setup, "entry_timeframe")
+        )
+        if timeframe is None:
+            continue
+
+        zones = _get_value(setup, "zones", [])
+        if isinstance(zones, Sequence) and not isinstance(zones, (str, bytes)):
+            result.setdefault(timeframe, []).extend(zones)
+
+    return result
 
 
 def _normalize_explicit_autonomous_labels(
@@ -2289,7 +2899,7 @@ def _normalize_explicit_autonomous_labels(
     }
 
 
-def build_training_dataset(
+def _build_autonomous_training_dataset_impl(
     market: Optional[Any] = None,
     setups: Optional[Sequence[Any]] = None,
     candles_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
@@ -2304,25 +2914,34 @@ def build_training_dataset(
     allow_heuristic_wait_training: bool = False,
     wait_sample_weight: float = DEFAULT_AUTONOMOUS_WAIT_SAMPLE_WEIGHT,
     wait_exclusion_seconds: int = DEFAULT_AUTONOMOUS_WAIT_EXCLUSION_SECONDS,
+    _progress: Optional[_PhaseBProgress] = None,
 ) -> Dict[str, Any]:
     """Build the autonomous WAIT/BUY/SELL and ENTRY/SL/TP training dataset.
 
-    The preferred input is the schema-v3 bundle returned by
-    engine.data.prepare_training_data. Features are generated from market
-    candles only; manual trade prices are kept strictly in target arrays.
+    The preferred input is the schema-v4 bundle returned by
+    engine.data.prepare_training_data. Features combine point-in-time market
+    observations, Price Action measurements and a profile from prior manual
+    trades. Current trade prices and action labels remain in target arrays.
     """
+    if _progress is not None:
+        _progress.update(
+            20,
+            "B1/8 INPUT VALIDATION",
+            "Validating the prepared Training Data Bundle and its identity.",
+        )
+
     if isinstance(market, Mapping) and data_bundle is None:
         data_bundle = market
         market = None
     if not isinstance(data_bundle, Mapping):
         raise DatasetValidationError(
-            "Autonomous dataset construction requires a schema-v3 data_bundle from engine.data.prepare_training_data. "
+            "Autonomous dataset construction requires a schema-v4 data_bundle from engine.data.prepare_training_data. "
             "The legacy argument form is available through build_legacy_training_dataset."
         )
     bundle = dict(data_bundle)
     bundle_version = _finite_int(bundle.get("schema_version")) or 0
-    if bundle_version < 3:
-        raise DatasetValidationError("Autonomous dataset construction requires data bundle schema version 3 or newer.")
+    if bundle_version < 4:
+        raise DatasetValidationError("Hierarchical dataset construction requires data bundle schema version 4 or newer.")
 
     bundle_validation = bundle.get("validation", {})
     if isinstance(bundle_validation, Mapping) and bundle_validation.get("valid") is False:
@@ -2348,12 +2967,11 @@ def build_training_dataset(
         raise DatasetValidationError("A complete customer identity is required.")
     if relevance_bundle is not None:
         raise DatasetValidationError(
-            "relevance_bundle is not part of the autonomous market-only feature schema. "
-            "Market memory must be added explicitly to the feature schema before it can be used."
+            "relevance_bundle is not part of the autonomous combined feature schema."
         )
     if setups is not None or candles_by_timeframe is not None:
         raise DatasetValidationError(
-            "Do not combine a schema-v3 data_bundle with legacy setups/candles arguments."
+            "Do not combine a schema-v4 data_bundle with legacy setups/candles arguments."
         )
 
     historical = bundle.get("historical_data", {})
@@ -2362,22 +2980,92 @@ def build_training_dataset(
     candle_map = _normalize_autonomous_candle_map(
         historical.get("candles_by_timeframe", {})
     )
+    timeframe_plan = _autonomous_timeframe_plan(bundle, candle_map)
     timeline_by_time, timeline_times = _autonomous_timeline_index(
         bundle.get("decision_timeline", [])
     )
     if not timeline_times:
         raise DatasetValidationError("The source bundle contains no decision timeline points.")
 
-    feature_module = _load_autonomous_feature_module()
+    candle_open_times = {
+        timeframe: [int(_normalize_candle_time(candle)) for candle in candle_map.get(timeframe, [])]
+        for timeframe in timeframe_plan["flow"]
+    }
+    candle_close_times = {
+        timeframe: [
+            open_time + int(TIMEFRAME_SECONDS[timeframe])
+            for open_time in candle_open_times[timeframe]
+        ]
+        for timeframe in timeframe_plan["flow"]
+    }
 
-    # Prepare the complete market history only once for this dataset build.
-    market_history = feature_module.prepare_market_history(candle_map)
+    print(
+        "[PHASE B][TIMEFRAMES] "
+        f"flow={' > '.join(timeframe_plan['flow'])} | "
+        f"setup={timeframe_plan['setup_timeframe']} | "
+        f"entry={timeframe_plan['entry_timeframe']} | "
+        f"precise={timeframe_plan['precise_timeframe'] or 'n/a'} | "
+        f"plan={timeframe_plan['configuration_id']}",
+        flush=True,
+    )
+    if _progress is not None:
+        _progress.update(
+            21,
+            "B1/8 SOURCE VALIDATION",
+            "Bundle identity, timeframe plan, nested windows and historical data were validated.",
+        )
+
+    feature_module = _load_autonomous_feature_module()
+    raw_lookbacks = getattr(feature_module, "LOOKBACK_BY_TIMEFRAME", {})
+    lookbacks = raw_lookbacks if isinstance(raw_lookbacks, Mapping) else {}
+
+    # An empty prepared history is sufficient to capture the static feature contract.
+    contract_market_history = feature_module.prepare_market_history({})
 
     label_module = _load_autonomous_label_module()
-    feature_names = tuple(str(item) for item in feature_module.MARKET_STATE_FEATURE_NAMES)
-    feature_count = int(feature_module.MARKET_STATE_FEATURE_SIZE)
+    feature_names = tuple(
+        str(item) for item in feature_module.COMBINED_MARKET_STATE_FEATURE_NAMES
+    )
+    feature_count = int(feature_module.COMBINED_MARKET_STATE_FEATURE_SIZE)
     if feature_count <= 0 or len(feature_names) != feature_count or len(set(feature_names)) != feature_count:
-        raise DatasetValidationError("The autonomous feature schema is empty, inconsistent or contains duplicate names.")
+        raise DatasetValidationError("The autonomous combined feature schema is empty, inconsistent or contains duplicate names.")
+
+    learning_setups = _autonomous_learning_setups(bundle)
+    setups_by_id = _autonomous_setup_index(learning_setups)
+
+    contract_metadata = feature_module.combined_market_state_metadata_at(
+        contract_market_history,
+        timeline_times[0],
+    )
+    if not isinstance(contract_metadata, Mapping):
+        raise DatasetValidationError(
+            "The combined feature engine returned invalid schema metadata."
+        )
+    raw_price_action_contract = contract_metadata.get("price_action", {})
+    if not isinstance(raw_price_action_contract, Mapping):
+        raise DatasetValidationError(
+            "The combined feature metadata has no valid Price Action contract."
+        )
+    price_action_contract = dict(raw_price_action_contract)
+    if not isinstance(price_action_contract.get("dictionary"), Mapping):
+        raise DatasetValidationError(
+            "The Price Action contract does not contain its numeric dictionary."
+        )
+    price_action_contract_hash = hashlib.sha256(
+        json.dumps(
+            price_action_contract,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+
+    if _progress is not None:
+        _progress.update(
+            22,
+            "B2/8 LABEL GENERATION",
+            "Building WAIT, BUY and SELL labels from validated manual targets and no-trade candidates.",
+        )
 
     if labels is None:
         label_bundle = label_module.build_autonomous_labels_from_bundle(
@@ -2405,6 +3093,13 @@ def build_training_dataset(
             "Autonomous labels failed validation: " + "; ".join(str(item) for item in errors)
         )
 
+    if _progress is not None:
+        _progress.update(
+            23,
+            "B2/8 LABEL VALIDATION",
+            f"Label generation completed; received {len(label_records)} label records.",
+        )
+
     features_by_sample: Dict[str, np.ndarray] = {}
     metadata_by_sample: Dict[str, Dict[str, Any]] = {}
     raw_prices_by_sample: Dict[str, List[float]] = {}
@@ -2422,8 +3117,52 @@ def build_training_dataset(
     # Cache failures too, so invalid timestamps are not processed repeatedly.
     feature_errors_by_decision_time: Dict[int, str] = {}
 
+    hierarchical_status_counts: Dict[str, int] = {
+        "COMPLETE": 0,
+        "PARTIAL": 0,
+        "SINGLE_TIMEFRAME": 0,
+    }
+    hierarchical_candle_totals: Dict[str, int] = {
+        timeframe: 0 for timeframe in timeframe_plan["flow"]
+    }
+    hierarchical_window_count = 0
+    hierarchical_incomplete_window_count = 0
+    market_history_cache_totals: Dict[str, Any] = {
+        "prepared_scope_count": 0,
+        "feature_cache_limit_per_timeframe": 4096,
+        "normalization_passes": 0,
+        "queries": 0,
+        "feature_cache_hits": 0,
+        "feature_cache_misses": 0,
+        "feature_cache_size_by_timeframe": {
+            timeframe: 0 for timeframe in SUPPORTED_TIMEFRAMES
+        },
+        "candle_count_by_timeframe": {
+            timeframe: 0 for timeframe in SUPPORTED_TIMEFRAMES
+        },
+        "loaded_timeframes": list(timeframe_plan["flow"]),
+    }
+
+    label_record_count = len(label_records)
+    if _progress is not None:
+        _progress.update(
+            23,
+            "B3-B6/8 COMBINED FEATURE GENERATION",
+            "Generating point-in-time Market, Price Action and User Profile features.",
+        )
 
     for label_index, label in enumerate(label_records):
+        if _progress is not None:
+            _progress.update_fraction(
+                23.0,
+                35.0,
+                label_index,
+                max(label_record_count, 1),
+                "B3-B6/8 COMBINED FEATURE GENERATION",
+                f"Processing label records {label_index + 1}/{label_record_count}; "
+                f"unique feature timestamps={len(feature_cache_by_decision_time)}.",
+            )
+
         if not isinstance(label, Mapping):
             excluded_samples.append({"index": label_index, "reason": "Autonomous label must be a mapping."})
             continue
@@ -2458,12 +3197,74 @@ def build_training_dataset(
                 continue
 
             try:
+                timeline_point = timeline_by_time[decision_time]
+                scoped_candles, hierarchical_scan = _autonomous_hierarchical_market_view(
+                    timeline_point,
+                    decision_time,
+                    timeframe_plan,
+                    candle_map,
+                    candle_open_times,
+                    candle_close_times,
+                    lookbacks,
+                )
+                market_history = feature_module.prepare_market_history(scoped_candles)
+                profile_trades = _autonomous_profile_trades_before(
+                    learning_setups,
+                    decision_time,
+                )
+                manual_zones = _autonomous_manual_zones_for_point(
+                    timeline_point,
+                    setups_by_id,
+                )
                 cached_feature = _autonomous_feature_record(
                     decision_time,
-                    timeline_by_time[decision_time],
+                    timeline_point,
                     market_history,
                     feature_module,
+                    profile_trades=profile_trades,
+                    hierarchical_scan=hierarchical_scan,
+                    manual_zones_by_timeframe=manual_zones,
                 )
+
+                hierarchical_status_counts[hierarchical_scan["status"]] = (
+                    hierarchical_status_counts.get(hierarchical_scan["status"], 0) + 1
+                )
+                for timeframe, selected_count in hierarchical_scan[
+                    "selected_candle_count_by_timeframe"
+                ].items():
+                    hierarchical_candle_totals[timeframe] = (
+                        hierarchical_candle_totals.get(timeframe, 0) + int(selected_count)
+                    )
+                hierarchical_window_count += int(
+                    hierarchical_scan.get("parent_child_window_count", 0)
+                )
+                hierarchical_incomplete_window_count += int(
+                    hierarchical_scan.get("incomplete_parent_child_window_count", 0)
+                )
+
+                cache_info = market_history.cache_info()
+                market_history_cache_totals["prepared_scope_count"] += 1
+                for cache_key in (
+                    "normalization_passes",
+                    "queries",
+                    "feature_cache_hits",
+                    "feature_cache_misses",
+                ):
+                    market_history_cache_totals[cache_key] += int(
+                        cache_info.get(cache_key, 0)
+                    )
+                for timeframe, value in cache_info.get(
+                    "feature_cache_size_by_timeframe", {}
+                ).items():
+                    market_history_cache_totals["feature_cache_size_by_timeframe"][
+                        timeframe
+                    ] += int(value)
+                for timeframe, value in cache_info.get(
+                    "candle_count_by_timeframe", {}
+                ).items():
+                    market_history_cache_totals["candle_count_by_timeframe"][
+                        timeframe
+                    ] += int(value)
 
             except (DatasetError, TypeError, ValueError, KeyError, RuntimeError) as error:
                 feature_errors_by_decision_time[decision_time] = str(error)
@@ -2555,6 +3356,18 @@ def build_training_dataset(
         normalized_prices_by_sample[sample_id] = normalized_values
         price_masks_by_sample[sample_id] = price_mask
 
+    if _progress is not None:
+        _progress.update(
+            35,
+            "B3-B6/8 COMBINED FEATURE GENERATION",
+            f"Combined feature generation completed for {len(feature_cache_by_decision_time)} decision times.",
+        )
+        _progress.update(
+            36,
+            "B6/8 FEATURE AND TARGET ALIGNMENT",
+            f"Feature and target alignment completed for {len(features_by_sample)} sample records.",
+        )
+
     eligible_labels: List[Dict[str, Any]] = []
     non_training_labels: List[Dict[str, Any]] = []
     for label in label_records:
@@ -2613,6 +3426,13 @@ def build_training_dataset(
             "price_target_units": AUTONOMOUS_PRICE_TARGET_UNITS,
         })
 
+    if _progress is not None:
+        _progress.update(
+            37,
+            "B7/8 TARGET PREPARATION",
+            "Building aligned target arrays and chronological train, validation and test splits.",
+        )
+
     split = _autonomous_chronological_split(sample_metadata, split_fractions)
     candidate_ids = [str(label["sample_id"]) for label in non_training_labels] if include_unlabelled_candidates else []
     candidate_features = _matrix(
@@ -2622,6 +3442,13 @@ def build_training_dataset(
     )
     candidate_metadata = [metadata_by_sample[sample_id] for sample_id in candidate_ids]
     candidate_label_metadata = [dict(label) for label in non_training_labels if str(label.get("sample_id", "")) in set(candidate_ids)]
+
+    if _progress is not None:
+        _progress.update(
+            38,
+            "B7/8 DATASET ASSEMBLY",
+            "Target arrays, candidate arrays and chronological splits are ready.",
+        )
 
     feature_schema_hash = hashlib.sha256("\n".join(feature_names).encode("utf-8")).hexdigest()
     label_payload = [
@@ -2639,6 +3466,9 @@ def build_training_dataset(
         "schema_version": AUTONOMOUS_DATASET_SCHEMA_VERSION,
         "target_schema": AUTONOMOUS_DATASET_TARGET,
         "feature_schema_hash": feature_schema_hash,
+        "price_action_contract_sha256": price_action_contract_hash,
+        "timeframe_plan_id": timeframe_plan["configuration_id"],
+        "timeframe_flow": list(timeframe_plan["flow"]),
         "identity": resolved_identity,
         "market": resolved_market,
         "labels": label_payload,
@@ -2668,6 +3498,19 @@ def build_training_dataset(
         "dataset_id": dataset_id,
         "identity": resolved_identity,
         "market": resolved_market,
+        "timeframe_plan": dict(timeframe_plan),
+        "hierarchical_execution": {
+            "schema_version": AUTONOMOUS_HIERARCHICAL_EXECUTION_SCHEMA_VERSION,
+            "mode": "COARSE_TO_FINE",
+            "plan_id": timeframe_plan["configuration_id"],
+            "flow": list(timeframe_plan["flow"]),
+            "decision_timeline_count": len(timeline_times),
+            "processed_decision_time_count": len(feature_cache_by_decision_time),
+            "status_counts": dict(hierarchical_status_counts),
+            "selected_candle_count_by_timeframe": dict(hierarchical_candle_totals),
+            "parent_child_window_count": hierarchical_window_count,
+            "incomplete_parent_child_window_count": hierarchical_incomplete_window_count,
+        },
         "created_at": datetime.now(timezone.utc).isoformat(),
         "features": feature_matrix,
         "targets": action_array.copy(),
@@ -2680,13 +3523,35 @@ def build_training_dataset(
         "outcome_targets": outcome_array,
         "outcome_mask": outcome_mask_array,
         "feature_names": list(feature_names),
+        "price_action_contract_sha256": price_action_contract_hash,
         "feature_schema": {
-            "version": int(getattr(feature_module, "MARKET_FEATURE_SCHEMA_VERSION", 1)),
+            "version": int(feature_module.COMBINED_MARKET_FEATURE_SCHEMA_VERSION),
             "feature_count": feature_count,
             "feature_names": list(feature_names),
             "sha256": feature_schema_hash,
-            "kind": "MARKET_ONLY_POINT_IN_TIME",
+            "kind": AUTONOMOUS_FEATURE_SCHEMA_KIND,
             "timeframe_order": list(SUPPORTED_TIMEFRAMES),
+            "timeframe_plan_id": timeframe_plan["configuration_id"],
+            "timeframe_flow": list(timeframe_plan["flow"]),
+            "execution_mode": "COARSE_TO_FINE",
+            "price_action_contract_sha256": price_action_contract_hash,
+            "price_action": price_action_contract,
+            "components": {
+                "market": {
+                    "schema_version": int(feature_module.MARKET_FEATURE_SCHEMA_VERSION),
+                    "feature_count": int(feature_module.MARKET_STATE_FEATURE_SIZE),
+                    "feature_names": list(feature_module.MARKET_STATE_FEATURE_NAMES),
+                },
+                "price_action": {
+                    "schema_version": int(feature_module.PRICE_ACTION_SCHEMA_VERSION),
+                    "feature_count": int(feature_module.PRICE_ACTION_STATE_FEATURE_SIZE),
+                },
+                "user_profile": {
+                    "feature_count": int(feature_module.USER_PROFILE_STATE_FEATURE_SIZE),
+                    "scope": "PREFERENCES_FROM_PRIOR_MANUAL_TRADES",
+                    "performance_in_features": False,
+                },
+            },
         },
         "target_schema": {
             "version": int(getattr(label_module, "AUTONOMOUS_LABEL_SCHEMA_VERSION", 1)),
@@ -2719,9 +3584,16 @@ def build_training_dataset(
             "decision_timeline_count": len(timeline_times),
             "label_count": len(label_records),
             "feature_ready_label_count": len(features_by_sample),
+            "valid_sample_count": int(action_array.size),
             "labelled_example_count": int(action_array.size),
             "candidate_count": int(candidate_features.shape[0]),
             "excluded_sample_count": len(excluded_samples) + len(label_bundle.get("excluded", [])),
+            "rejected_sample_count": len(excluded_samples) + len(label_bundle.get("excluded", [])),
+            "feature_error_count": sum(
+                1
+                for item in excluded_samples
+                if str(item.get("reason", "")).startswith("FEATURE_ERROR:")
+            ),
             "action_counts": action_counts,
             "raw_label_action_counts": dict(label_report.get("action_counts", {})),
             "training_eligible_action_counts": dict(label_report.get("training_eligible_action_counts", {})),
@@ -2729,22 +3601,293 @@ def build_training_dataset(
                 timeframe: len(candle_map.get(timeframe, []))
                 for timeframe in SUPPORTED_TIMEFRAMES
             },
-
-            "market_history_cache": market_history.cache_info(),
-
+            "hierarchical_selected_candle_counts": dict(hierarchical_candle_totals),
+            "hierarchical_parent_child_window_count": hierarchical_window_count,
+            "hierarchical_incomplete_window_count": hierarchical_incomplete_window_count,
+            "learning_setup_count": len(learning_setups),
+            "unique_user_profile_decision_times": len(feature_cache_by_decision_time),
+            "unique_price_action_decision_times": len(feature_cache_by_decision_time),
+            "combined_feature_decision_times": len(feature_cache_by_decision_time),
+            "market_history_cache": market_history_cache_totals,
             "unique_feature_decision_times": len(feature_cache_by_decision_time),
 
             "wait_training_enabled": bool(allow_heuristic_wait_training),
         },
         "warnings": warnings,
     }
+    if _progress is not None:
+        _progress.update(
+            39,
+            "B8/8 FINAL VALIDATION",
+            "Validating feature schema, numeric tensors, target alignment and chronological splits.",
+        )
+
     validation = validate_training_dataset(result)
     result["validation"] = validation
     if not validation.get("valid"):
         result["warnings"] = list(result["warnings"]) + [
             "Dataset validation failed: " + "; ".join(validation.get("errors", []))
         ]
+        if _progress is not None:
+            _progress.update(
+                39,
+                "B8/8 VALIDATION FAILED",
+                "Dataset validation returned errors; Phase B is not marked complete.",
+            )
+    else:
+        if _progress is not None:
+            _progress.update(
+                40,
+                "B8/8 VALIDATION COMPLETE",
+                "Dataset validation completed successfully.",
+            )
     return result
+
+
+def build_training_dataset(
+    market: Optional[Any] = None,
+    setups: Optional[Sequence[Any]] = None,
+    candles_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
+    *,
+    data_bundle: Optional[Mapping[str, Any]] = None,
+    identity: Optional[Mapping[str, Any]] = None,
+    labels: Optional[Sequence[Mapping[str, Any]]] = None,
+    relevance_bundle: Optional[Mapping[str, Any]] = None,
+    split_fractions: Sequence[float] = DEFAULT_SPLIT_FRACTIONS,
+    include_unlabelled_candidates: bool = True,
+    require_identity: bool = True,
+    allow_heuristic_wait_training: bool = False,
+    wait_sample_weight: float = DEFAULT_AUTONOMOUS_WAIT_SAMPLE_WEIGHT,
+    wait_exclusion_seconds: int = DEFAULT_AUTONOMOUS_WAIT_EXCLUSION_SECONDS,
+    progress_callback: Optional[Callable[[int, str, str], None]] = None,
+) -> Dict[str, Any]:
+    """Build the autonomous dataset and report progress within 20-40 percent."""
+    progress = _PhaseBProgress(progress_callback)
+    print("[PHASE B] Dataset generation started.", flush=True)
+
+    try:
+        result = _build_autonomous_training_dataset_impl(
+            market=market,
+            setups=setups,
+            candles_by_timeframe=candles_by_timeframe,
+            data_bundle=data_bundle,
+            identity=identity,
+            labels=labels,
+            relevance_bundle=relevance_bundle,
+            split_fractions=split_fractions,
+            include_unlabelled_candidates=include_unlabelled_candidates,
+            require_identity=require_identity,
+            allow_heuristic_wait_training=allow_heuristic_wait_training,
+            wait_sample_weight=wait_sample_weight,
+            wait_exclusion_seconds=wait_exclusion_seconds,
+            _progress=progress,
+        )
+
+        stats = result.get("stats", {})
+        validation = result.get("validation", {})
+        if not isinstance(stats, Mapping):
+            stats = {}
+        if not isinstance(validation, Mapping):
+            validation = {}
+
+        status = "COMPLETED" if validation.get("valid") is True else "VALIDATION_FAILED"
+        print(
+            "[PHASE B] " + status + " | "
+            f"samples={stats.get('labelled_example_count', 0)} | "
+            f"valid={stats.get('valid_sample_count', stats.get('labelled_example_count', 0))} | "
+            f"excluded={stats.get('excluded_sample_count', 0)} | "
+            f"feature_timestamps={stats.get('unique_feature_decision_times', 0)} | "
+            f"hierarchical_windows={stats.get('hierarchical_parent_child_window_count', 0)} | "
+            f"elapsed={progress.elapsed_seconds:.2f}s",
+            flush=True,
+        )
+        return result
+
+    except Exception as error:
+        print(
+            f"[PHASE B][ERROR] {progress.current_stage} | "
+            f"{type(error).__name__}: {error}",
+            flush=True,
+        )
+        raise
+
+
+def _validate_hierarchical_dataset_metadata(
+    dataset: Mapping[str, Any],
+    metadata_collections: Sequence[Tuple[str, Any]],
+    errors: List[str],
+) -> None:
+    """Validate the coarse-to-fine plan retained in a completed dataset."""
+    if _finite_int(dataset.get("schema_version")) != AUTONOMOUS_DATASET_SCHEMA_VERSION:
+        errors.append(
+            f"Autonomous dataset schema_version must be {AUTONOMOUS_DATASET_SCHEMA_VERSION}."
+        )
+
+    plan = dataset.get("timeframe_plan")
+    if not isinstance(plan, Mapping):
+        errors.append("timeframe_plan must be a mapping.")
+        return
+
+    raw_flow = plan.get("flow")
+    if not isinstance(raw_flow, Sequence) or isinstance(raw_flow, (str, bytes)) or not 1 <= len(raw_flow) <= 3:
+        errors.append("timeframe_plan.flow must contain one to three timeframe values.")
+        return
+
+    flow: List[str] = []
+    for value in raw_flow:
+        timeframe = _normalize_timeframe(value)
+        if timeframe is None or timeframe not in SUPPORTED_TIMEFRAMES:
+            errors.append(f"timeframe_plan contains an unsupported timeframe: {value!r}.")
+            return
+        flow.append(timeframe)
+
+    sorted_flow = sorted(flow, key=lambda item: int(TIMEFRAME_SECONDS[item]), reverse=True)
+    if flow != sorted_flow or len(set(flow)) != len(flow):
+        errors.append("timeframe_plan.flow must be unique and ordered from largest to smallest.")
+        return
+
+    setup_timeframe = flow[0]
+    entry_timeframe = flow[1] if len(flow) > 1 else setup_timeframe
+    precise_timeframe = flow[2] if len(flow) == 3 else None
+    effective_entry_timeframe = precise_timeframe or entry_timeframe
+    plan_id = str(plan.get("configuration_id", "")).strip()
+    plan_fields = (
+        ("version", _finite_int(plan.get("version")), 1),
+        ("count", _finite_int(plan.get("count")), len(flow)),
+        ("setup_timeframe", str(plan.get("setup_timeframe", "")).strip().upper(), setup_timeframe),
+        ("entry_timeframe", str(plan.get("entry_timeframe", "")).strip().upper(), entry_timeframe),
+        ("precise_timeframe", str(plan.get("precise_timeframe")).strip().upper() if plan.get("precise_timeframe") not in (None, "") else None, precise_timeframe),
+        ("effective_entry_timeframe", str(plan.get("effective_entry_timeframe", "")).strip().upper(), effective_entry_timeframe),
+    )
+    if not plan_id:
+        errors.append("timeframe_plan.configuration_id is missing.")
+    for field_name, actual, expected in plan_fields:
+        if actual != expected:
+            errors.append(f"timeframe_plan.{field_name} does not match its flow.")
+    stored_timeframes = plan.get("timeframes")
+    if not isinstance(stored_timeframes, Sequence) or isinstance(stored_timeframes, (str, bytes)) or [str(item).strip().upper() for item in stored_timeframes] != flow:
+        errors.append("timeframe_plan.timeframes does not match its flow.")
+
+    execution = dataset.get("hierarchical_execution")
+    if not isinstance(execution, Mapping):
+        errors.append("hierarchical_execution must be a mapping.")
+    else:
+        if _finite_int(execution.get("schema_version")) != AUTONOMOUS_HIERARCHICAL_EXECUTION_SCHEMA_VERSION:
+            errors.append("hierarchical_execution has an unsupported schema version.")
+        if str(execution.get("mode", "")).strip().upper() != "COARSE_TO_FINE":
+            errors.append("hierarchical_execution.mode must be COARSE_TO_FINE.")
+        if str(execution.get("plan_id", "")).strip() != plan_id:
+            errors.append("hierarchical_execution.plan_id does not match timeframe_plan.")
+        execution_flow = execution.get("flow")
+        if not isinstance(execution_flow, Sequence) or isinstance(execution_flow, (str, bytes)) or [str(item).strip().upper() for item in execution_flow] != flow:
+            errors.append("hierarchical_execution.flow does not match timeframe_plan.")
+        status_counts = execution.get("status_counts", {})
+        processed_count = _finite_int(execution.get("processed_decision_time_count"))
+        if not isinstance(status_counts, Mapping):
+            errors.append("hierarchical_execution.status_counts must be a mapping.")
+        else:
+            counts = [_finite_int(status_counts.get(name, 0)) for name in ("COMPLETE", "PARTIAL", "SINGLE_TIMEFRAME")]
+            if any(value is None or value < 0 for value in counts) or processed_count is None or processed_count < 0:
+                errors.append("hierarchical_execution status totals are invalid.")
+            elif sum(int(value) for value in counts) != processed_count:
+                errors.append("Hierarchical status totals do not match processed decision timestamps.")
+
+    feature_schema = dataset.get("feature_schema")
+    if not isinstance(feature_schema, Mapping):
+        errors.append("feature_schema must be a mapping.")
+    else:
+        if str(feature_schema.get("timeframe_plan_id", "")).strip() != plan_id:
+            errors.append("feature_schema.timeframe_plan_id does not match timeframe_plan.")
+        feature_flow = feature_schema.get("timeframe_flow")
+        if not isinstance(feature_flow, Sequence) or isinstance(feature_flow, (str, bytes)) or [str(item).strip().upper() for item in feature_flow] != flow:
+            errors.append("feature_schema.timeframe_flow does not match timeframe_plan.")
+        if str(feature_schema.get("execution_mode", "")).strip().upper() != "COARSE_TO_FINE":
+            errors.append("feature_schema.execution_mode must be COARSE_TO_FINE.")
+
+    for collection_name, records in metadata_collections:
+        if not isinstance(records, Sequence) or isinstance(records, (str, bytes)):
+            errors.append(f"{collection_name} must be a sequence.")
+            continue
+        for index, sample in enumerate(records):
+            prefix = f"{collection_name}[{index}]"
+            if not isinstance(sample, Mapping):
+                errors.append(f"{prefix} must be a mapping.")
+                continue
+            if str(sample.get("timeframe_plan_id", "")).strip() != plan_id:
+                errors.append(f"{prefix} references a different timeframe plan.")
+            if sample.get("timeframe_flow") != flow:
+                errors.append(f"{prefix} has a different timeframe flow.")
+
+            scan = sample.get("hierarchical_scan")
+            if not isinstance(scan, Mapping):
+                errors.append(f"{prefix} has no hierarchical_scan metadata.")
+                continue
+            if str(scan.get("mode", "")).strip().upper() != "COARSE_TO_FINE" or str(scan.get("plan_id", "")).strip() != plan_id or scan.get("flow") != flow:
+                errors.append(f"{prefix} hierarchical plan metadata does not match.")
+
+            decision_time = parse_timestamp(sample.get("decision_time"))
+            setup_time = parse_timestamp(scan.get("setup_candle_time"))
+            setup_index = _finite_int(scan.get("setup_candle_index"))
+            if decision_time is None or setup_time is None or setup_index is None or setup_index < 0:
+                errors.append(f"{prefix} has invalid setup-candle metadata.")
+            elif setup_time + int(TIMEFRAME_SECONDS[setup_timeframe]) > decision_time:
+                errors.append(f"{prefix} uses an unclosed setup candle.")
+            if str(scan.get("setup_timeframe", "")).strip().upper() != setup_timeframe:
+                errors.append(f"{prefix} setup timeframe does not match the plan.")
+
+            status = str(scan.get("status", "")).strip().upper()
+            if status not in ({"SINGLE_TIMEFRAME"} if len(flow) == 1 else {"COMPLETE", "PARTIAL"}):
+                errors.append(f"{prefix} has an invalid hierarchy status.")
+
+            selected_counts = scan.get("selected_candle_count_by_timeframe", {})
+            if not isinstance(selected_counts, Mapping):
+                errors.append(f"{prefix} selected candle counts must be a mapping.")
+                continue
+            normalized_counts: Dict[str, int] = {}
+            for timeframe in flow:
+                count = _finite_int(selected_counts.get(timeframe))
+                if count is None or count < 0:
+                    errors.append(f"{prefix} has an invalid {timeframe} candle count.")
+                    count = 0
+                normalized_counts[timeframe] = count
+            if normalized_counts[setup_timeframe] <= 0 or _finite_int(scan.get("setup_history_candle_count")) != normalized_counts[setup_timeframe]:
+                errors.append(f"{prefix} setup-history candle count is inconsistent.")
+
+            levels = scan.get("levels")
+            if not isinstance(levels, Sequence) or isinstance(levels, (str, bytes)) or len(levels) != len(flow) - 1:
+                errors.append(f"{prefix} has an invalid hierarchy level count.")
+                continue
+            incomplete_total = 0
+            window_total = 0
+            previous_child_count: Optional[int] = None
+            for level_index, level in enumerate(levels):
+                if not isinstance(level, Mapping):
+                    errors.append(f"{prefix} level {level_index + 1} is malformed.")
+                    continue
+                parent_tf, child_tf = flow[level_index], flow[level_index + 1]
+                role = "ENTRY" if len(flow) == 2 else "CONFIRMATION" if level_index == 0 else "PRECISE_ENTRY"
+                ratio = int(TIMEFRAME_SECONDS[parent_tf]) // int(TIMEFRAME_SECONDS[child_tf])
+                if (str(level.get("parent_timeframe", "")).upper(), str(level.get("child_timeframe", "")).upper(), str(level.get("child_role", "")).upper()) != (parent_tf, child_tf, role):
+                    errors.append(f"{prefix} level {level_index + 1} does not match its timeframe role.")
+                if _finite_int(level.get("expected_child_count_per_parent")) != ratio:
+                    errors.append(f"{prefix} level {level_index + 1} has an invalid candle ratio.")
+                values = [_finite_int(level.get(key)) for key in ("parent_candle_count", "selected_child_candle_count", "complete_parent_window_count", "partial_parent_window_count")]
+                if any(value is None or value < 0 for value in values):
+                    errors.append(f"{prefix} level {level_index + 1} has invalid window totals.")
+                    continue
+                parent_count, child_count, complete_count, partial_count = [int(value) for value in values]
+                if complete_count + partial_count != parent_count or child_count > parent_count * ratio or normalized_counts[child_tf] != child_count:
+                    errors.append(f"{prefix} level {level_index + 1} window totals are inconsistent.")
+                if (level_index == 0 and parent_count != 1) or (previous_child_count is not None and parent_count != previous_child_count):
+                    errors.append(f"{prefix} level {level_index + 1} is not nested under all selected parent candles.")
+                previous_child_count = child_count
+                window_total += parent_count
+                incomplete_total += partial_count
+
+            if _finite_int(scan.get("parent_child_window_count")) != window_total or _finite_int(scan.get("incomplete_parent_child_window_count")) != incomplete_total:
+                errors.append(f"{prefix} hierarchy window totals are inconsistent.")
+            if len(flow) > 1 and status != ("PARTIAL" if incomplete_total else "COMPLETE"):
+                errors.append(f"{prefix} hierarchy status does not match its window totals.")
 
 
 def validate_training_dataset(dataset: Mapping[str, Any]) -> Dict[str, Any]:
@@ -2816,6 +3959,13 @@ def validate_training_dataset(dataset: Mapping[str, Any]) -> Dict[str, Any]:
     if not isinstance(label_metadata, Sequence) or isinstance(label_metadata, (str, bytes)) or len(label_metadata) != sample_count:
         errors.append("label_metadata must align one-to-one with action targets.")
         label_metadata = []
+
+    candidate_metadata = dataset.get("candidate_metadata", [])
+    _validate_hierarchical_dataset_metadata(
+        dataset,
+        (("sample_metadata", sample_metadata), ("candidate_metadata", candidate_metadata)),
+        errors,
+    )
 
     for index in range(min(sample_count, len(sample_metadata), len(label_metadata))):
         sample = sample_metadata[index]
@@ -3040,7 +4190,10 @@ __all__ = [
     "LEGACY_FEATURE_COUNT",
     "AUTONOMOUS_FEATURE_NAMES",
     "AUTONOMOUS_FEATURE_COUNT",
+    "AUTONOMOUS_FEATURE_SCHEMA_VERSION",
+    "AUTONOMOUS_FEATURE_SCHEMA_KIND",
     "AUTONOMOUS_DATASET_SCHEMA_VERSION",
+    "AUTONOMOUS_HIERARCHICAL_EXECUTION_SCHEMA_VERSION",
     "AUTONOMOUS_DATASET_TARGET",
     "AUTONOMOUS_PRICE_TARGET_UNITS",
     "AUTONOMOUS_RAW_PRICE_TARGET_UNITS",

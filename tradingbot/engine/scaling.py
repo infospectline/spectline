@@ -19,7 +19,7 @@ import numpy as np
 # MODULE CONFIGURATION
 # ============================================================================
 
-SCALING_SCHEMA_VERSION = 2
+SCALING_SCHEMA_VERSION = 3
 LEGACY_SCALING_SCHEMA_VERSION = 1
 DEFAULT_SCALING_METHOD = "standard"
 SUPPORTED_SCALING_METHODS = ("standard", "robust")
@@ -229,6 +229,12 @@ def _feature_schema_hash(feature_names: Sequence[str]) -> Optional[str]:
 
 
 def _is_passthrough_feature(name: str) -> bool:
+    """Return whether a feature must retain its original categorical value.
+
+    Continuous market, Price Action and user-profile measurements are scaled.
+    Binary indicators, direction codes, categorical setup fields and validity
+    masks are kept unchanged so their meaning is not distorted by centering.
+    """
     normalized = str(name).strip().lower()
     passthrough_prefixes = (
         "setup.direction_",
@@ -241,15 +247,55 @@ def _is_passthrough_feature(name: str) -> bool:
     )
     if normalized.startswith(passthrough_prefixes):
         return True
-    if normalized.endswith("_available") or normalized.endswith("_time_available"):
+
+    # Availability and validity masks are explicit categorical inputs.
+    if normalized.endswith((
+        "_available",
+        "_time_available",
+        ".available",
+        ".valid",
+        "_valid",
+        ".mask",
+        "_mask",
+    )):
         return True
-    if normalized.endswith(".available"):
+
+    parts = normalized.split(".")
+    terminal_name = parts[-1]
+
+    # Price Action one-hot and event-presence indicators.
+    if terminal_name.startswith(("type_", "event_")):
         return True
+    if terminal_name.endswith(("_presence", "_candidate", "_is_manual")):
+        return True
+
+    # Direction is encoded as -1, 0 or +1 and must not be standardized.
+    if terminal_name in {
+        "body_direction",
+        "atr_warmup_complete",
+        "market_higher_high",
+        "market_lower_high",
+        "market_higher_low",
+        "market_lower_low",
+        "market_uptrend_candidate",
+        "market_downtrend_candidate",
+        "market_range_candidate",
+        "nearest_support_is_manual",
+        "nearest_resistance_is_manual",
+    }:
+        return True
+
+    # In the existing 20-value market timeframe block, indices 15 and 16
+    # represent the binary breakout_up and breakout_down indicators.
+    if len(parts) == 3 and parts[0] == "market":
+        if parts[2] in {"feature_15", "feature_16"}:
+            return True
+
     return False
 
 
 def build_passthrough_mask(feature_names: Sequence[str]) -> np.ndarray:
-    """Identify one-hot, hashed-category and availability features to preserve."""
+    """Identify categorical, directional, binary and validity features to preserve."""
     if isinstance(feature_names, (str, bytes)):
         raise ScalingValidationError("feature_names must be a sequence of names.")
     return np.asarray([_is_passthrough_feature(str(name)) for name in feature_names], dtype=bool)
@@ -275,6 +321,39 @@ def _normalize_feature_names(
     return names
 
 
+
+def _validity_feature_pairs(
+    feature_names: Sequence[str],
+    matrix: np.ndarray,
+) -> Dict[int, int]:
+    """Map each value column to its matching ``.valid`` mask column."""
+    if not feature_names:
+        return {}
+
+    index_by_name = {str(name): index for index, name in enumerate(feature_names)}
+    pairs: Dict[int, int] = {}
+    for mask_index, mask_name in enumerate(feature_names):
+        normalized_name = str(mask_name)
+        if not normalized_name.endswith(".valid"):
+            continue
+        value_name = normalized_name[:-6]
+        value_index = index_by_name.get(value_name)
+        if value_index is None:
+            continue
+
+        mask_values = matrix[:, mask_index]
+        binary_mask = np.isclose(mask_values, 0.0, atol=1e-6) | np.isclose(
+            mask_values, 1.0, atol=1e-6
+        )
+        if not np.all(binary_mask):
+            raise ScalingValidationError(
+                f"Validity mask {normalized_name} must contain only 0 or 1."
+            )
+        pairs[value_index] = mask_index
+
+    return pairs
+
+
 # ============================================================================
 # FITTING
 # ============================================================================
@@ -284,6 +363,7 @@ def _fit_statistics(
     *,
     method: str,
     passthrough_mask: np.ndarray,
+    validity_pairs: Optional[Mapping[int, int]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     normalized_method = str(method).strip().lower()
     if normalized_method not in SUPPORTED_SCALING_METHODS:
@@ -302,6 +382,29 @@ def _fit_statistics(
         median_absolute_deviation = np.median(np.abs(matrix - center), axis=0) * 1.4826
         raw_scale = np.where(iqr_scale > MIN_SCALE, iqr_scale, median_absolute_deviation)
 
+    # Missing Price Action and user-profile observations are encoded as zero
+    # with a matching zero validity mask. Fit their statistics only on rows
+    # where the paired mask confirms that the value is available.
+    for feature_index, mask_index in (validity_pairs or {}).items():
+        valid_rows = matrix[:, mask_index] >= 0.5
+        observed = matrix[valid_rows, feature_index]
+        if observed.size == 0:
+            center[feature_index] = 0.0
+            raw_scale[feature_index] = 0.0
+            continue
+
+        if normalized_method == "standard":
+            center[feature_index] = np.mean(observed, dtype=np.float64)
+            raw_scale[feature_index] = np.std(observed, dtype=np.float64, ddof=0)
+        else:
+            observed_median = float(np.median(observed))
+            q25 = float(np.percentile(observed, 25.0))
+            q75 = float(np.percentile(observed, 75.0))
+            iqr_scale = (q75 - q25) / 1.349
+            mad_scale = float(np.median(np.abs(observed - observed_median))) * 1.4826
+            center[feature_index] = observed_median
+            raw_scale[feature_index] = iqr_scale if iqr_scale > MIN_SCALE else mad_scale
+
     constant_mask = raw_scale <= MIN_SCALE
     scale = np.where(constant_mask, 1.0, raw_scale)
     center = np.asarray(center, dtype=np.float64)
@@ -314,6 +417,7 @@ def _fit_statistics(
     if not np.all(np.isfinite(center)) or not np.all(np.isfinite(scale)):
         raise ScalingValidationError("Fitted scaler statistics contain non-finite values.")
     return center, scale, constant_mask
+
 
 
 def fit_scaler(
@@ -350,10 +454,12 @@ def fit_scaler(
         if preserve.size != matrix.shape[1]:
             raise ScalingValidationError("Explicit passthrough mask does not match feature width.")
 
+    validity_pairs = _validity_feature_pairs(names, matrix) if names else {}
     center, scale, constant_mask = _fit_statistics(
         matrix,
         method=method,
         passthrough_mask=preserve,
+        validity_pairs=validity_pairs,
     )
     indices_hash = None
     if fit_indices is not None:
@@ -565,7 +671,7 @@ def _training_indices(dataset: Mapping[str, Any], sample_count: int) -> np.ndarr
         train,
         validation,
         test,
-        require_label_availability=(schema_kind == "MARKET_ONLY_POINT_IN_TIME"),
+        require_label_availability=schema_kind.endswith("_POINT_IN_TIME"),
     )
     return train
 
@@ -624,18 +730,37 @@ def _resolve_feature_schema(
     if any(not item for item in normalized_timeframes) or len(set(normalized_timeframes)) != len(normalized_timeframes):
         raise ScalingValidationError("feature_schema.timeframe_order contains an empty or duplicate timeframe.")
 
-    if kind == "MARKET_ONLY_POINT_IN_TIME" and normalized_timeframes:
-        observed_timeframes: list[str] = []
+    if kind and kind.endswith("_POINT_IN_TIME") and normalized_timeframes:
+        observed_market_timeframes: list[str] = []
+        observed_price_action_timeframes: list[str] = []
         for name in feature_names:
-            parts = name.split(".")
-            if len(parts) == 3 and parts[0].lower() == "market" and parts[2].startswith("feature_"):
+            parts = str(name).lower().split(".")
+            if (
+                len(parts) == 3
+                and parts[0] == "market"
+                and parts[2].startswith("feature_")
+            ):
                 timeframe = parts[1].upper()
-                if not observed_timeframes or observed_timeframes[-1] != timeframe:
-                    observed_timeframes.append(timeframe)
-        if tuple(observed_timeframes) != normalized_timeframes:
+                if timeframe not in observed_market_timeframes:
+                    observed_market_timeframes.append(timeframe)
+            elif len(parts) >= 3 and parts[0] == "price_action":
+                timeframe = parts[1].upper()
+                if timeframe not in observed_price_action_timeframes:
+                    observed_price_action_timeframes.append(timeframe)
+
+        if observed_market_timeframes and tuple(observed_market_timeframes) != normalized_timeframes:
             raise ScalingValidationError(
-                "Feature names do not follow the declared market timeframe order."
+                "Market feature names do not follow the declared timeframe order."
             )
+        if observed_price_action_timeframes and tuple(observed_price_action_timeframes) != normalized_timeframes:
+            raise ScalingValidationError(
+                "Price Action feature names do not follow the declared timeframe order."
+            )
+        if kind == "MARKET_PRICE_ACTION_USER_PROFILE_POINT_IN_TIME":
+            if not observed_market_timeframes or not observed_price_action_timeframes:
+                raise ScalingValidationError(
+                    "The combined point-in-time schema must contain market and Price Action timeframe features."
+                )
 
     return {
         "version": version,
@@ -781,6 +906,19 @@ def apply_scaler(
             float(fitted.clip_value),
         )
     transformed[:, preserve] = matrix[:, preserve]
+
+    # Preserve the historical behavior of previously serialized scalers.
+    # Schema version 3 adds mask-aware normalization for the combined inputs.
+    if fitted.schema_version >= SCALING_SCHEMA_VERSION:
+        names_for_masks = (
+            tuple(str(item) for item in feature_names)
+            if feature_names is not None
+            else fitted.feature_names
+        )
+        for feature_index, mask_index in _validity_feature_pairs(names_for_masks, matrix).items():
+            invalid_rows = matrix[:, mask_index] < 0.5
+            transformed[invalid_rows, feature_index] = 0.0
+
     if not np.all(np.isfinite(transformed)):
         raise ScalingValidationError("Scaled feature matrix contains NaN or infinity.")
     return transformed.astype(np.dtype(fitted.feature_dtype), copy=False)
@@ -800,6 +938,17 @@ def inverse_scaler(
     restored = matrix * fitted.std + fitted.mean
     preserve = fitted.passthrough_mask
     restored[:, preserve] = matrix[:, preserve]
+
+    if fitted.schema_version >= SCALING_SCHEMA_VERSION:
+        names_for_masks = (
+            tuple(str(item) for item in feature_names)
+            if feature_names is not None
+            else fitted.feature_names
+        )
+        for feature_index, mask_index in _validity_feature_pairs(names_for_masks, matrix).items():
+            invalid_rows = matrix[:, mask_index] < 0.5
+            restored[invalid_rows, feature_index] = 0.0
+
     if not np.all(np.isfinite(restored)):
         raise ScalingValidationError("Inverse-scaled matrix contains NaN or infinity.")
     return restored.astype(np.dtype(fitted.feature_dtype), copy=False)
@@ -991,7 +1140,7 @@ def transform_splits(
         train_indices,
         validation_indices,
         test_indices,
-        require_label_availability=(schema_kind == "MARKET_ONLY_POINT_IN_TIME"),
+        require_label_availability=schema_kind.endswith("_POINT_IN_TIME"),
     )
 
     return {

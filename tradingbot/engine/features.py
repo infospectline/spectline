@@ -48,6 +48,27 @@ except ImportError:
         TIMEFRAME_TO_INDEX,
     )
 
+try:
+    from engine.priceaction import (
+        PRICE_ACTION_FEATURE_NAMES,
+        PRICE_ACTION_SCHEMA_VERSION,
+        USER_PROFILE_FEATURE_NAMES,
+        PriceActionConfig,
+        analyze_multi_timeframe,
+        analyze_user_trading_profile,
+        price_action_metadata,
+    )
+except ImportError:
+    from .priceaction import (
+        PRICE_ACTION_FEATURE_NAMES,
+        PRICE_ACTION_SCHEMA_VERSION,
+        USER_PROFILE_FEATURE_NAMES,
+        PriceActionConfig,
+        analyze_multi_timeframe,
+        analyze_user_trading_profile,
+        price_action_metadata,
+    )
+
 
 # ============================================================================
 # MODULE CONFIGURATION
@@ -146,6 +167,47 @@ MARKET_STATE_FEATURE_NAMES = tuple(
     for index in range(TIMEFRAME_FEATURE_SIZE)
 ) + CALENDAR_FEATURE_NAMES
 MARKET_STATE_FEATURE_SIZE = len(MARKET_STATE_FEATURE_NAMES)
+
+# Price Action values are emitted in the stable SUPPORTED_TIMEFRAMES order.
+# Validity fields are separate numeric inputs so unavailable detectors are not
+# confused with confirmed negative observations.
+PRICE_ACTION_TIMEFRAME_FEATURE_NAMES = tuple(
+    f"price_action.{timeframe}.{feature_name}"
+    for timeframe in SUPPORTED_TIMEFRAMES
+    for feature_name in PRICE_ACTION_FEATURE_NAMES
+)
+PRICE_ACTION_TIMEFRAME_MASK_NAMES = tuple(
+    f"price_action.{timeframe}.{feature_name}.valid"
+    for timeframe in SUPPORTED_TIMEFRAMES
+    for feature_name in PRICE_ACTION_FEATURE_NAMES
+)
+PRICE_ACTION_STATE_FEATURE_NAMES = (
+    *PRICE_ACTION_TIMEFRAME_FEATURE_NAMES,
+    *PRICE_ACTION_TIMEFRAME_MASK_NAMES,
+)
+PRICE_ACTION_STATE_FEATURE_SIZE = len(PRICE_ACTION_STATE_FEATURE_NAMES)
+
+USER_PROFILE_VALUE_NAMES = tuple(
+    f"user_profile.{feature_name}"
+    for feature_name in USER_PROFILE_FEATURE_NAMES
+)
+USER_PROFILE_MASK_NAMES = tuple(
+    f"user_profile.{feature_name}.valid"
+    for feature_name in USER_PROFILE_FEATURE_NAMES
+)
+USER_PROFILE_STATE_FEATURE_NAMES = (
+    *USER_PROFILE_VALUE_NAMES,
+    *USER_PROFILE_MASK_NAMES,
+)
+USER_PROFILE_STATE_FEATURE_SIZE = len(USER_PROFILE_STATE_FEATURE_NAMES)
+
+COMBINED_MARKET_FEATURE_SCHEMA_VERSION = 1
+COMBINED_MARKET_STATE_FEATURE_NAMES = (
+    *MARKET_STATE_FEATURE_NAMES,
+    *PRICE_ACTION_STATE_FEATURE_NAMES,
+    *USER_PROFILE_STATE_FEATURE_NAMES,
+)
+COMBINED_MARKET_STATE_FEATURE_SIZE = len(COMBINED_MARKET_STATE_FEATURE_NAMES)
 
 
 # ============================================================================
@@ -952,6 +1014,293 @@ def market_state_metadata_at(
         }
 
     return metadata
+
+
+# ============================================================================
+# PRICE ACTION FEATURE EXTRACTION
+# ============================================================================
+
+def _price_action_candles_at(
+    candles_by_timeframe: Mapping[str, Sequence[Candle]] | PreparedMarketHistory,
+    target_time: int,
+) -> Tuple[PreparedMarketHistory, Dict[str, List[Candle]]]:
+    """Return closed candles only from the timeframe histories supplied by the caller.
+
+    The dataset may pass a coarse-to-fine scoped history containing the setup
+    timeframe and only the child candles selected inside its parent windows.
+    Do not expand that scope or restore other timeframe archives here.
+    """
+    prepared = prepare_market_history(candles_by_timeframe)
+    target_timestamp = _target_timestamp(target_time)
+    lookbacks = prepared.candle_count_by_timeframe
+    closed_frames = prepared.closed_candles_at(
+        target_timestamp,
+        lookbacks=lookbacks,
+    )
+
+    # Keep only timeframes that were actually supplied, ordered coarse-to-fine.
+    # Missing timeframe blocks remain zero-valued with zero validity masks in
+    # _price_action_vectors(), preserving the fixed numerical feature schema.
+    selected_timeframes = sorted(
+        prepared.loaded_timeframes,
+        key=lambda timeframe: int(TIMEFRAME_SECONDS[timeframe]),
+        reverse=True,
+    )
+    selected_frames = {
+        timeframe: closed_frames.get(timeframe, [])
+        for timeframe in selected_timeframes
+    }
+    return prepared, selected_frames
+
+
+def _normalise_manual_zones(
+    manual_zones_by_timeframe: Optional[Mapping[str, Sequence[Any]]],
+) -> Dict[str, Sequence[Any]]:
+    """Normalize manual-zone timeframe keys without changing zone records."""
+    if manual_zones_by_timeframe is None:
+        return {}
+    if not isinstance(manual_zones_by_timeframe, Mapping):
+        raise TypeError("manual_zones_by_timeframe must be a mapping or None.")
+
+    normalized: Dict[str, Sequence[Any]] = {}
+    for raw_timeframe, zones in manual_zones_by_timeframe.items():
+        timeframe = _validate_timeframe(raw_timeframe)
+        if zones is None:
+            normalized[timeframe] = ()
+        elif isinstance(zones, (str, bytes)) or not isinstance(zones, Sequence):
+            raise TypeError(f"Manual zones for {timeframe} must be a sequence.")
+        else:
+            normalized[timeframe] = zones
+    return normalized
+
+
+def price_action_analysis_at(
+    candles_by_timeframe: Mapping[str, Sequence[Candle]] | PreparedMarketHistory,
+    target_time: int,
+    *,
+    config: Optional[PriceActionConfig | Mapping[str, Any]] = None,
+    manual_zones_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
+) -> Dict[str, Any]:
+    """Analyze the supplied timeframe histories at one shared UTC cutoff.
+
+    Only candles whose close time is at or before ``target_time`` are supplied
+    to the Price Action engine. A caller may provide a coarse-to-fine scoped
+    history; this function preserves that scope and retains all validated
+    candles within each supplied archive for swing, pattern and rolling-memory
+    analysis. It does not reload or add other timeframe histories.
+    """
+    target_timestamp = _target_timestamp(target_time)
+    _, closed_frames = _price_action_candles_at(
+        candles_by_timeframe,
+        target_timestamp,
+    )
+    normalized_zones = _normalise_manual_zones(manual_zones_by_timeframe)
+    parameters = (
+        config if isinstance(config, PriceActionConfig)
+        else PriceActionConfig.from_mapping(config)
+    )
+
+    return analyze_multi_timeframe(
+        closed_frames,
+        calculated_at=target_timestamp,
+        config=parameters,
+        manual_zones_by_timeframe=normalized_zones,
+    )
+
+
+def _price_action_vectors(
+    analysis: Mapping[str, Any],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Flatten timeframe Price Action values and masks in stable schema order."""
+    timeframe_results = analysis.get("timeframes", {})
+    if not isinstance(timeframe_results, Mapping):
+        raise TypeError("Price Action analysis is missing its timeframe results.")
+
+    values: List[float] = []
+    masks: List[float] = []
+    expected_size = len(PRICE_ACTION_FEATURE_NAMES)
+
+    for timeframe in SUPPORTED_TIMEFRAMES:
+        result = timeframe_results.get(timeframe)
+        if result is None:
+            values.extend([0.0] * expected_size)
+            masks.extend([0.0] * expected_size)
+            continue
+
+        raw_values = np.asarray(
+            result.get("feature_vector", []),
+            dtype=np.float32,
+        ).reshape(-1)
+        raw_masks = np.asarray(
+            result.get("feature_mask", []),
+            dtype=np.float32,
+        ).reshape(-1)
+        if raw_values.shape != (expected_size,) or raw_masks.shape != (expected_size,):
+            raise RuntimeError(
+                f"Price Action output for {timeframe} does not match its feature schema."
+            )
+        if not np.all(np.isfinite(raw_values)) or not np.all(np.isfinite(raw_masks)):
+            raise ValueError(f"Price Action output for {timeframe} contains non-finite values.")
+        if np.any((raw_masks < 0.0) | (raw_masks > 1.0)):
+            raise ValueError(f"Price Action validity mask for {timeframe} is outside [0, 1].")
+
+        values.extend(float(value) for value in raw_values)
+        masks.extend(float(value) for value in raw_masks)
+
+    return (
+        np.asarray(values, dtype=np.float32),
+        np.asarray(masks, dtype=np.float32),
+    )
+
+
+def price_action_state_at(
+    candles_by_timeframe: Mapping[str, Sequence[Candle]] | PreparedMarketHistory,
+    target_time: int,
+    *,
+    config: Optional[PriceActionConfig | Mapping[str, Any]] = None,
+    manual_zones_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
+) -> np.ndarray:
+    """Build a fixed-width Price Action value-and-validity feature vector."""
+    analysis = price_action_analysis_at(
+        candles_by_timeframe,
+        target_time,
+        config=config,
+        manual_zones_by_timeframe=manual_zones_by_timeframe,
+    )
+    values, masks = _price_action_vectors(analysis)
+    result = np.concatenate((values, masks)).astype(np.float32, copy=False)
+
+    if result.shape != (PRICE_ACTION_STATE_FEATURE_SIZE,):
+        raise RuntimeError(
+            f"Price Action state has shape {result.shape}; "
+            f"expected ({PRICE_ACTION_STATE_FEATURE_SIZE},)."
+        )
+    if not np.all(np.isfinite(result)):
+        raise ValueError("Price Action state contains NaN or infinity.")
+    return result
+
+
+def user_profile_state_at(
+    manual_trades: Optional[Sequence[Any]],
+    candles_by_timeframe: Mapping[str, Sequence[Candle]] | PreparedMarketHistory,
+    target_time: int,
+    *,
+    config: Optional[PriceActionConfig | Mapping[str, Any]] = None,
+) -> np.ndarray:
+    """Build the numeric user trading profile using trades known by the cutoff.
+
+    The Price Action profile separates observed trading preferences from
+    realized performance. The Price Action engine excludes future trades and
+    outcomes that had not completed by ``target_time``.
+    """
+    target_timestamp = _target_timestamp(target_time)
+    _, closed_frames = _price_action_candles_at(
+        candles_by_timeframe,
+        target_timestamp,
+    )
+    trades = () if manual_trades is None else manual_trades
+    profile = analyze_user_trading_profile(
+        trades,
+        closed_frames,
+        calculated_at=target_timestamp,
+        config=config,
+    )
+    preferences = profile.get("preferences", {})
+    values = np.asarray(
+        preferences.get("feature_vector", []),
+        dtype=np.float32,
+    ).reshape(-1)
+    masks = np.asarray(
+        preferences.get("feature_mask", []),
+        dtype=np.float32,
+    ).reshape(-1)
+    expected_size = len(USER_PROFILE_FEATURE_NAMES)
+    if values.shape != (expected_size,) or masks.shape != (expected_size,):
+        raise RuntimeError("User profile output does not match its feature schema.")
+    if not np.all(np.isfinite(values)) or not np.all(np.isfinite(masks)):
+        raise ValueError("User profile output contains NaN or infinity.")
+    if np.any((masks < 0.0) | (masks > 1.0)):
+        raise ValueError("User profile validity mask is outside [0, 1].")
+
+    result = np.concatenate((values, masks)).astype(np.float32, copy=False)
+    if result.shape != (USER_PROFILE_STATE_FEATURE_SIZE,):
+        raise RuntimeError(
+            f"User profile state has shape {result.shape}; "
+            f"expected ({USER_PROFILE_STATE_FEATURE_SIZE},)."
+        )
+    return result
+
+
+def combined_market_state_at(
+    candles_by_timeframe: Mapping[str, Sequence[Candle]] | PreparedMarketHistory,
+    target_time: int,
+    *,
+    manual_trades: Optional[Sequence[Any]] = None,
+    config: Optional[PriceActionConfig | Mapping[str, Any]] = None,
+    manual_zones_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
+) -> np.ndarray:
+    """Build the combined market, Price Action and user-profile feature vector.
+
+    The existing ``market_state_at`` contract remains unchanged. This separate
+    entry point is intended for the subsequent dataset and model integration.
+    """
+    prepared = prepare_market_history(candles_by_timeframe)
+    target_timestamp = _target_timestamp(target_time)
+
+    market_vector = market_state_at(prepared, target_timestamp)
+    price_action_vector = price_action_state_at(
+        prepared,
+        target_timestamp,
+        config=config,
+        manual_zones_by_timeframe=manual_zones_by_timeframe,
+    )
+    user_profile_vector = user_profile_state_at(
+        () if manual_trades is None else manual_trades,
+        prepared,
+        target_timestamp,
+        config=config,
+    )
+
+    result = np.concatenate(
+        (market_vector, price_action_vector, user_profile_vector)
+    ).astype(np.float32, copy=False)
+    if result.shape != (COMBINED_MARKET_STATE_FEATURE_SIZE,):
+        raise RuntimeError(
+            f"Combined market state has shape {result.shape}; "
+            f"expected ({COMBINED_MARKET_STATE_FEATURE_SIZE},)."
+        )
+    if not np.all(np.isfinite(result)):
+        raise ValueError("Combined market state contains NaN or infinity.")
+    return result
+
+
+def combined_market_state_metadata_at(
+    candles_by_timeframe: Mapping[str, Sequence[Candle]] | PreparedMarketHistory,
+    target_time: int,
+    *,
+    config: Optional[PriceActionConfig | Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Return versioned feature metadata for the combined numeric input."""
+    target_timestamp = _target_timestamp(target_time)
+    parameters = (
+        config if isinstance(config, PriceActionConfig)
+        else PriceActionConfig.from_mapping(config)
+    )
+    return {
+        "target_time": target_timestamp,
+        "combined_feature_schema_version": COMBINED_MARKET_FEATURE_SCHEMA_VERSION,
+        "feature_names": list(COMBINED_MARKET_STATE_FEATURE_NAMES),
+        "feature_count": COMBINED_MARKET_STATE_FEATURE_SIZE,
+        "market_feature_names": list(MARKET_STATE_FEATURE_NAMES),
+        "market_feature_count": MARKET_STATE_FEATURE_SIZE,
+        "price_action_schema_version": PRICE_ACTION_SCHEMA_VERSION,
+        "price_action_feature_names": list(PRICE_ACTION_STATE_FEATURE_NAMES),
+        "price_action_feature_count": PRICE_ACTION_STATE_FEATURE_SIZE,
+        "user_profile_feature_names": list(USER_PROFILE_STATE_FEATURE_NAMES),
+        "user_profile_feature_count": USER_PROFILE_STATE_FEATURE_SIZE,
+        "price_action": price_action_metadata(parameters),
+        "market_history": market_state_metadata_at(candles_by_timeframe, target_timestamp),
+    }
 
 
 # ============================================================================
@@ -2064,6 +2413,17 @@ __all__ = [
     "CALENDAR_FEATURE_NAMES",
     "MARKET_STATE_FEATURE_NAMES",
     "MARKET_STATE_FEATURE_SIZE",
+    "PRICE_ACTION_TIMEFRAME_FEATURE_NAMES",
+    "PRICE_ACTION_TIMEFRAME_MASK_NAMES",
+    "PRICE_ACTION_STATE_FEATURE_NAMES",
+    "PRICE_ACTION_STATE_FEATURE_SIZE",
+    "USER_PROFILE_VALUE_NAMES",
+    "USER_PROFILE_MASK_NAMES",
+    "USER_PROFILE_STATE_FEATURE_NAMES",
+    "USER_PROFILE_STATE_FEATURE_SIZE",
+    "COMBINED_MARKET_FEATURE_SCHEMA_VERSION",
+    "COMBINED_MARKET_STATE_FEATURE_NAMES",
+    "COMBINED_MARKET_STATE_FEATURE_SIZE",
     "SETUP_PRICE_TARGET_FIELDS",
     "SETUP_PRICE_TARGET_SIZE",
     "PIVOT_FEATURE_FIELDS",
@@ -2074,6 +2434,11 @@ __all__ = [
     "prepare_market_history",
     "market_state_at",
     "market_state_metadata_at",
+    "price_action_analysis_at",
+    "price_action_state_at",
+    "user_profile_state_at",
+    "combined_market_state_at",
+    "combined_market_state_metadata_at",
     "current_price_at",
     "atr_at",
     "setup_target_vector",

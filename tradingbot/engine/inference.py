@@ -1,4 +1,4 @@
-"""Point-in-time-safe inference for autonomous Spectline trading models."""
+"""Point-in-time-safe combined market and Price Action inference for Spectline models."""
 
 from __future__ import annotations
 
@@ -84,7 +84,7 @@ except ImportError:
 # MODULE CONFIGURATION
 # ============================================================================
 
-INFERENCE_SCHEMA_VERSION = 2
+INFERENCE_SCHEMA_VERSION = 3
 MODEL_TARGET_SCHEMA = getattr(
     settings_engine,
     "MODEL_TARGET_SCHEMA",
@@ -425,6 +425,25 @@ def _checkpoint_metadata(checkpoint: Mapping[str, Any]) -> Dict[str, Any]:
         or ""
     ).strip().lower()
 
+    feature_schema = summary.get("feature_schema", checkpoint.get("feature_schema", {}))
+    feature_schema = dict(feature_schema) if isinstance(feature_schema, Mapping) else {}
+    price_action_contract = summary.get("price_action_contract", feature_schema.get("price_action", {}))
+    price_action_contract = dict(price_action_contract) if isinstance(price_action_contract, Mapping) else {}
+    price_action_dictionary = summary.get(
+        "price_action_dictionary",
+        price_action_contract.get("dictionary", checkpoint.get("price_action_dictionary", {})),
+    )
+    price_action_dictionary = dict(price_action_dictionary) if isinstance(price_action_dictionary, Mapping) else {}
+    price_action_parameters = summary.get(
+        "price_action_parameters",
+        price_action_contract.get("parameters", checkpoint.get("price_action_parameters", {})),
+    )
+    price_action_parameters = dict(price_action_parameters) if isinstance(price_action_parameters, Mapping) else {}
+    user_profile_schema = summary.get("user_profile_schema", checkpoint.get("user_profile_schema", {}))
+    user_profile_schema = dict(user_profile_schema) if isinstance(user_profile_schema, Mapping) else {}
+    user_profile_snapshot = summary.get("user_profile_snapshot", checkpoint.get("user_profile_snapshot", {}))
+    user_profile_snapshot = dict(user_profile_snapshot) if isinstance(user_profile_snapshot, Mapping) else {}
+
     return {
         "identity": dict(checkpoint.get("identity", {})) if isinstance(checkpoint.get("identity"), Mapping) else {},
         "market": str(checkpoint.get("market", "")).strip().upper(),
@@ -435,6 +454,30 @@ def _checkpoint_metadata(checkpoint: Mapping[str, Any]) -> Dict[str, Any]:
         "model_format_version": checkpoint.get("model_format_version", checkpoint.get("format_version")),
         "feature_names": feature_names,
         "feature_schema_hash": schema_hash,
+        "feature_schema": feature_schema,
+        "price_action_contract": price_action_contract,
+        "price_action_dictionary": price_action_dictionary,
+        "price_action_dictionary_version": summary.get(
+            "price_action_dictionary_version", price_action_dictionary.get("version")
+        ),
+        "price_action_schema_version": summary.get(
+            "price_action_schema_version", price_action_dictionary.get("schema_version")
+        ),
+        "price_action_contract_sha256": summary.get(
+            "price_action_contract_sha256", feature_schema.get("price_action_contract_sha256")
+        ),
+        "price_action_parameters": price_action_parameters,
+        "user_profile_schema": user_profile_schema,
+        "user_profile_snapshot": user_profile_snapshot,
+        "timeframe_order": tuple(
+            str(item).strip().upper()
+            for item in (
+                checkpoint.get("timeframe_order")
+                or feature_schema.get("timeframe_order")
+                or summary.get("input_timeframes")
+                or ()
+            )
+        ),
         "input_size": int(checkpoint.get("input_size", 0) or 0),
         "trained_at": checkpoint.get("trained_at") or summary.get("trained_at"),
         "action_confidence_threshold": checkpoint.get(
@@ -457,6 +500,7 @@ def _validate_loaded_model_contract(
     checkpoint: Mapping[str, Any],
     identity_data: Mapping[str, str],
 ) -> Dict[str, Any]:
+    """Validate the model, scaler and complete combined feature contract."""
     if not isinstance(checkpoint, Mapping):
         raise InferenceModelError("Model checkpoint is not a mapping.")
     metadata = _checkpoint_metadata(checkpoint)
@@ -472,17 +516,185 @@ def _validate_loaded_model_contract(
     if not isinstance(model, model_engine.TradingMicroModel):
         raise InferenceModelError("Loaded checkpoint does not contain TradingMicroModel.")
 
-    expected_names = tuple(str(item) for item in features_engine.MARKET_STATE_FEATURE_NAMES)
+    expected_names = tuple(str(item) for item in features_engine.COMBINED_MARKET_STATE_FEATURE_NAMES)
     feature_names = metadata["feature_names"]
     if feature_names != expected_names:
         raise InferenceModelError(
-            "The current market feature order does not match the feature order embedded in the model."
+            "The current combined market/Price Action/user-profile feature order does not match the model."
         )
     calculated_hash = _feature_schema_hash(feature_names)
     if metadata["feature_schema_hash"] != calculated_hash:
         raise InferenceModelError("Model feature schema hash does not match its ordered feature names.")
     if metadata["input_size"] != len(feature_names) or int(model.input_size) != len(feature_names):
-        raise InferenceModelError("Model input width does not match its feature schema.")
+        raise InferenceModelError("Model input width does not match its combined feature schema.")
+
+    feature_schema = metadata.get("feature_schema")
+    if not isinstance(feature_schema, Mapping):
+        raise InferenceModelError("Model checkpoint is missing its combined feature schema metadata.")
+    if str(feature_schema.get("kind", "")).strip().upper() != "MARKET_PRICE_ACTION_USER_PROFILE_POINT_IN_TIME":
+        raise InferenceModelError("Model checkpoint does not declare the combined point-in-time feature schema.")
+    try:
+        schema_version = int(feature_schema.get("version", -1))
+        schema_count = int(feature_schema.get("feature_count", -1))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise InferenceModelError("Combined feature schema version or feature count is invalid.") from error
+    if schema_version != int(features_engine.COMBINED_MARKET_FEATURE_SCHEMA_VERSION):
+        raise InferenceModelError("Combined feature schema version does not match the runtime implementation.")
+    schema_names = tuple(str(item) for item in feature_schema.get("feature_names", ()))
+    if schema_count != len(feature_names) or schema_names != feature_names:
+        raise InferenceModelError("Combined feature schema names or width do not match the model.")
+    if str(feature_schema.get("sha256", "")).strip().lower() != calculated_hash:
+        raise InferenceModelError("Combined feature schema hash does not match its ordered feature names.")
+
+    timeframe_order = tuple(str(item).strip().upper() for item in feature_schema.get("timeframe_order", ()))
+    if timeframe_order != _supported_timeframes() or metadata.get("timeframe_order") != timeframe_order:
+        raise InferenceModelError("Model timeframe order does not match the runtime feature contract.")
+
+    components = feature_schema.get("components")
+    if not isinstance(components, Mapping):
+        raise InferenceModelError("Combined feature schema is missing component definitions.")
+    expected_components = {
+        "market": int(features_engine.MARKET_STATE_FEATURE_SIZE),
+        "price_action": int(features_engine.PRICE_ACTION_STATE_FEATURE_SIZE),
+        "user_profile": int(features_engine.USER_PROFILE_STATE_FEATURE_SIZE),
+    }
+    for component_name, expected_count in expected_components.items():
+        component = components.get(component_name)
+        if not isinstance(component, Mapping):
+            raise InferenceModelError(f"Combined feature schema is missing the {component_name} component.")
+        try:
+            declared_count = int(component.get("feature_count", -1))
+        except (TypeError, ValueError, OverflowError) as error:
+            raise InferenceModelError(f"The {component_name} feature count is invalid.") from error
+        if declared_count != expected_count:
+            raise InferenceModelError(f"The {component_name} feature count does not match the runtime schema.")
+
+    price_action_contract = metadata.get("price_action_contract")
+    schema_contract = feature_schema.get("price_action")
+    if not isinstance(price_action_contract, Mapping) or not isinstance(schema_contract, Mapping):
+        raise InferenceModelError("Model checkpoint is missing its Price Action dictionary contract.")
+
+    price_component = components.get("price_action", {})
+    try:
+        price_schema_version = int(price_component.get("schema_version", -1))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise InferenceModelError("Price Action component schema version is invalid.") from error
+    if price_schema_version != int(features_engine.PRICE_ACTION_SCHEMA_VERSION):
+        raise InferenceModelError("Price Action component schema version does not match the runtime implementation.")
+
+    contract_pa_names = tuple(str(item) for item in price_action_contract.get("feature_names", ()))
+    runtime_pa_names = tuple(str(item) for item in features_engine.PRICE_ACTION_FEATURE_NAMES)
+    contract_profile_names = tuple(
+        str(item) for item in price_action_contract.get("user_profile_feature_names", ())
+    )
+    runtime_profile_names = tuple(str(item) for item in features_engine.USER_PROFILE_FEATURE_NAMES)
+    if contract_pa_names != runtime_pa_names:
+        raise InferenceModelError("Price Action dictionary feature order does not match the runtime implementation.")
+    if contract_profile_names != runtime_profile_names:
+        raise InferenceModelError("User-profile dictionary feature order does not match the runtime implementation.")
+    if int(price_action_contract.get("feature_count", -1)) != len(runtime_pa_names):
+        raise InferenceModelError("Price Action dictionary feature count does not match the runtime implementation.")
+    if int(price_action_contract.get("user_profile_feature_count", -1)) != len(runtime_profile_names):
+        raise InferenceModelError("User-profile dictionary feature count does not match the runtime implementation.")
+
+    user_component = components.get("user_profile", {})
+    if user_component.get("performance_in_features") is not False:
+        raise InferenceModelError("User-profile performance outcomes must remain outside model input features.")
+    if str(user_component.get("scope", "")).strip().upper() != "PREFERENCES_FROM_PRIOR_MANUAL_TRADES":
+        raise InferenceModelError("User-profile component must use preferences from prior manual trades.")
+
+    contract_hash = hashlib.sha256(
+        json.dumps(
+            dict(price_action_contract),
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    schema_contract_hash = hashlib.sha256(
+        json.dumps(
+            dict(schema_contract),
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    if contract_hash != schema_contract_hash:
+        raise InferenceModelError("Checkpoint Price Action contract differs from the dataset feature schema.")
+    declared_contract_hash = str(
+        metadata.get("price_action_contract_sha256")
+        or feature_schema.get("price_action_contract_sha256")
+        or ""
+    ).strip().lower()
+    if not declared_contract_hash or declared_contract_hash != contract_hash:
+        raise InferenceModelError("Price Action contract SHA-256 does not match the stored dictionary and parameters.")
+
+    dictionary = metadata.get("price_action_dictionary")
+    if not isinstance(dictionary, Mapping):
+        raise InferenceModelError("Checkpoint Price Action dictionary is missing.")
+    if dictionary != price_action_contract.get("dictionary"):
+        raise InferenceModelError("Checkpoint Price Action dictionary differs from its stored contract.")
+    if dictionary.get("numeric_only") is not True:
+        raise InferenceModelError("Price Action dictionary must declare numeric_only=true.")
+    if dictionary.get("patterns_are_trade_signals") is not False:
+        raise InferenceModelError("Price Action patterns must remain descriptive, not trade signals.")
+    if dictionary.get("causal_only") is not True:
+        raise InferenceModelError("Price Action dictionary must declare causal_only=true.")
+    try:
+        dictionary_schema_version = int(dictionary.get("schema_version", -1))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise InferenceModelError("Price Action dictionary schema version is invalid.") from error
+    if dictionary_schema_version != int(features_engine.PRICE_ACTION_SCHEMA_VERSION):
+        raise InferenceModelError("Price Action dictionary schema version does not match the runtime implementation.")
+    if str(metadata.get("price_action_dictionary_version", "")) != str(dictionary.get("version", "")):
+        raise InferenceModelError("Price Action dictionary version metadata is inconsistent.")
+
+    parameters = metadata.get("price_action_parameters")
+    if not isinstance(parameters, Mapping) or dict(parameters) != dict(price_action_contract.get("parameters", {})):
+        raise InferenceModelError("Price Action parameters differ from the stored model contract.")
+    try:
+        features_engine.PriceActionConfig.from_mapping(parameters)
+    except Exception as error:
+        raise InferenceModelError("Stored Price Action parameters are not supported by this runtime.") from error
+
+    user_profile_schema = metadata.get("user_profile_schema")
+    if not isinstance(user_profile_schema, Mapping):
+        raise InferenceModelError("Model checkpoint is missing its user-profile schema.")
+    expected_profile_values = tuple(str(item) for item in features_engine.USER_PROFILE_VALUE_NAMES)
+    expected_profile_masks = tuple(str(item) for item in features_engine.USER_PROFILE_MASK_NAMES)
+    if tuple(str(item) for item in user_profile_schema.get("value_feature_names", ())) != expected_profile_values:
+        raise InferenceModelError("User-profile value feature order does not match the runtime schema.")
+    if tuple(str(item) for item in user_profile_schema.get("mask_feature_names", ())) != expected_profile_masks:
+        raise InferenceModelError("User-profile validity-mask order does not match the runtime schema.")
+    if tuple(str(item) for item in user_profile_schema.get("feature_names", ())) != runtime_profile_names:
+        raise InferenceModelError("User-profile feature dictionary order does not match the runtime schema.")
+    if int(user_profile_schema.get("feature_count", -1)) != int(features_engine.USER_PROFILE_STATE_FEATURE_SIZE):
+        raise InferenceModelError("User-profile schema feature count does not match the runtime schema.")
+    if str(user_profile_schema.get("cutoff_policy", "")).strip().upper() != "PRIOR_TRADES_STRICTLY_BEFORE_DECISION_TIME":
+        raise InferenceModelError("User-profile schema has an incompatible point-in-time cutoff policy.")
+    if str(user_profile_schema.get("scope", "")).strip().upper() != "PREFERENCES_FROM_PRIOR_MANUAL_TRADES":
+        raise InferenceModelError("User-profile schema scope is incompatible.")
+    if user_profile_schema.get("performance_in_features") is not False:
+        raise InferenceModelError("User-profile performance must remain separate from model inputs.")
+
+    profile_snapshot = metadata.get("user_profile_snapshot")
+    if not isinstance(profile_snapshot, Mapping):
+        raise InferenceModelError("Model checkpoint is missing the trained user-profile snapshot.")
+    if tuple(str(item) for item in profile_snapshot.get("feature_names", ())) != expected_profile_values:
+        raise InferenceModelError("Stored user-profile snapshot feature order does not match the model.")
+    if str(profile_snapshot.get("cutoff_policy", "")).strip().upper() != "PRIOR_TRADES_STRICTLY_BEFORE_DECISION_TIME":
+        raise InferenceModelError("Stored user-profile snapshot has an incompatible chronology policy.")
+    if str(profile_snapshot.get("scope", "")).strip().upper() != "PREFERENCES_ONLY_PERFORMANCE_REMAINS_SEPARATE":
+        raise InferenceModelError("Stored user-profile snapshot mixes preferences with performance outcomes.")
+    if profile_snapshot.get("performance_in_features") is not False:
+        raise InferenceModelError("Stored user-profile snapshot must exclude performance outcomes.")
+    for field_name in ("values", "validity"):
+        if not isinstance(profile_snapshot.get(field_name), Mapping):
+            raise InferenceModelError(f"Stored user-profile snapshot is missing {field_name}.")
 
     scaler_names = tuple(str(item) for item in getattr(scaler, "feature_names", ()) or ())
     if scaler_names != feature_names:
@@ -496,8 +708,8 @@ def _validate_loaded_model_contract(
     if str(getattr(scaler, "feature_schema_hash", "")).strip().lower() != calculated_hash:
         raise InferenceModelError("Scaler feature schema hash does not match the model.")
 
-    timeframe_order = tuple(str(item).strip().upper() for item in getattr(scaler, "timeframe_order", ()))
-    if timeframe_order != _supported_timeframes():
+    scaler_timeframes = tuple(str(item).strip().upper() for item in getattr(scaler, "timeframe_order", ()))
+    if scaler_timeframes != _supported_timeframes():
         raise InferenceModelError("Scaler timeframe order does not match the runtime feature contract.")
     if str(getattr(scaler, "feature_dtype", "")).strip().lower() != "float32":
         raise InferenceModelError("Embedded scaler feature dtype must be float32.")
@@ -515,6 +727,7 @@ def _validate_loaded_model_contract(
 
     metadata["feature_count"] = len(feature_names)
     metadata["feature_schema_hash"] = calculated_hash
+    metadata["feature_schema_kind"] = str(feature_schema.get("kind", ""))
     metadata["action_classes"] = list(getattr(model, "action_classes", ()))
     metadata["price_target_fields"] = list(getattr(model, "price_target_fields", ()))
     metadata["price_target_units"] = str(getattr(model, "price_target_units", ""))
@@ -571,6 +784,65 @@ def load_approved_model(
     metadata["model_filename"] = Path(str(metadata.get("loaded_from") or model_filename or "")).name or model_filename
     metadata["checkpoint"] = dict(checkpoint)
     return model, scaler, metadata
+
+
+# ============================================================================
+# TRAINED USER PROFILE
+# ============================================================================
+
+def _profile_vector_from_snapshot(
+    metadata: Mapping[str, Any],
+    decision_time: int,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Rebuild the raw user-preference vector stored in the selected checkpoint."""
+    snapshot = metadata.get("user_profile_snapshot")
+    if not isinstance(snapshot, Mapping):
+        raise InferenceModelError("The selected model has no valid user-profile snapshot.")
+
+    try:
+        snapshot_time = int(snapshot.get("decision_time"))
+        source_trade_count = int(snapshot.get("input_trade_count"))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise InferenceModelError("The stored user-profile snapshot has invalid timing metadata.") from error
+    if snapshot_time < 0 or source_trade_count < 0:
+        raise InferenceModelError("The stored user-profile snapshot has negative metadata values.")
+    if int(decision_time) < snapshot_time:
+        raise InferenceChronologyError(
+            "The requested decision time precedes the user-profile snapshot stored in this model. "
+            "A historical prediction cannot use a profile learned from later trades."
+        )
+
+    value_names = tuple(str(item) for item in features_engine.USER_PROFILE_VALUE_NAMES)
+    values_source = snapshot.get("values")
+    validity_source = snapshot.get("validity")
+    if not isinstance(values_source, Mapping) or not isinstance(validity_source, Mapping):
+        raise InferenceModelError("The stored user-profile snapshot is missing values or validity masks.")
+
+    values: list[float] = []
+    masks: list[float] = []
+    for full_name in value_names:
+        short_name = full_name.removeprefix("user_profile.")
+        raw_mask = validity_source.get(short_name)
+        if not isinstance(raw_mask, bool):
+            raise InferenceModelError(f"User-profile validity value {short_name!r} is invalid.")
+        raw_value = _finite_float(values_source.get(short_name), full_name)
+        if raw_value is None:
+            raise InferenceModelError(f"User-profile value {short_name!r} is not finite numeric data.")
+        values.append(float(raw_value) if raw_mask else 0.0)
+        masks.append(1.0 if raw_mask else 0.0)
+
+    vector = np.asarray(values + masks, dtype=np.float32)
+    expected_size = int(features_engine.USER_PROFILE_STATE_FEATURE_SIZE)
+    if vector.shape != (expected_size,) or not np.all(np.isfinite(vector)):
+        raise InferenceModelError("Stored user-profile vector does not match the runtime feature schema.")
+
+    return vector, {
+        "snapshot_decision_time": snapshot_time,
+        "source_trade_count": source_trade_count,
+        "valid_feature_count": int(sum(masks)),
+        "cutoff_policy": str(snapshot.get("cutoff_policy", "")),
+        "scope": str(snapshot.get("scope", "")),
+    }
 
 
 # ============================================================================
@@ -634,8 +906,13 @@ def build_market_feature_row(
     *,
     market: Optional[str] = None,
     identity: Any = None,
+    model_version_id: Optional[str] = None,
+    model_filename: Optional[str] = None,
+    require_approved: bool = True,
+    manual_zones_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
+    _model_context: Optional[Tuple[Any, Any, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Build the fixed-width market-only feature row using candles closed by T."""
+    """Build the combined market, Price Action and trained user-profile row."""
     _required_modules()
     decision_timestamp = _parse_timestamp(target_time)
     if decision_timestamp is None:
@@ -644,6 +921,33 @@ def build_market_feature_row(
     if decision_timestamp > now + MAX_FUTURE_PREDICTION_SKEW_SECONDS:
         raise InferenceChronologyError("target_time cannot be materially later than current UTC time.")
 
+    if identity is None:
+        raise InferenceValidationError(
+            "A complete TradingBot identity is required to load the model's trained user profile."
+        )
+    supplied_identity = _identity_payload(identity)
+    normalized_market = normalize_market(market) if market is not None else supplied_identity["market"]
+    resolved_identity = _resolve_identity(normalized_market, identity=identity)
+    identity_data = _identity_payload(resolved_identity)
+    if normalized_market != identity_data["market"]:
+        raise InferenceValidationError("Feature market does not match the supplied TradingBot identity.")
+
+    if _model_context is None:
+        if model_version_id is not None and model_filename is not None:
+            raise InferenceValidationError("Specify model_version_id or model_filename, not both.")
+        model_context = load_approved_model(
+            normalized_market,
+            identity=resolved_identity,
+            model_version_id=model_version_id,
+            model_filename=model_filename,
+            require_approved=require_approved,
+        )
+    else:
+        if not isinstance(_model_context, tuple) or len(_model_context) != 3:
+            raise InferenceModelError("The internal model context is invalid.")
+        model_context = _model_context
+    _, _, model_metadata = model_context
+
     normalized_frames, candle_reports = _normalize_candle_map(candles_by_timeframe)
     visible_frames, point_in_time_metadata = _cut_candles_at(normalized_frames, decision_timestamp)
     if not any(visible_frames.values()):
@@ -651,31 +955,62 @@ def build_market_feature_row(
             "No fully closed historical candles are available at the requested decision time."
         )
 
+    price_action_parameters = model_metadata.get("price_action_parameters")
+    if not isinstance(price_action_parameters, Mapping):
+        raise InferenceModelError("The selected model has no valid Price Action parameter contract.")
+
     try:
-        feature_vector = np.asarray(
+        market_vector = np.asarray(
             features_engine.market_state_at(visible_frames, decision_timestamp),
             dtype=np.float32,
         ).reshape(-1)
-        feature_metadata = features_engine.market_state_metadata_at(
-            visible_frames,
+        price_action_vector = np.asarray(
+            features_engine.price_action_state_at(
+                visible_frames,
+                decision_timestamp,
+                config=price_action_parameters,
+                manual_zones_by_timeframe=manual_zones_by_timeframe,
+            ),
+            dtype=np.float32,
+        ).reshape(-1)
+        user_profile_vector, user_profile_metadata = _profile_vector_from_snapshot(
+            model_metadata,
             decision_timestamp,
         )
-        reference_price = features_engine.current_price_at(
+        feature_metadata = features_engine.combined_market_state_metadata_at(
             visible_frames,
             decision_timestamp,
+            config=price_action_parameters,
         )
+        reference_price = features_engine.current_price_at(visible_frames, decision_timestamp)
         atr_value = features_engine.atr_at(visible_frames, decision_timestamp)
+    except InferenceError:
+        raise
     except Exception as error:
-        raise InferenceValidationError("Could not build point-in-time market features.") from error
+        raise InferenceValidationError(
+            "Could not build point-in-time combined market and Price Action features."
+        ) from error
 
-    feature_names = tuple(str(item) for item in features_engine.MARKET_STATE_FEATURE_NAMES)
-    expected_size = int(features_engine.MARKET_STATE_FEATURE_SIZE)
-    if feature_vector.shape != (expected_size,) or feature_vector.size != len(feature_names):
-        raise InferenceModelError(
-            f"Market feature vector has width {feature_vector.size}; expected {expected_size}."
-        )
+    feature_vector = np.concatenate(
+        (market_vector, price_action_vector, user_profile_vector)
+    ).astype(np.float32, copy=False)
+    feature_names = tuple(str(item) for item in features_engine.COMBINED_MARKET_STATE_FEATURE_NAMES)
+    expected_size = int(features_engine.COMBINED_MARKET_STATE_FEATURE_SIZE)
+    if (
+        market_vector.shape != (int(features_engine.MARKET_STATE_FEATURE_SIZE),)
+        or price_action_vector.shape != (int(features_engine.PRICE_ACTION_STATE_FEATURE_SIZE),)
+        or user_profile_vector.shape != (int(features_engine.USER_PROFILE_STATE_FEATURE_SIZE),)
+        or feature_vector.shape != (expected_size,)
+        or len(feature_names) != expected_size
+    ):
+        raise InferenceModelError("Combined feature vector does not match the runtime schema dimensions.")
     if not np.all(np.isfinite(feature_vector)):
-        raise InferenceValidationError("Market feature vector contains NaN or infinite values.")
+        raise InferenceValidationError("Combined feature vector contains NaN or infinite values.")
+
+    schema_hash = _feature_schema_hash(feature_names)
+    expected_model_hash = str(model_metadata.get("feature_schema_hash", "")).strip().lower()
+    if schema_hash != expected_model_hash:
+        raise InferenceModelError("Runtime combined feature order does not match the selected model.")
 
     reference_value = _finite_float(reference_price, "reference_price")
     atr = _finite_float(atr_value, "atr")
@@ -694,14 +1029,31 @@ def build_market_feature_row(
                 f"The {timeframe} feature metadata references a future candle."
             )
 
-    identity_data = _identity_payload(identity) if identity is not None else None
-    normalized_market = normalize_market(market) if market is not None else (
-        identity_data["market"] if identity_data else None
-    )
-    if identity_data is not None and normalized_market != identity_data["market"]:
-        raise InferenceValidationError("Feature market does not match the supplied TradingBot identity.")
+    feature_metadata = dict(feature_metadata)
+    feature_metadata.update({
+        "schema_kind": str(model_metadata.get("feature_schema_kind", "MARKET_PRICE_ACTION_USER_PROFILE_POINT_IN_TIME")),
+        "feature_schema_version": int(features_engine.COMBINED_MARKET_FEATURE_SCHEMA_VERSION),
+        "feature_schema_hash": schema_hash,
+        "feature_count": int(feature_vector.size),
+        "timeframe_order": list(_supported_timeframes()),
+        "latest_closed_candle_close_time_by_timeframe": latest_closed_by_timeframe,
+        "timeframes": point_in_time_metadata["timeframes"],
+        "future_candles_excluded": int(point_in_time_metadata["future_candles_excluded"]),
+        "candle_quality": candle_reports,
+        "price_source": "LAST_CLOSED_CANDLE",
+        "atr_source": "POINT_IN_TIME_ATR",
+        "price_action_dictionary_version": model_metadata.get("price_action_dictionary_version"),
+        "price_action_schema_version": model_metadata.get("price_action_schema_version"),
+        "price_action_contract_sha256": model_metadata.get("price_action_contract_sha256"),
+        "price_action_parameters": dict(price_action_parameters),
+        "user_profile_snapshot": user_profile_metadata,
+        "manual_zone_count": sum(
+            len(zones)
+            for zones in (manual_zones_by_timeframe or {}).values()
+            if isinstance(zones, Sequence) and not isinstance(zones, (str, bytes))
+        ),
+    })
 
-    schema_hash = _feature_schema_hash(feature_names)
     return {
         "market": normalized_market,
         "identity": identity_data,
@@ -712,19 +1064,7 @@ def build_market_feature_row(
         "feature_schema_hash": schema_hash,
         "reference_price": float(reference_value),
         "atr": float(atr),
-        "feature_metadata": {
-            "schema_kind": "MARKET_ONLY_POINT_IN_TIME",
-            "schema_version": int(getattr(features_engine, "MARKET_FEATURE_SCHEMA_VERSION", 1)),
-            "feature_count": int(feature_vector.size),
-            "feature_schema_hash": schema_hash,
-            "timeframe_order": list(_supported_timeframes()),
-            "latest_closed_candle_close_time_by_timeframe": latest_closed_by_timeframe,
-            "timeframes": point_in_time_metadata["timeframes"],
-            "future_candles_excluded": int(point_in_time_metadata["future_candles_excluded"]),
-            "candle_quality": candle_reports,
-            "price_source": "LAST_CLOSED_CANDLE",
-            "atr_source": "POINT_IN_TIME_ATR",
-        },
+        "feature_metadata": feature_metadata,
     }
 
 
@@ -748,8 +1088,12 @@ def build_setup_feature_row(
     data_bundle: Mapping[str, Any],
     *,
     identity: Any,
+    model_version_id: Optional[str] = None,
+    model_filename: Optional[str] = None,
+    require_approved: bool = True,
+    manual_zones_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
 ) -> Dict[str, Any]:
-    """Compatibility wrapper that builds market-only features at a setup time.
+    """Build the combined market, Price Action and trained-profile row at setup time.
 
     The saved setup is used only to resolve its historical decision timestamp.
     Its direction, ENTRY, SL and TP are never passed to the autonomous model.
@@ -774,6 +1118,10 @@ def build_setup_feature_row(
         decision_time,
         market=identity_data["market"],
         identity=identity,
+        model_version_id=model_version_id,
+        model_filename=model_filename,
+        require_approved=require_approved,
+        manual_zones_by_timeframe=manual_zones_by_timeframe,
     )
     return {
         **feature_record,
@@ -796,8 +1144,12 @@ def build_setup_feature_row_from_context(
     point_in_time_candles_by_setup: Optional[Mapping[str, Any]] = None,
     market_memory_by_setup: Optional[Mapping[str, Any]] = None,
     relevance_by_setup: Optional[Mapping[str, Any]] = None,
+    model_version_id: Optional[str] = None,
+    model_filename: Optional[str] = None,
+    require_approved: bool = True,
+    manual_zones_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
 ) -> Dict[str, Any]:
-    """Compatibility wrapper using a setup timestamp and market-only features."""
+    """Compatibility wrapper using a setup timestamp and combined features."""
     if not isinstance(setup_record, Mapping):
         raise InferenceValidationError("setup_record must be a mapping.")
     decision_time = _decision_time_from_setup_record(setup_record)
@@ -808,6 +1160,10 @@ def build_setup_feature_row_from_context(
         decision_time,
         market=market,
         identity=identity,
+        model_version_id=model_version_id,
+        model_filename=model_filename,
+        require_approved=require_approved,
+        manual_zones_by_timeframe=manual_zones_by_timeframe,
     )
     setup_id = setup_record.get("setup_id", setup_record.get("id"))
     feature_record.update({
@@ -918,8 +1274,9 @@ def predict_feature_row(
     confidence_threshold: Optional[float] = None,
     require_approved: bool = True,
     persist: bool = DEFAULT_PERSIST_PREDICTIONS,
+    _model_context: Optional[Tuple[Any, Any, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Run autonomous inference on one already-built market-only feature row."""
+    """Run autonomous inference on one already-built combined feature row."""
     _required_modules()
     resolved = _resolve_identity(market, identity=identity)
     identity_data = _identity_payload(resolved)
@@ -935,8 +1292,8 @@ def predict_feature_row(
     calculated_hash = _feature_schema_hash(names)
     if feature_schema_hash is not None and str(feature_schema_hash).strip().lower() != calculated_hash:
         raise InferenceValidationError("Supplied feature_schema_hash does not match feature_names.")
-    if names != tuple(str(item) for item in features_engine.MARKET_STATE_FEATURE_NAMES):
-        raise InferenceModelError("Supplied features do not use the current market-only feature schema.")
+    if names != tuple(str(item) for item in features_engine.COMBINED_MARKET_STATE_FEATURE_NAMES):
+        raise InferenceModelError("Supplied features do not use the current combined market/Price Action/user-profile schema.")
 
     try:
         feature_matrix = np.asarray(features, dtype=np.float32)
@@ -951,6 +1308,22 @@ def predict_feature_row(
     if not np.all(np.isfinite(feature_matrix)):
         raise InferenceValidationError("Inference feature row contains NaN or infinite values.")
 
+    feature_index = {name: index for index, name in enumerate(names)}
+    validity_indices = [index for index, name in enumerate(names) if name.endswith(".valid")]
+    if validity_indices:
+        validity_values = feature_matrix[validity_indices]
+        if np.any((validity_values != 0.0) & (validity_values != 1.0)):
+            raise InferenceValidationError("Price Action and user-profile validity masks must be binary 0/1 values.")
+        for mask_index in validity_indices:
+            value_name = names[mask_index][:-len(".valid")]
+            value_index = feature_index.get(value_name)
+            if value_index is None:
+                raise InferenceModelError(f"Validity mask {names[mask_index]!r} has no matching value feature.")
+            if feature_matrix[mask_index] == 0.0 and feature_matrix[value_index] != 0.0:
+                raise InferenceValidationError(
+                    f"Invalid feature {value_name!r} must be zero when its validity mask is zero."
+                )
+
     reference_value = _finite_float(reference_price, "reference_price")
     atr_value = _finite_float(atr, "atr")
     if reference_value is not None and reference_value <= 0.0:
@@ -958,15 +1331,33 @@ def predict_feature_row(
     if atr_value is not None and atr_value <= 0.0:
         raise InferenceValidationError("atr must be positive.")
 
-    model, scaler, metadata = load_approved_model(
-        identity_data["market"],
-        identity=resolved,
-        model_version_id=model_version_id,
-        model_filename=model_filename,
-        require_approved=require_approved,
-    )
+    if _model_context is None:
+        model, scaler, metadata = load_approved_model(
+            identity_data["market"],
+            identity=resolved,
+            model_version_id=model_version_id,
+            model_filename=model_filename,
+            require_approved=require_approved,
+        )
+    else:
+        if not isinstance(_model_context, tuple) or len(_model_context) != 3:
+            raise InferenceModelError("The internal model context is invalid.")
+        model, scaler, metadata = _model_context
     if names != tuple(metadata["feature_names"]) or calculated_hash != metadata["feature_schema_hash"]:
         raise InferenceModelError("Inference feature order or schema hash does not match the selected model.")
+
+    trained_profile_vector, _ = _profile_vector_from_snapshot(metadata, decision_timestamp)
+    profile_start = len(names) - int(features_engine.USER_PROFILE_STATE_FEATURE_SIZE)
+    supplied_profile_vector = feature_matrix[profile_start:]
+    if supplied_profile_vector.shape != trained_profile_vector.shape or not np.allclose(
+        supplied_profile_vector,
+        trained_profile_vector,
+        rtol=0.0,
+        atol=1e-7,
+    ):
+        raise InferenceModelError(
+            "Inference user-profile features do not match the profile stored in the selected model checkpoint."
+        )
 
     if threshold is not None and confidence_threshold is not None:
         if not math.isclose(float(threshold), float(confidence_threshold), rel_tol=0.0, abs_tol=1e-12):
@@ -1087,7 +1478,11 @@ def predict_feature_row(
         "trade_id": trade_identifier,
         "entry_time": entry_timestamp,
         "feature_schema_hash": calculated_hash,
+        "feature_schema_kind": metadata.get("feature_schema_kind"),
         "feature_count": len(names),
+        "price_action_dictionary_version": metadata.get("price_action_dictionary_version"),
+        "price_action_contract_sha256": metadata.get("price_action_contract_sha256"),
+        "user_profile_snapshot_time": metadata.get("user_profile_snapshot", {}).get("decision_time"),
         "persistence": {"requested": bool(persist), "persisted": False},
     }
 
@@ -1113,8 +1508,9 @@ def predict_market(
     threshold: Optional[float] = None,
     require_approved: bool = True,
     persist: bool = DEFAULT_PERSIST_PREDICTIONS,
+    manual_zones_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
 ) -> Dict[str, Any]:
-    """Predict WAIT/BUY/SELL directly from the market without a setup_id."""
+    """Predict WAIT/BUY/SELL using the selected model's combined feature contract."""
     _required_modules()
     normalized_market = normalize_market(market)
     resolved = _resolve_identity(
@@ -1129,6 +1525,16 @@ def predict_market(
     if decision_timestamp is None:
         raise InferenceValidationError("target_time must be a valid UTC timestamp.")
 
+    if model_version_id is not None and model_filename is not None:
+        raise InferenceValidationError("Specify model_version_id or model_filename, not both.")
+    model_context = load_approved_model(
+        normalized_market,
+        identity=resolved,
+        model_version_id=model_version_id,
+        model_filename=model_filename,
+        require_approved=require_approved,
+    )
+
     candles, _ = _load_market_candles(
         normalized_market,
         resolved,
@@ -1140,6 +1546,9 @@ def predict_market(
         decision_timestamp,
         market=normalized_market,
         identity=resolved,
+        require_approved=require_approved,
+        manual_zones_by_timeframe=manual_zones_by_timeframe,
+        _model_context=model_context,
     )
 
     if confidence_threshold is not None and threshold is not None:
@@ -1161,6 +1570,7 @@ def predict_market(
         threshold=selected_threshold,
         require_approved=require_approved,
         persist=persist,
+        _model_context=model_context,
     )
     result["feature_metadata"] = feature_record["feature_metadata"]
     result["market_candle_reports"] = _normalize_candle_map(candles)[1]
@@ -1205,6 +1615,7 @@ def predict_setup(
     allow_post_entry_analysis: bool = True,
     point_in_time_candle_limit: int = 240,
     require_approved: bool = True,
+    manual_zones_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
 ) -> Dict[str, Any]:
     """Backward-compatible entry point; setup_id is optional and is not a model input."""
     normalized_market = normalize_market(market)
@@ -1238,6 +1649,7 @@ def predict_setup(
         confidence_threshold=confidence_threshold,
         require_approved=require_approved,
         persist=persist,
+        manual_zones_by_timeframe=manual_zones_by_timeframe,
     )
     if setup_id is not None:
         result["setup_id"] = str(setup_id).strip()
@@ -1263,6 +1675,7 @@ def predict_setup_from_context(
     persist: bool = DEFAULT_PERSIST_PREDICTIONS,
     allow_post_entry_analysis: bool = True,
     require_approved: bool = True,
+    manual_zones_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
 ) -> Dict[str, Any]:
     """Compatibility wrapper that no longer uses supplied setup geometry as input."""
     record = setup_record if isinstance(setup_record, Mapping) else {}
@@ -1281,6 +1694,7 @@ def predict_setup_from_context(
         confidence_threshold=confidence_threshold,
         require_approved=require_approved,
         persist=persist,
+        manual_zones_by_timeframe=manual_zones_by_timeframe,
     )
     setup_id = record.get("setup_id", record.get("id")) if record else None
     if setup_id is not None:
@@ -1299,7 +1713,7 @@ def predict_from_features(
     decision_time: Any,
     **kwargs: Any,
 ) -> Dict[str, Any]:
-    """Public alias for direct market-only feature-row inference."""
+    """Public alias for direct combined market/Price Action feature-row inference."""
     return predict_feature_row(
         market,
         features,

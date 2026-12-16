@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 import math
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -84,6 +85,9 @@ except ImportError:
 MODEL_FORMAT_VERSION = 5
 MODEL_TARGET_SCHEMA = "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1"
 DATASET_TARGET_NAME = MODEL_TARGET_SCHEMA
+COMBINED_FEATURE_SCHEMA_KIND = "MARKET_PRICE_ACTION_USER_PROFILE_POINT_IN_TIME"
+USER_PROFILE_CUTOFF_POLICY = "PRIOR_TRADES_STRICTLY_BEFORE_DECISION_TIME"
+USER_PROFILE_FEATURE_SCOPE = "PREFERENCES_ONLY_PERFORMANCE_REMAINS_SEPARATE"
 
 ACTION_CLASSES = ("WAIT", "BUY", "SELL")
 ACTION_TO_INDEX = {name: index for index, name in enumerate(ACTION_CLASSES)}
@@ -122,6 +126,11 @@ else:
     SEED = 42
     SUPPORTED_TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1")
 
+# Prefer NVIDIA CUDA automatically when the installed PyTorch build supports it.
+DEFAULT_TRAIN_DEVICE = str(
+    getattr(settings_engine, "TRAIN_DEVICE", "auto") if settings_engine is not None else "auto"
+).strip().lower() or "auto"
+
 
 # ============================================================================
 # ERRORS
@@ -154,6 +163,65 @@ def set_seed(seed: int = SEED) -> None:
     torch.manual_seed(normalized)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(normalized)
+
+
+def _resolve_training_device(requested: Optional[str] = None) -> torch.device:
+    """Select CUDA automatically when available, otherwise use the CPU."""
+    raw_value = DEFAULT_TRAIN_DEVICE if requested is None else requested
+    normalized = str(raw_value or "auto").strip().lower()
+
+    if normalized in {"", "auto"}:
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    try:
+        selected = torch.device(normalized)
+    except (TypeError, RuntimeError) as error:
+        raise ModelValidationError(
+            "TRAIN_DEVICE must be 'auto', 'cpu', 'cuda' or a CUDA device such as 'cuda:0'."
+        ) from error
+
+    if selected.type == "cuda":
+        if not torch.cuda.is_available():
+            raise ModelDependencyError(
+                "CUDA was explicitly requested, but CUDA is unavailable. Install a CUDA-enabled "
+                "PyTorch build and a compatible NVIDIA driver, or set TRAIN_DEVICE='auto'."
+            )
+        device_index = torch.cuda.current_device() if selected.index is None else int(selected.index)
+        if device_index < 0 or device_index >= torch.cuda.device_count():
+            raise ModelValidationError(
+                f"Requested CUDA device index {device_index} is not available."
+            )
+        return torch.device("cuda", device_index)
+
+    if selected.type != "cpu":
+        raise ModelValidationError(
+            "Only CPU and NVIDIA CUDA devices are supported by the training pipeline."
+        )
+    return selected
+
+
+def _training_device_metadata(device: torch.device) -> Dict[str, Any]:
+    """Return JSON-safe information about the selected training device."""
+    result: Dict[str, Any] = {
+        "training_device": str(device),
+        "training_device_type": device.type,
+        "cuda_available": bool(torch.cuda.is_available()),
+        "gpu_name": None,
+        "gpu_total_memory_bytes": None,
+    }
+    if device.type == "cuda":
+        properties = torch.cuda.get_device_properties(device)
+        result["gpu_name"] = str(properties.name)
+        result["gpu_total_memory_bytes"] = int(properties.total_memory)
+    return result
+
+
+def _state_dict_to_cpu(model: nn.Module) -> Dict[str, Tensor]:
+    """Keep the best checkpoint snapshot in system RAM, not in GPU memory."""
+    return {
+        name: tensor.detach().to(device="cpu").contiguous().clone()
+        for name, tensor in model.state_dict().items()
+    }
 
 
 def _utc_now() -> str:
@@ -208,6 +276,225 @@ def _safe_index_list(values: Any, name: str, sample_count: int) -> list[int]:
 
 def _feature_schema_hash(feature_names: Sequence[str]) -> str:
     return hashlib.sha256("\n".join(str(item) for item in feature_names).encode("utf-8")).hexdigest()
+
+
+# ============================================================================
+# PRICE ACTION AND USER PROFILE METADATA
+# ============================================================================
+
+def _json_safe_copy(value: Any, name: str) -> Any:
+    """Return a detached JSON-compatible copy of checkpoint metadata."""
+    try:
+        encoded = json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return json.loads(encoded)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ModelSchemaError(f"{name} must contain finite JSON-compatible values.") from error
+
+
+def _canonical_json_hash(value: Any) -> str:
+    """Calculate the canonical SHA-256 used by the Price Action dataset contract."""
+    payload = json.dumps(
+        value,
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _validate_price_action_contract(
+    dataset: Mapping[str, Any],
+    feature_schema: Mapping[str, Any],
+    feature_names: Sequence[str],
+) -> Dict[str, Any]:
+    """Validate the combined market, Price Action and user-profile schema."""
+    schema_kind = str(feature_schema.get("kind", "")).strip().upper()
+    if schema_kind != COMBINED_FEATURE_SCHEMA_KIND:
+        raise ModelSchemaError(
+            "Autonomous training requires the combined market/Price Action/user-profile feature schema."
+        )
+
+    raw_contract = feature_schema.get("price_action")
+    if not isinstance(raw_contract, Mapping):
+        raise ModelSchemaError("The combined feature schema is missing its Price Action contract.")
+    contract = _json_safe_copy(dict(raw_contract), "Price Action contract")
+    dictionary = contract.get("dictionary")
+    parameters = contract.get("parameters")
+    if not isinstance(dictionary, Mapping) or not isinstance(parameters, Mapping):
+        raise ModelSchemaError("The Price Action contract must contain a dictionary and parameters.")
+
+    dictionary_version = str(dictionary.get("version", "")).strip()
+    try:
+        dictionary_schema_version = int(dictionary.get("schema_version", 0))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ModelSchemaError("Price Action dictionary schema_version is invalid.") from error
+    if not dictionary_version or dictionary_schema_version <= 0:
+        raise ModelSchemaError("Price Action dictionary version metadata is missing.")
+    if dictionary.get("numeric_only") is not True:
+        raise ModelSchemaError("Price Action dictionary must declare numeric_only=true.")
+    if dictionary.get("patterns_are_trade_signals") is not False:
+        raise ModelSchemaError("Price Action patterns must remain descriptive, not trade signals.")
+    if dictionary.get("causal_only") is not True:
+        raise ModelSchemaError("Price Action dictionary must declare causal_only=true.")
+
+    contract_hash = _canonical_json_hash(contract)
+    declared_contract_hash = str(
+        feature_schema.get("price_action_contract_sha256")
+        or dataset.get("price_action_contract_sha256")
+        or ""
+    ).strip().lower()
+    dataset_contract_hash = str(dataset.get("price_action_contract_sha256", "")).strip().lower()
+    if declared_contract_hash != contract_hash:
+        raise ModelSchemaError("Price Action contract SHA-256 does not match the stored dictionary and parameters.")
+    if dataset_contract_hash and dataset_contract_hash != contract_hash:
+        raise ModelSchemaError("Dataset and feature schema use different Price Action contracts.")
+
+    components = feature_schema.get("components")
+    if not isinstance(components, Mapping):
+        raise ModelSchemaError("Combined feature schema is missing its component definitions.")
+    price_component = components.get("price_action")
+    profile_component = components.get("user_profile")
+    if not isinstance(price_component, Mapping) or not isinstance(profile_component, Mapping):
+        raise ModelSchemaError("Combined feature schema is missing Price Action or user-profile components.")
+    if int(price_component.get("schema_version", -1)) != dictionary_schema_version:
+        raise ModelSchemaError("Price Action component and dictionary schema versions do not match.")
+    if profile_component.get("performance_in_features") is not False:
+        raise ModelSchemaError("User-profile performance outcomes must remain outside model input features.")
+
+    timeframe_order = feature_schema.get("timeframe_order", ())
+    if not isinstance(timeframe_order, Sequence) or isinstance(timeframe_order, (str, bytes)) or not timeframe_order:
+        raise ModelSchemaError("Combined feature schema must declare its timeframe order.")
+    normalized_timeframes = [str(item).strip().upper() for item in timeframe_order]
+    if any(not item for item in normalized_timeframes) or len(set(normalized_timeframes)) != len(normalized_timeframes):
+        raise ModelSchemaError("Combined feature schema timeframe order is invalid.")
+
+    declared_pa_names = contract.get("feature_names", ())
+    declared_profile_names = contract.get("user_profile_feature_names", ())
+    if not isinstance(declared_pa_names, Sequence) or isinstance(declared_pa_names, (str, bytes)):
+        raise ModelSchemaError("Price Action feature_names must be a sequence.")
+    if not isinstance(declared_profile_names, Sequence) or isinstance(declared_profile_names, (str, bytes)):
+        raise ModelSchemaError("User-profile feature_names must be a sequence.")
+    pa_names = tuple(str(item).strip() for item in declared_pa_names)
+    profile_names = tuple(str(item).strip() for item in declared_profile_names)
+    if not pa_names or any(not item for item in pa_names) or len(pa_names) != len(set(pa_names)):
+        raise ModelSchemaError("Price Action feature names are empty or duplicated.")
+    if not profile_names or any(not item for item in profile_names) or len(profile_names) != len(set(profile_names)):
+        raise ModelSchemaError("User-profile feature names are empty or duplicated.")
+
+    ordered_names = tuple(str(item) for item in feature_names)
+    pa_input_names = tuple(name for name in ordered_names if name.startswith("price_action."))
+    profile_input_names = tuple(name for name in ordered_names if name.startswith("user_profile."))
+    profile_value_names = tuple(name for name in profile_input_names if not name.endswith(".valid"))
+    profile_mask_names = tuple(name for name in profile_input_names if name.endswith(".valid"))
+    expected_profile_values = tuple(f"user_profile.{name}" for name in profile_names)
+    expected_profile_masks = tuple(f"user_profile.{name}.valid" for name in profile_names)
+
+    if len(pa_input_names) != int(price_component.get("feature_count", -1)):
+        raise ModelSchemaError("Price Action input feature count does not match its component schema.")
+    if tuple(name for name in profile_value_names) != expected_profile_values:
+        raise ModelSchemaError("User-profile value feature order does not match its dictionary.")
+    if tuple(name for name in profile_mask_names) != expected_profile_masks:
+        raise ModelSchemaError("User-profile validity-mask order does not match its dictionary.")
+    if len(profile_input_names) != int(profile_component.get("feature_count", -1)):
+        raise ModelSchemaError("User-profile input feature count does not match its component schema.")
+
+    profile_scope = str(profile_component.get("scope", "")).strip().upper()
+    if profile_scope != "PREFERENCES_FROM_PRIOR_MANUAL_TRADES":
+        raise ModelSchemaError("User-profile scope must be based on prior manual trades.")
+
+    return {
+        "price_action_contract": contract,
+        "price_action_dictionary": _json_safe_copy(dict(dictionary), "Price Action dictionary"),
+        "price_action_dictionary_version": dictionary_version,
+        "price_action_schema_version": dictionary_schema_version,
+        "price_action_contract_sha256": contract_hash,
+        "price_action_parameters": _json_safe_copy(dict(parameters), "Price Action parameters"),
+        "price_action_feature_names": list(pa_names),
+        "price_action_input_feature_names": list(pa_input_names),
+        "price_action_input_feature_count": len(pa_input_names),
+        "timeframe_order": normalized_timeframes,
+        "user_profile_feature_names": list(profile_names),
+        "user_profile_value_feature_names": list(profile_value_names),
+        "user_profile_mask_feature_names": list(profile_mask_names),
+        "user_profile_feature_count": len(profile_input_names),
+        "user_profile_scope": profile_scope,
+        "user_profile_performance_in_features": False,
+    }
+
+
+def _build_user_profile_snapshot(
+    features: np.ndarray,
+    feature_names: Sequence[str],
+    train_indices: Sequence[int],
+    sample_metadata: Sequence[Mapping[str, Any]],
+    profile_metadata: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Store the latest point-in-time user preference profile from TRAIN rows."""
+    value_names = tuple(profile_metadata.get("user_profile_value_feature_names", ()))
+    mask_names = tuple(profile_metadata.get("user_profile_mask_feature_names", ()))
+    names = tuple(str(item) for item in feature_names)
+    name_to_index = {name: index for index, name in enumerate(names)}
+    if not value_names or len(value_names) != len(mask_names):
+        raise ModelSchemaError("User-profile value and mask feature schemas are incomplete.")
+
+    try:
+        latest_index = max(
+            (int(index) for index in train_indices),
+            key=lambda index: int(sample_metadata[index].get("decision_time")),
+        )
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError) as error:
+        raise ModelSchemaError("A latest chronological TRAIN row is required for the user-profile snapshot.") from error
+
+    sample = sample_metadata[latest_index]
+    if not isinstance(sample, Mapping):
+        raise ModelSchemaError("Latest TRAIN sample metadata is invalid for the user profile.")
+    cutoff_policy = str(sample.get("user_profile_cutoff_policy", "")).strip().upper()
+    feature_scope = str(sample.get("user_profile_feature_scope", "")).strip().upper()
+    if cutoff_policy != USER_PROFILE_CUTOFF_POLICY:
+        raise ModelSchemaError("User-profile sample does not declare the strict prior-trades cutoff policy.")
+    if feature_scope != USER_PROFILE_FEATURE_SCOPE:
+        raise ModelSchemaError("User-profile sample does not keep preferences separate from performance.")
+
+    values: Dict[str, float] = {}
+    validity: Dict[str, bool] = {}
+    for value_name, mask_name in zip(value_names, mask_names):
+        if value_name not in name_to_index or mask_name not in name_to_index:
+            raise ModelSchemaError("User-profile snapshot feature names do not match the model input schema.")
+        raw_value = float(features[latest_index, name_to_index[value_name]])
+        raw_mask = float(features[latest_index, name_to_index[mask_name]])
+        if not math.isfinite(raw_value) or not math.isfinite(raw_mask) or raw_mask not in (0.0, 1.0):
+            raise ModelSchemaError("User-profile snapshot contains invalid numeric values or masks.")
+        values[value_name.removeprefix("user_profile.")] = raw_value if raw_mask else 0.0
+        validity[value_name.removeprefix("user_profile.")] = bool(raw_mask)
+
+    try:
+        decision_time = int(sample.get("decision_time"))
+        input_trade_count = int(sample.get("user_profile_input_trade_count"))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ModelSchemaError("User-profile snapshot timing or source trade count is invalid.") from error
+    if decision_time < 0 or input_trade_count < 0:
+        raise ModelSchemaError("User-profile snapshot timing and source trade count must be non-negative.")
+
+    return {
+        "source": "LATEST_CHRONOLOGICAL_TRAIN_ROW",
+        "decision_time": decision_time,
+        "input_trade_count": input_trade_count,
+        "cutoff_policy": cutoff_policy,
+        "scope": feature_scope,
+        "feature_names": [str(name) for name in value_names],
+        "values": values,
+        "validity": validity,
+        "valid_feature_count": int(sum(validity.values())),
+        "performance_in_features": False,
+    }
 
 
 def _identity_dict(identity: Any) -> Dict[str, str]:
@@ -377,6 +664,7 @@ def compute_loss(
     action_loss_weight: float = DEFAULT_ACTION_LOSS_WEIGHT,
     price_loss_weight: float = DEFAULT_PRICE_LOSS_WEIGHT,
     outcome_loss_weight: float = DEFAULT_OUTCOME_LOSS_WEIGHT,
+    return_metrics: bool = True,
 ) -> Tuple[Tensor, Dict[str, float]]:
     """Calculate weighted action, masked price and optional outcome losses."""
     if not isinstance(outputs, Mapping):
@@ -390,8 +678,9 @@ def compute_loss(
         if action_targets.shape[0] != action_logits.shape[0]:
             raise ModelValidationError("Action target count does not match model output rows.")
         action_loss = nn.functional.cross_entropy(action_logits, action_targets)
-        zero = action_loss.new_zeros(())
         total = float(action_loss_weight) * action_loss
+        if not return_metrics:
+            return total, {}
         return total, {
             "loss": float(total.detach().cpu().item()),
             "action_loss": float(action_loss.detach().cpu().item()),
@@ -486,6 +775,8 @@ def compute_loss(
     total_loss = weights[0] * action_loss + weights[1] * price_loss + weights[2] * outcome_loss
     if not torch.isfinite(total_loss):
         raise FloatingPointError("The combined multi-output training loss is not finite.")
+    if not return_metrics:
+        return total_loss, {}
 
     return total_loss, {
         "loss": float(total_loss.detach().cpu().item()),
@@ -573,6 +864,12 @@ def _normalize_training_dataset(dataset: Mapping[str, Any]) -> Dict[str, Any]:
     if schema_hash != expected_hash:
         raise ModelSchemaError("feature_schema hash does not match the ordered feature names.")
 
+    price_action_metadata = _validate_price_action_contract(
+        dataset,
+        feature_schema,
+        feature_names,
+    )
+
     sample_metadata = dataset.get("sample_metadata", [])
     label_metadata = dataset.get("label_metadata", [])
     if not isinstance(sample_metadata, Sequence) or isinstance(sample_metadata, (str, bytes)) or len(sample_metadata) != sample_count:
@@ -652,6 +949,14 @@ def _normalize_training_dataset(dataset: Mapping[str, Any]) -> Dict[str, Any]:
     if not test_indices:
         warnings.append("No independent chronological test rows are available after purging.")
 
+    user_profile_snapshot = _build_user_profile_snapshot(
+        features,
+        feature_names,
+        train_indices,
+        sample_metadata,
+        price_action_metadata,
+    )
+
     return {
         "features": features,
         "action_targets": actions,
@@ -662,7 +967,9 @@ def _normalize_training_dataset(dataset: Mapping[str, Any]) -> Dict[str, Any]:
         "outcome_mask": outcome_mask,
         "feature_names": feature_names,
         "feature_schema_hash": schema_hash,
-        "feature_schema": dict(feature_schema),
+        "feature_schema": _json_safe_copy(dict(feature_schema), "Feature schema"),
+        "price_action_metadata": price_action_metadata,
+        "user_profile_snapshot": user_profile_snapshot,
         "train_indices": np.asarray(train_indices, dtype=np.int64),
         "validation_indices": np.asarray(validation_indices, dtype=np.int64),
         "test_indices": np.asarray(test_indices, dtype=np.int64),
@@ -718,9 +1025,40 @@ def _emit_training_progress(
     if callback is None:
         return
     try:
-        callback(max(0, min(99, int(progress))), str(stage), str(message))
+        callback(max(0, min(100, int(progress))), str(stage), str(message))
     except Exception as error:
         print(f"[TRAIN][WARNING] Progress callback failed: {error}", flush=True)
+
+
+class _TrainingProgressReporter:
+    """Forward monotonic 0-100 progress and suppress redundant updates."""
+
+    def __init__(
+        self,
+        callback: Optional[Callable[[int, str, str], None]],
+    ) -> None:
+        self.callback = callback
+        self.last_progress = -1
+        self.last_stage = ""
+
+    def __call__(self, progress: int, stage: str, message: str) -> None:
+        try:
+            value = max(0, min(100, int(progress)))
+        except (TypeError, ValueError, OverflowError):
+            value = self.last_progress if self.last_progress >= 0 else 0
+        value = max(value, self.last_progress)
+        normalized_stage = str(stage)
+        normalized_message = str(message)
+        if value == self.last_progress and normalized_stage == self.last_stage:
+            return
+        self.last_progress = value
+        self.last_stage = normalized_stage
+        _emit_training_progress(
+            self.callback,
+            value,
+            normalized_stage,
+            normalized_message,
+        )
 
 
 def _batch_targets_to_mapping(batch: Sequence[Tensor]) -> Dict[str, Tensor]:
@@ -746,9 +1084,21 @@ def _evaluate_split(
     outcome_mask: np.ndarray,
     *,
     batch_size: int = 1024,
+    progress_callback: Optional[Callable[[int, str, str], None]] = None,
+    progress_start: Optional[int] = None,
+    progress_end: Optional[int] = None,
+    progress_stage: str = "Phase E | EVALUATION",
+    device: Optional[torch.device] = None,
 ) -> Dict[str, Any]:
     """Evaluate one chronological split without updating model parameters."""
     if len(actions) == 0:
+        if progress_callback is not None and progress_end is not None:
+            _emit_training_progress(
+                progress_callback,
+                int(progress_end),
+                progress_stage,
+                "No samples are available for this evaluation split.",
+            )
         return {
             "sample_count": 0,
             "loss": None,
@@ -759,6 +1109,8 @@ def _evaluate_split(
             "outcome_accuracy": None,
         }
     model.eval()
+    selected_device = device or next(model.parameters()).device
+    use_pinned_memory = selected_device.type == "cuda"
     tensor_set = TensorDataset(
         torch.from_numpy(np.asarray(features, dtype=np.float32)),
         torch.from_numpy(np.asarray(actions, dtype=np.int64)),
@@ -768,7 +1120,12 @@ def _evaluate_split(
         torch.from_numpy(np.asarray(outcomes, dtype=np.float32)),
         torch.from_numpy(np.asarray(outcome_mask, dtype=np.bool_)),
     )
-    loader = DataLoader(tensor_set, batch_size=max(1, int(batch_size)), shuffle=False)
+    loader = DataLoader(
+        tensor_set,
+        batch_size=max(1, int(batch_size)),
+        shuffle=False,
+        pin_memory=use_pinned_memory,
+    )
     loss_total = 0.0
     rows_total = 0
     action_true: list[np.ndarray] = []
@@ -777,35 +1134,65 @@ def _evaluate_split(
     price_errors: list[np.ndarray] = []
     outcome_true: list[np.ndarray] = []
     outcome_pred: list[np.ndarray] = []
+    progress_width = (
+        int(progress_end) - int(progress_start)
+        if progress_start is not None and progress_end is not None
+        else 0
+    )
+    if progress_callback is not None and progress_start is not None:
+        _emit_training_progress(
+            progress_callback,
+            int(progress_start),
+            progress_stage,
+            "Evaluation started.",
+        )
+    loader_count = max(1, len(loader))
+    last_reported_progress: Optional[int] = None
     with torch.no_grad():
-        for batch in loader:
-            batch_x = batch[0]
-            batch_targets = _batch_targets_to_mapping(batch)
+        for batch_index, batch in enumerate(loader, start=1):
+            device_batch = tuple(
+                tensor.to(selected_device, non_blocking=use_pinned_memory)
+                for tensor in batch
+            )
+            batch_x = device_batch[0]
+            batch_targets = _batch_targets_to_mapping(device_batch)
             output = model(batch_x)
-            loss, _ = compute_loss(output, batch_targets)
+            loss, _ = compute_loss(output, batch_targets, return_metrics=False)
             count = int(batch_x.shape[0])
             loss_total += float(loss.cpu().item()) * count
             rows_total += count
             probabilities = output["action_probabilities"]
             predicted = torch.argmax(probabilities, dim=1)
-            action_true.append(batch[1].cpu().numpy())
-            action_pred.append(predicted.cpu().numpy())
-            confidences.append(torch.max(probabilities, dim=1).values.cpu().numpy())
-            parameter_targets = _targets_to_price_parameters(batch[1], batch[2])
+            action_true.append(device_batch[1].detach().cpu().numpy())
+            action_pred.append(predicted.detach().cpu().numpy())
+            confidences.append(torch.max(probabilities, dim=1).values.detach().cpu().numpy())
+            parameter_targets = _targets_to_price_parameters(device_batch[1], device_batch[2])
             parameter_masks = torch.stack(
-                (batch[3][:, 0], batch[3][:, 0] & batch[3][:, 1], batch[3][:, 0] & batch[3][:, 2]),
+                (device_batch[3][:, 0], device_batch[3][:, 0] & device_batch[3][:, 1], device_batch[3][:, 0] & device_batch[3][:, 2]),
                 dim=1,
             )
             parameter_prediction = output["price_parameters"]
             selected = parameter_masks
             if selected.any():
                 price_errors.append(
-                    torch.abs(parameter_prediction - parameter_targets)[selected].cpu().numpy()
+                    torch.abs(parameter_prediction - parameter_targets)[selected].detach().cpu().numpy()
                 )
-            known = batch[6]
+            known = device_batch[6]
             if known.any():
-                outcome_true.append(batch[5][known].cpu().numpy().astype(np.int64))
-                outcome_pred.append((output["outcome_probability"][known] >= 0.5).long().cpu().numpy().reshape(-1))
+                outcome_true.append(device_batch[5][known].detach().cpu().numpy().astype(np.int64))
+                outcome_pred.append((output["outcome_probability"][known] >= 0.5).long().detach().cpu().numpy().reshape(-1))
+
+            if progress_callback is not None and progress_start is not None and progress_end is not None:
+                fraction = float(batch_index) / float(loader_count)
+                current_progress = int(round(int(progress_start) + progress_width * fraction))
+                if current_progress != last_reported_progress or batch_index == loader_count:
+                    _emit_training_progress(
+                        progress_callback,
+                        current_progress,
+                        progress_stage,
+                        f"Evaluated {min(batch_index * max(1, int(batch_size)), len(actions))}/{len(actions)} samples.",
+                    )
+                    last_reported_progress = current_progress
 
     truth = np.concatenate(action_true) if action_true else np.empty((0,), dtype=np.int64)
     prediction = np.concatenate(action_pred) if action_pred else np.empty((0,), dtype=np.int64)
@@ -848,7 +1235,26 @@ def train_model(
     progress_callback: Optional[Callable[[int, str, str], None]] = None,
 ) -> Tuple[TradingMicroModel, Any, Dict[str, Any]]:
     """Train the autonomous action and trade-level model using train-only scaling."""
+    progress = (
+        progress_callback
+        if isinstance(progress_callback, _TrainingProgressReporter)
+        else _TrainingProgressReporter(progress_callback)
+    )
+    phase_c_started = time.perf_counter()
+    print("[PHASE C] Model preparation started.", flush=True)
+    _emit_training_progress(
+        progress,
+        40,
+        "Phase C | C1/4 DATASET VALIDATION",
+        "Validating the combined Market, Price Action and User Profile dataset.",
+    )
     normalized = _normalize_training_dataset(dataset)
+    _emit_training_progress(
+        progress,
+        42,
+        "Phase C | C1/4 DATASET VALIDATION",
+        f"Dataset validated | samples={len(normalized['action_targets'])} | features={len(normalized['feature_names'])}.",
+    )
     if isinstance(epochs, bool) or int(epochs) <= 0:
         raise ModelValidationError("epochs must be a positive integer.")
     if isinstance(batch_size, bool) or int(batch_size) <= 0:
@@ -871,17 +1277,61 @@ def train_model(
     if scaling_engine is None:
         raise ModelDependencyError("engine.scaling is unavailable.")
 
+    device = _resolve_training_device()
+    device_metadata = _training_device_metadata(device)
+    use_pinned_memory = device.type == "cuda"
+    if use_pinned_memory:
+        torch.cuda.reset_peak_memory_stats(device)
+        total_vram_gb = float(device_metadata["gpu_total_memory_bytes"]) / (1024.0 ** 3)
+        print(
+            f"[DEVICE] CUDA selected | device={device} | gpu={device_metadata['gpu_name']} | "
+            f"vram_total={total_vram_gb:.2f}GB",
+            flush=True,
+        )
+    else:
+        if DEFAULT_TRAIN_DEVICE == "auto" and not torch.cuda.is_available():
+            print("[DEVICE] CUDA unavailable in this PyTorch environment | using CPU.", flush=True)
+        else:
+            print(
+                f"[DEVICE] CPU selected for neural training | cuda_available={torch.cuda.is_available()}",
+                flush=True,
+            )
+
     set_seed(SEED)
+    _emit_training_progress(
+        progress,
+        43,
+        "Phase C | C2/4 SCALER FIT",
+        "Fitting the feature scaler on TRAIN rows only.",
+    )
     scaler = scaling_engine.fit_dataset_scaler(dataset, method=str(scaling_method))
+    _emit_training_progress(
+        progress,
+        47,
+        "Phase C | C2/4 SCALER FIT",
+        "Train-only scaler statistics have been calculated.",
+    )
     scaler_report = scaling_engine.validate_scaler(scaler)
     if not scaler_report.get("valid") or scaler.fit_scope != "TRAIN_SPLIT_ONLY":
         raise ModelSchemaError("Scaler is invalid or was not fitted exclusively on training rows.")
     _validate_training_scaler(scaler, normalized)
+    _emit_training_progress(
+        progress,
+        49,
+        "Phase C | C3/4 SCALER VALIDATION",
+        "Scaler schema, feature order and TRAIN-only provenance are valid.",
+    )
     scaled = scaling_engine.apply_scaler(
         normalized["features"],
         scaler,
         feature_names=normalized["feature_names"],
         feature_schema=normalized["feature_schema"],
+    )
+    _emit_training_progress(
+        progress,
+        52,
+        "Phase C | C3/4 DATA TRANSFORMATION",
+        "TRAIN, VALIDATION and TEST features were transformed with the fitted scaler.",
     )
 
     train_indices = normalized["train_indices"]
@@ -905,6 +1355,13 @@ def train_model(
         shuffle=True,
         drop_last=False,
         generator=generator,
+        pin_memory=use_pinned_memory,
+    )
+    _emit_training_progress(
+        progress,
+        56,
+        "Phase C | C4/4 MODEL INITIALIZATION",
+        f"Training tensors and DataLoader are ready | train_samples={len(train_tensors)} | batches={len(loader)}.",
     )
 
     model = TradingMicroModel(
@@ -912,40 +1369,82 @@ def train_model(
         hidden_1=hidden[0],
         hidden_2=hidden[1],
         hidden_3=hidden[2],
-    )
+    ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, int(epochs)))
-    best_state = copy.deepcopy(model.state_dict())
+    best_state = _state_dict_to_cpu(model)
     best_monitor = math.inf
     best_epoch = 0
     stale_epochs = 0
     history: list[Dict[str, Any]] = []
     has_validation = len(validation_indices) > 0
 
-    _emit_training_progress(progress_callback, 0, "Autonomous model training", "Starting multi-output model training...")
+    _emit_training_progress(
+        progress,
+        60,
+        "Phase C | C4/4 MODEL INITIALIZATION",
+        "Neural network, optimizer, scheduler and training loader are ready.",
+    )
+    print(
+        "[PHASE C] Completed | "
+        f"samples={len(normalized['action_targets'])} | "
+        f"train_samples={len(train_indices)} | "
+        f"features={scaled.shape[1]} | "
+        f"batches={len(loader)} | "
+        f"elapsed={time.perf_counter() - phase_c_started:.2f}s",
+        flush=True,
+    )
+
+    phase_d_started = time.perf_counter()
+    print(
+        f"[PHASE D] Neural training started | epochs={int(epochs)} | "
+        f"batch_size={effective_batch_size} | train_samples={len(train_tensors)}",
+        flush=True,
+    )
+    _emit_training_progress(
+        progress,
+        60,
+        "Phase D | D1/5 TRAIN EPOCHS",
+        "Starting neural network training.",
+    )
+    batches_per_epoch = max(1, len(loader))
     for epoch in range(1, int(epochs) + 1):
         model.train()
         running_loss = 0.0
         seen_rows = 0
-        for batch in loader:
+        for batch_index, batch in enumerate(loader, start=1):
+            device_batch = tuple(
+                tensor.to(device, non_blocking=use_pinned_memory)
+                for tensor in batch
+            )
             optimizer.zero_grad(set_to_none=True)
-            outputs = model(batch[0])
-            targets = _batch_targets_to_mapping(batch)
-            loss, components = compute_loss(
+            outputs = model(device_batch[0])
+            targets = _batch_targets_to_mapping(device_batch)
+            loss, _ = compute_loss(
                 outputs,
                 targets,
                 action_loss_weight=loss_weights[0],
                 price_loss_weight=loss_weights[1],
                 outcome_loss_weight=loss_weights[2],
+                return_metrics=False,
             )
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"Non-finite multi-output loss detected at epoch {epoch}.")
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), MAX_GRADIENT_NORM)
             optimizer.step()
-            row_count = int(batch[0].shape[0])
-            running_loss += float(loss.detach().cpu().item()) * row_count
+            row_count = int(device_batch[0].shape[0])
+            batch_loss = float(loss.detach().cpu().item())
+            running_loss += batch_loss * row_count
             seen_rows += row_count
+            epoch_fraction = (float(epoch - 1) + float(batch_index) / float(batches_per_epoch)) / float(epochs)
+            batch_progress = 60 + min(19, int(math.floor(epoch_fraction * 20.0)))
+            _emit_training_progress(
+                progress,
+                batch_progress,
+                "Phase D | D2/5 BATCH PROCESSING",
+                f"Epoch {epoch}/{int(epochs)} | batch {batch_index}/{batches_per_epoch} | loss={batch_loss:.6f}.",
+            )
 
         scheduler.step()
         train_loss = running_loss / max(1, seen_rows)
@@ -959,6 +1458,7 @@ def train_model(
                 normalized["sample_weights"][validation_indices],
                 normalized["outcome_targets"][validation_indices],
                 normalized["outcome_mask"][validation_indices],
+                device=device,
             )
             monitor_loss = float(validation_metrics["loss"])
         else:
@@ -969,7 +1469,7 @@ def train_model(
         if improved:
             best_monitor = monitor_loss
             best_epoch = epoch
-            best_state = copy.deepcopy(model.state_dict())
+            best_state = _state_dict_to_cpu(model)
             stale_epochs = 0
         else:
             stale_epochs += 1
@@ -983,17 +1483,38 @@ def train_model(
         if epoch == 1 or epoch % 10 == 0 or epoch == int(epochs):
             validation_text = f" validation_loss={monitor_loss:.6f}" if has_validation else " validation_loss=unavailable"
             print(f"[TRAIN] epoch={epoch:04d} train_loss={train_loss:.6f}{validation_text}", flush=True)
+        epoch_progress = 60 + min(19, int(math.floor((float(epoch) / float(epochs)) * 20.0)))
         _emit_training_progress(
-            progress_callback,
-            int(round(epoch / int(epochs) * 90)),
-            "Autonomous model training",
-            f"Epoch {epoch}/{int(epochs)}",
+            progress,
+            epoch_progress,
+            "Phase D | D1-D4 EPOCH / VALIDATION / EARLY STOPPING",
+            f"Epoch {epoch}/{int(epochs)} | train_loss={train_loss:.6f} | monitor_loss={monitor_loss:.6f} | best_epoch={best_epoch}.",
         )
         if has_validation and int(patience) > 0 and stale_epochs >= int(patience):
+            print(
+                f"[PHASE D] Early stopping triggered | epoch={epoch} | best_epoch={best_epoch}",
+                flush=True,
+            )
             break
 
     model.load_state_dict(best_state, strict=True)
     model.eval()
+    _emit_training_progress(
+        progress,
+        80,
+        "Phase D | D5/5 BEST MODEL SELECTION",
+        f"Best model weights restored from epoch {best_epoch}.",
+    )
+    print(
+        "[PHASE D] Completed | "
+        f"epochs_completed={len(history)} | best_epoch={best_epoch} | "
+        f"early_stopped={len(history) < int(epochs)} | "
+        f"elapsed={time.perf_counter() - phase_d_started:.2f}s",
+        flush=True,
+    )
+
+    phase_e_started = time.perf_counter()
+    print("[PHASE E] Final evaluation started.", flush=True)
     train_metrics = _evaluate_split(
         model,
         scaled[train_indices],
@@ -1003,6 +1524,11 @@ def train_model(
         normalized["sample_weights"][train_indices],
         normalized["outcome_targets"][train_indices],
         normalized["outcome_mask"][train_indices],
+        progress_callback=progress,
+        progress_start=80,
+        progress_end=83,
+        progress_stage="Phase E | E1/7 FINAL TRAIN EVALUATION",
+        device=device,
     )
     validation_metrics = _evaluate_split(
         model,
@@ -1013,6 +1539,11 @@ def train_model(
         normalized["sample_weights"][validation_indices],
         normalized["outcome_targets"][validation_indices],
         normalized["outcome_mask"][validation_indices],
+        progress_callback=progress,
+        progress_start=83,
+        progress_end=86,
+        progress_stage="Phase E | E2/7 FINAL VALIDATION EVALUATION",
+        device=device,
     )
     test_metrics = _evaluate_split(
         model,
@@ -1023,6 +1554,25 @@ def train_model(
         normalized["sample_weights"][test_indices],
         normalized["outcome_targets"][test_indices],
         normalized["outcome_mask"][test_indices],
+        progress_callback=progress,
+        progress_start=86,
+        progress_end=89,
+        progress_stage="Phase E | E3/7 FINAL TEST EVALUATION",
+        device=device,
+    )
+    _emit_training_progress(
+        progress,
+        89,
+        "Phase E | E3/7 FINAL TEST EVALUATION",
+        "Final TRAIN, VALIDATION and TEST evaluations are complete.",
+    )
+    print(
+        "[PHASE E] Evaluation completed | "
+        f"train_loss={train_metrics.get('loss')} | "
+        f"validation_loss={validation_metrics.get('loss')} | "
+        f"test_loss={test_metrics.get('loss')} | "
+        f"elapsed={time.perf_counter() - phase_e_started:.2f}s",
+        flush=True,
     )
 
     train_counts = normalized["train_action_counts"]
@@ -1057,6 +1607,26 @@ def train_model(
         "feature_order": list(normalized["feature_names"]),
         "feature_schema_hash": normalized["feature_schema_hash"],
         "feature_schema": dict(normalized["feature_schema"]),
+        "price_action_contract": dict(normalized["price_action_metadata"]["price_action_contract"]),
+        "price_action_dictionary": dict(normalized["price_action_metadata"]["price_action_dictionary"]),
+        "price_action_dictionary_version": normalized["price_action_metadata"]["price_action_dictionary_version"],
+        "price_action_schema_version": int(normalized["price_action_metadata"]["price_action_schema_version"]),
+        "price_action_contract_sha256": normalized["price_action_metadata"]["price_action_contract_sha256"],
+        "price_action_parameters": dict(normalized["price_action_metadata"]["price_action_parameters"]),
+        "price_action_feature_names": list(normalized["price_action_metadata"]["price_action_feature_names"]),
+        "price_action_input_feature_names": list(normalized["price_action_metadata"]["price_action_input_feature_names"]),
+        "price_action_input_feature_count": int(normalized["price_action_metadata"]["price_action_input_feature_count"]),
+        "timeframe_order": list(normalized["price_action_metadata"]["timeframe_order"]),
+        "user_profile_schema": {
+            "feature_names": list(normalized["price_action_metadata"]["user_profile_feature_names"]),
+            "value_feature_names": list(normalized["price_action_metadata"]["user_profile_value_feature_names"]),
+            "mask_feature_names": list(normalized["price_action_metadata"]["user_profile_mask_feature_names"]),
+            "feature_count": int(normalized["price_action_metadata"]["user_profile_feature_count"]),
+            "scope": normalized["price_action_metadata"]["user_profile_scope"],
+            "cutoff_policy": USER_PROFILE_CUTOFF_POLICY,
+            "performance_in_features": False,
+        },
+        "user_profile_snapshot": dict(normalized["user_profile_snapshot"]),
         "model_architecture": {
             "model_class_module": type(model).__module__,
             "model_class_name": type(model).__name__,
@@ -1098,8 +1668,26 @@ def train_model(
         "training_warnings": warnings,
         "epoch_history": history,
         "trained_at": _utc_now(),
+        "training_device": str(device),
+        "training_device_type": str(device.type),
+        "cuda_available_during_training": bool(device_metadata["cuda_available"]),
+        "training_gpu_name": device_metadata["gpu_name"],
+        "training_gpu_total_memory_bytes": device_metadata["gpu_total_memory_bytes"],
+        "training_gpu_peak_memory_bytes": None,
         "production_ready": False,
     }
+
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+        summary["training_gpu_peak_memory_bytes"] = int(torch.cuda.max_memory_allocated(device))
+        model.to(torch.device("cpu"))
+        torch.cuda.empty_cache()
+    model.eval()
+    print(
+        f"[DEVICE] Training completed on {device} | "
+        f"gpu_peak_memory={summary['training_gpu_peak_memory_bytes']}",
+        flush=True,
+    )
     return model, scaler, summary
 
 
@@ -1164,7 +1752,12 @@ def _dataset_timeframes(bundle: Mapping[str, Any]) -> list[str]:
     return [value for value in SUPPORTED_TIMEFRAMES if value in selected]
 
 
-def _load_data_bundle(market: str, identity: Any) -> Tuple[Dict[str, Any], Path]:
+def _load_data_bundle(
+    market: str,
+    identity: Any,
+    *,
+    progress_callback: Optional[Callable[[int, str, str], None]] = None,
+) -> Tuple[Dict[str, Any], Path]:
     """Load a reusable, validated Training Data Bundle or prepare a fresh one."""
 
     if memory_engine is None:
@@ -1183,6 +1776,7 @@ def _load_data_bundle(market: str, identity: Any) -> Tuple[Dict[str, Any], Path]
         result = reuse_bundle(
             market,
             identity=identity,
+            progress_callback=progress_callback,
         )
 
         if result is not None:
@@ -1213,6 +1807,7 @@ def _load_data_bundle(market: str, identity: Any) -> Tuple[Dict[str, Any], Path]
         result = prepare_and_store(
             market,
             identity=identity,
+            progress_callback=progress_callback,
         )
 
     # Validate the returned bundle.
@@ -1243,8 +1838,9 @@ def _build_autonomous_dataset(
     *,
     allow_heuristic_wait_training: bool = False,
     wait_sample_weight: float = 0.25,
+    progress_callback: Optional[Callable[[int, str, str], None]] = None,
 ) -> Dict[str, Any]:
-    """Build a market-only autonomous dataset from the source data bundle."""
+    """Build the combined market, Price Action and user-profile dataset."""
     if dataset_engine is None:
         raise ModelDependencyError("engine.dataset is unavailable.")
     builder = getattr(dataset_engine, "build_training_dataset", None)
@@ -1256,6 +1852,7 @@ def _build_autonomous_dataset(
         require_identity=True,
         allow_heuristic_wait_training=bool(allow_heuristic_wait_training),
         wait_sample_weight=float(wait_sample_weight),
+        progress_callback=progress_callback,
     )
     if not isinstance(result, Mapping):
         raise ModelValidationError("engine.dataset returned an invalid autonomous dataset.")
@@ -1339,130 +1936,220 @@ def train_market(
     wait_sample_weight: float = 0.25,
     progress_callback: Optional[Callable[[int, str, str], None]] = None,
 ) -> Dict[str, Any]:
-    """Build, train and register one autonomous customer TradingBot model."""
-    normalized_market = normalize_market(market)
-    resolved = _resolve_model_identity(
-        normalized_market,
-        identity=identity,
-        user_id=user_id,
-        strategy_id=strategy_id,
-        tradingbot_id=tradingbot_id,
+    """Build, train, evaluate and register one autonomous customer TradingBot model."""
+    pipeline_started = time.perf_counter()
+    progress = (
+        progress_callback
+        if isinstance(progress_callback, _TrainingProgressReporter)
+        else _TrainingProgressReporter(progress_callback)
     )
-    bundle, bundle_path = _load_data_bundle(normalized_market, resolved)
-    bundle_validation = bundle.get("validation", {})
-    bundle_report = bundle.get("report", {})
-    if not isinstance(bundle_validation, Mapping) or bundle_validation.get("valid") is not True:
-        errors = bundle_validation.get("errors", []) if isinstance(bundle_validation, Mapping) else []
-        raise ModelValidationError("Training Data Bundle is invalid: " + "; ".join(str(item) for item in errors))
-    if not isinstance(bundle_report, Mapping) or bundle_report.get("ready_for_next_stage") is not True:
-        issues = bundle_report.get("issues", []) if isinstance(bundle_report, Mapping) else []
-        raise ModelValidationError(
-            "Training Data Bundle is not ready for autonomous dataset generation: "
-            + "; ".join(str(item) for item in issues)
+    current_stage = "A | TRAINING DATA PREPARATION"
+    normalized_market = normalize_market(market)
+    print(f"[TRAIN] Training pipeline started | market={normalized_market}", flush=True)
+
+    try:
+        resolved = _resolve_model_identity(
+            normalized_market,
+            identity=identity,
+            user_id=user_id,
+            strategy_id=strategy_id,
+            tradingbot_id=tradingbot_id,
         )
 
-    dataset = _build_autonomous_dataset(
-        bundle,
-        resolved,
-        allow_heuristic_wait_training=allow_heuristic_wait_training,
-        wait_sample_weight=wait_sample_weight,
-    )
-    normalized_dataset = _normalize_training_dataset(dataset)
-    dataset_version_id = _register_dataset_and_approve(dataset, resolved)
-    model, scaler, training_summary = train_model(
-        dataset,
-        epochs=epochs,
-        batch_size=batch_size,
-        learning_rate=learning_rate,
-        weight_decay=weight_decay,
-        progress_callback=progress_callback,
-    )
+        # PHASE A: Prepare or reuse the validated source data bundle.
+        bundle, bundle_path = _load_data_bundle(
+            normalized_market,
+            resolved,
+            progress_callback=progress,
+        )
+        progress(20, "Phase A | A8/8 BUNDLE READY", "Training Data Bundle is ready for dataset generation.")
+        bundle_validation = bundle.get("validation", {})
+        bundle_report = bundle.get("report", {})
+        if not isinstance(bundle_validation, Mapping) or bundle_validation.get("valid") is not True:
+            errors = bundle_validation.get("errors", []) if isinstance(bundle_validation, Mapping) else []
+            raise ModelValidationError("Training Data Bundle is invalid: " + "; ".join(str(item) for item in errors))
+        if not isinstance(bundle_report, Mapping) or bundle_report.get("ready_for_next_stage") is not True:
+            issues = bundle_report.get("issues", []) if isinstance(bundle_report, Mapping) else []
+            raise ModelValidationError(
+                "Training Data Bundle is not ready for autonomous dataset generation: "
+                + "; ".join(str(item) for item in issues)
+            )
 
-    _emit_training_progress(progress_callback, 90, "Autonomous model training", "Neural network training completed.")
-    scaler_version_id = _register_scaler_and_approve(
-        scaler,
-        identity=resolved,
-        dataset_version_id=dataset_version_id,
-    )
-    model_version_id = _generated_version_id("model")
-    identity_payload = _identity_dict(resolved)
-    training_summary.update({
-        "identity": identity_payload,
-        "market": normalized_market,
-        "input_timeframes": _dataset_timeframes(bundle),
-        "input_size": len(normalized_dataset["feature_names"]),
-        "feature_names": list(normalized_dataset["feature_names"]),
-        "feature_order": list(normalized_dataset["feature_names"]),
-        "feature_schema_hash": normalized_dataset["feature_schema_hash"],
-        "model_target_schema": MODEL_TARGET_SCHEMA,
-        "model_format_version": MODEL_FORMAT_VERSION,
-        "model_version_id": model_version_id,
-        "dataset_version_id": dataset_version_id,
-        "scaler_version_id": scaler_version_id,
-        "source_bundle_schema_version": bundle.get("schema_version"),
-        "source_bundle_created_at": bundle.get("created_at"),
-        "source_bundle_filename": bundle_path.name,
-        "inference_contract_version": 2,
-        "production_ready": False,
-    })
+        # PHASE B: Build the combined Market, Price Action and User Profile dataset.
+        current_stage = "B | COMBINED DATASET GENERATION"
+        dataset = _build_autonomous_dataset(
+            bundle,
+            resolved,
+            allow_heuristic_wait_training=allow_heuristic_wait_training,
+            wait_sample_weight=wait_sample_weight,
+            progress_callback=progress,
+        )
+        progress(40, "Phase B | B8/8 DATASET READY", "Combined training dataset is ready for model preparation.")
 
-    _emit_training_progress(progress_callback, 96, "Model saving", "Saving trained model and registering its version...")
-    saved_path = memory_engine.save_model(
-        normalized_market,
-        model,
-        scaler,
-        training_summary,
-        identity=resolved,
-        version_id=model_version_id,
-        scaler_version_id=scaler_version_id,
-        dataset_version_id=dataset_version_id,
-        register_version=True,
-        metadata={
-            "model_target_schema": MODEL_TARGET_SCHEMA,
-            "model_format_version": MODEL_FORMAT_VERSION,
-            "feature_schema_hash": normalized_dataset["feature_schema_hash"],
-            "price_target_units": PRICE_TARGET_UNITS,
-        },
-    )
-    saved_path = Path(saved_path).expanduser().resolve()
-    if saved_path.suffix.lower() != ".pth":
-        raise ModelSchemaError(f"Model checkpoint must use .pth format, received: {saved_path}")
-    _emit_training_progress(progress_callback, 99, "Model saving", "Model successfully saved and registered.")
+        # PHASE C AND D: Fit the scaler, initialize and train the neural model.
+        current_stage = "C | MODEL PREPARATION"
+        model, scaler, training_summary = train_model(
+            dataset,
+            epochs=epochs,
+            batch_size=batch_size,
+            learning_rate=learning_rate,
+            weight_decay=weight_decay,
+            progress_callback=progress,
+        )
 
-    dataset_validation = dataset_engine.validate_training_dataset(dataset)
-    return {
-        "training": training_summary,
-        "training_bundle": {"filename": bundle_path.name, "stored_in_runtime": True},
-        "dataset": {
-            "version_id": dataset_version_id,
-            "content_dataset_id": dataset.get("dataset_id"),
-            "sample_count": int(len(dataset.get("action_targets", []))),
-            "feature_count": int(len(dataset.get("feature_names", []))),
-            "target_counts": dataset_validation.get("action_counts", {}),
-        },
-        "scaler": {
-            "version_id": scaler_version_id,
-            "fit_scope": scaler.fit_scope,
-            "fit_sample_count": scaler.fit_sample_count,
-            "method": scaler.method,
-        },
-        "model": {
+        # PHASE E: Register artifacts, save the checkpoint and validate it.
+        current_stage = "E1-E3 | FINAL DATASET VALIDATION"
+        dataset_validation = dataset.get("validation", {})
+        if not isinstance(dataset_validation, Mapping) or dataset_validation.get("valid") is not True:
+            errors = dataset_validation.get("errors", []) if isinstance(dataset_validation, Mapping) else []
+            raise ModelValidationError(
+                "Final dataset validation failed: " + "; ".join(str(item) for item in errors)
+            )
+        dataset_stats = dataset.get("stats", {})
+        dataset_stats = dataset_stats if isinstance(dataset_stats, Mapping) else {}
+        dataset_action_counts = dataset_stats.get("action_counts", {})
+        if not isinstance(dataset_action_counts, Mapping):
+            dataset_action_counts = {}
+
+        print("[PHASE E] Artifact registration and checkpoint saving started.", flush=True)
+        progress(90, "Phase E | E4/7 DATASET REGISTRATION", "Registering the validated immutable training dataset.")
+        dataset_version_id = _register_dataset_and_approve(dataset, resolved)
+
+        current_stage = "E4/7 | SCALER REGISTRATION"
+        progress(92, "Phase E | E5/7 SCALER REGISTRATION", "Registering the train-only feature scaler.")
+        scaler_version_id = _register_scaler_and_approve(
+            scaler,
+            identity=resolved,
+            dataset_version_id=dataset_version_id,
+        )
+
+        current_stage = "E6/7 | MODEL CHECKPOINT SAVING"
+        model_version_id = _generated_version_id("model")
+        identity_payload = _identity_dict(resolved)
+        feature_names = list(training_summary.get("feature_names", []))
+        feature_schema_hash = str(training_summary.get("feature_schema_hash", "")).strip()
+        if not feature_names or len(feature_names) != int(training_summary.get("input_size", 0)):
+            raise ModelSchemaError("Training summary feature names do not match the trained model input size.")
+        if not feature_schema_hash:
+            raise ModelSchemaError("Training summary is missing the feature schema hash.")
+
+        training_summary.update({
             "identity": identity_payload,
             "market": normalized_market,
+            "input_timeframes": _dataset_timeframes(bundle),
+            "input_size": len(feature_names),
+            "feature_names": feature_names,
+            "feature_order": feature_names,
+            "feature_schema_hash": feature_schema_hash,
+            "model_target_schema": MODEL_TARGET_SCHEMA,
+            "model_format_version": MODEL_FORMAT_VERSION,
             "model_version_id": model_version_id,
-            "model_path": str(saved_path),
-            "model_filename": saved_path.name,
-            "status": "DRAFT",
-            "approval_required": True,
-            "evaluation_required": True,
-            "calibration_required": True,
+            "dataset_version_id": dataset_version_id,
+            "scaler_version_id": scaler_version_id,
+            "source_bundle_schema_version": bundle.get("schema_version"),
+            "source_bundle_created_at": bundle.get("created_at"),
+            "source_bundle_filename": bundle_path.name,
+            "inference_contract_version": 2,
             "production_ready": False,
-            "approval_reason": (
-                "The autonomous model must pass multi-output evaluation and calibration "
-                "before production inference."
-            ),
-        },
-    }
+        })
+
+        progress(95, "Phase E | E6/7 MODEL CHECKPOINT SAVING", "Writing the trained model and its embedded Price Action contract.")
+        saved_path = memory_engine.save_model(
+            normalized_market,
+            model,
+            scaler,
+            training_summary,
+            identity=resolved,
+            version_id=model_version_id,
+            scaler_version_id=scaler_version_id,
+            dataset_version_id=dataset_version_id,
+            register_version=True,
+            metadata={
+                "model_target_schema": MODEL_TARGET_SCHEMA,
+                "model_format_version": MODEL_FORMAT_VERSION,
+                "feature_schema_hash": feature_schema_hash,
+                "price_target_units": PRICE_TARGET_UNITS,
+            },
+        )
+        saved_path = Path(saved_path).expanduser().resolve()
+        if saved_path.suffix.lower() != ".pth":
+            raise ModelSchemaError(f"Model checkpoint must use .pth format, received: {saved_path}")
+        progress(97, "Phase E | E6/7 MODEL CHECKPOINT SAVING", "Model checkpoint was saved and registered.")
+
+        current_stage = "E7/7 | CHECKPOINT VALIDATION"
+        print("[PHASE E] Validating the saved .pth checkpoint.", flush=True)
+        loaded_model, loaded_scaler, checkpoint = memory_engine.load_model(
+            normalized_market,
+            identity=resolved,
+            version_id=model_version_id,
+            require_approved=False,
+        )
+        if not isinstance(loaded_model, TradingMicroModel):
+            raise ModelSchemaError("Saved checkpoint did not restore the expected TradingMicroModel class.")
+        if int(getattr(loaded_model, "input_size", -1)) != len(feature_names):
+            raise ModelSchemaError("Restored checkpoint input size does not match the training feature schema.")
+        restored_names = tuple(getattr(loaded_scaler, "feature_names", ()) or ())
+        if restored_names != tuple(feature_names):
+            raise ModelSchemaError("Restored checkpoint scaler feature order does not match the training schema.")
+        if str(checkpoint.get("model_version_id", "")) != model_version_id:
+            raise ModelSchemaError("Restored checkpoint model version does not match the newly saved model.")
+        if str(checkpoint.get("model_version_status", "")).strip().upper() != "DRAFT":
+            raise ModelSchemaError("A newly trained model checkpoint must remain in DRAFT status.")
+        if str(checkpoint.get("feature_schema_hash", "")) != feature_schema_hash:
+            raise ModelSchemaError("Restored checkpoint feature schema hash does not match the training schema.")
+
+        progress(99, "Phase E | E7/7 CHECKPOINT VALIDATION", "Checkpoint integrity, schema and DRAFT status are valid.")
+        elapsed = time.perf_counter() - pipeline_started
+        print(
+            "[PHASE E] Completed | "
+            f"dataset={dataset_version_id} | scaler={scaler_version_id} | "
+            f"model={model_version_id} | status=DRAFT | elapsed={elapsed:.2f}s",
+            flush=True,
+        )
+        progress(100, "Phase E | E7/7 FINALIZATION", "Training completed and the validated DRAFT checkpoint is ready.")
+        print("[TRAIN] COMPLETED | 100% | STATUS: DRAFT", flush=True)
+
+        return {
+            "training": training_summary,
+            "training_bundle": {"filename": bundle_path.name, "stored_in_runtime": True},
+            "dataset": {
+                "version_id": dataset_version_id,
+                "content_dataset_id": dataset.get("dataset_id"),
+                "sample_count": int(len(dataset.get("action_targets", []))),
+                "feature_count": int(len(dataset.get("feature_names", []))),
+                "target_counts": dict(dataset_action_counts),
+            },
+            "scaler": {
+                "version_id": scaler_version_id,
+                "fit_scope": scaler.fit_scope,
+                "fit_sample_count": scaler.fit_sample_count,
+                "method": scaler.method,
+            },
+            "model": {
+                "identity": identity_payload,
+                "market": normalized_market,
+                "model_version_id": model_version_id,
+                "model_path": str(saved_path),
+                "model_filename": saved_path.name,
+                "status": "DRAFT",
+                "approval_required": True,
+                "evaluation_required": True,
+                "calibration_required": True,
+                "production_ready": False,
+                "approval_reason": (
+                    "The autonomous model must pass multi-output evaluation and calibration "
+                    "before production inference."
+                ),
+            },
+        }
+
+    except Exception as error:
+        failure_stage = progress.last_stage or current_stage
+        print(
+            f"[TRAIN][ERROR] stage={failure_stage} | {type(error).__name__}: {error}",
+            flush=True,
+        )
+        raise
 
 
 # ============================================================================
@@ -1648,6 +2335,9 @@ def predict_market(
         atr=atr,
     )
     prediction.update({
+        "price_action_dictionary_version": summary.get("price_action_dictionary_version") if isinstance(summary, Mapping) else None,
+        "price_action_schema_version": summary.get("price_action_schema_version") if isinstance(summary, Mapping) else None,
+        "price_action_contract_sha256": summary.get("price_action_contract_sha256") if isinstance(summary, Mapping) else None,
         "market": normalized_market,
         "target_time": int(target_time),
         "predicted_at": int(target_time),
@@ -1704,6 +2394,11 @@ def show_model_info(
         "scaler_feature_count": int(getattr(scaler, "feature_count", len(np.asarray(scaler.mean).reshape(-1)))),
         "trained_at": checkpoint.get("trained_at"),
         "format_version": checkpoint.get("format_version"),
+        "price_action_dictionary_version": summary.get("price_action_dictionary_version"),
+        "price_action_schema_version": summary.get("price_action_schema_version"),
+        "price_action_contract_sha256": summary.get("price_action_contract_sha256"),
+        "user_profile_schema": dict(summary.get("user_profile_schema", {})) if isinstance(summary.get("user_profile_schema"), Mapping) else {},
+        "user_profile_snapshot": dict(summary.get("user_profile_snapshot", {})) if isinstance(summary.get("user_profile_snapshot"), Mapping) else {},
         "training_summary": dict(summary),
     }
     print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
@@ -1815,9 +2510,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 # ============================================================================
 
 __all__ = [
+    "DEFAULT_TRAIN_DEVICE",
+    "_resolve_training_device",
     "MODEL_FORMAT_VERSION",
     "MODEL_TARGET_SCHEMA",
     "DATASET_TARGET_NAME",
+    "COMBINED_FEATURE_SCHEMA_KIND",
+    "USER_PROFILE_CUTOFF_POLICY",
+    "USER_PROFILE_FEATURE_SCOPE",
     "ACTION_CLASSES",
     "ACTION_TO_INDEX",
     "INDEX_TO_ACTION",

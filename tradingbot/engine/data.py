@@ -12,11 +12,12 @@ import inspect
 import json
 import math
 import re
-from bisect import bisect_right
+import time
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from client import (
@@ -41,13 +42,30 @@ except ImportError:
         TIMEFRAME_SECONDS,
     )
 
+try:
+    from .timeframes import (
+        TimeframeError,
+        TimeframePlan,
+        build_timeframe_plan_from_setups,
+        select_child_candles,
+        timeframe_candle_count,
+    )
+except ImportError:
+    from engine.timeframes import (
+        TimeframeError,
+        TimeframePlan,
+        build_timeframe_plan_from_setups,
+        select_child_candles,
+        timeframe_candle_count,
+    )
+
 
 # ============================================================================
 # MODULE CONFIGURATION
 # ============================================================================
 
-DATA_BUNDLE_SCHEMA_VERSION = 3
-DECISION_TIMELINE_SCHEMA_VERSION = 1
+DATA_BUNDLE_SCHEMA_VERSION = 4
+DECISION_TIMELINE_SCHEMA_VERSION = 2
 DEFAULT_NO_TRADE_SAMPLE_EVERY = 24
 DEFAULT_NO_TRADE_EXCLUSION_SECONDS = 1800
 _SAFE_FOLDER_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -195,6 +213,62 @@ class UserSetup:
             and self.end_time is not None
             and not self.label_validation_errors
         )
+
+
+class _PhaseAProgress:
+    """Report Phase A progress without allowing callback failures to stop preparation."""
+
+    def __init__(
+        self,
+        callback: Optional[Callable[[int, str, str], None]],
+    ) -> None:
+        self.callback = callback
+        self.started_at = time.perf_counter()
+        self.last_progress = -1
+        self.current_stage = "A0/8 START"
+
+    def update(self, progress: float, stage: str, message: str) -> None:
+        """Emit a monotonic overall progress value in the Phase A range (0-20)."""
+        self.current_stage = str(stage)
+        normalized = max(0, min(20, int(round(float(progress)))))
+        if normalized <= self.last_progress:
+            return
+
+        self.last_progress = normalized
+        if self.callback is None:
+            return
+
+        try:
+            self.callback(
+                normalized,
+                f"Phase A | {self.current_stage}",
+                str(message),
+            )
+        except Exception as error:
+            print(
+                f"[TRAIN][WARNING] Phase A progress callback failed: {error}",
+                flush=True,
+            )
+
+    def update_fraction(
+        self,
+        start: float,
+        end: float,
+        current: int,
+        total: int,
+        stage: str,
+        message: str,
+    ) -> None:
+        """Map a loop's progress into a small overall Phase A progress interval."""
+        if total <= 0:
+            self.update(end, stage, message)
+            return
+        fraction = max(0.0, min(1.0, float(current) / float(total)))
+        self.update(float(start) + (float(end) - float(start)) * fraction, stage, message)
+
+    @property
+    def elapsed_seconds(self) -> float:
+        return max(0.0, time.perf_counter() - self.started_at)
 
 
 # ============================================================================
@@ -1017,18 +1091,22 @@ def closest_setup(
 
 
 def collect_required_timeframes(setups: Sequence[UserSetup]) -> List[str]:
-    """Collect unique supported timeframes referenced by all supplied setups."""
+    """Collect unique supported timeframes in coarse-to-fine order."""
     required = {
-        timeframe
+        str(timeframe).strip().upper()
         for setup in setups
         for timeframe in (
             setup.setup_timeframe,
             setup.entry_timeframe,
             setup.resolution_timeframe,
         )
-        if timeframe and timeframe in SUPPORTED_TIMEFRAMES
+        if timeframe and str(timeframe).strip().upper() in TIMEFRAME_SECONDS
     }
-    return [timeframe for timeframe in SUPPORTED_TIMEFRAMES if timeframe in required]
+    return sorted(
+        required,
+        key=lambda timeframe: int(TIMEFRAME_SECONDS[timeframe]),
+        reverse=True,
+    )
 
 
 def extract_manual_levels(
@@ -1144,7 +1222,11 @@ def select_required_timeframes(setups_or_timeframes: Iterable[Any]) -> List[str]
             if timeframe in SUPPORTED_TIMEFRAMES:
                 requested.add(timeframe)
 
-    return [timeframe for timeframe in SUPPORTED_TIMEFRAMES if timeframe in requested]
+    return sorted(
+        requested,
+        key=lambda timeframe: int(TIMEFRAME_SECONDS[timeframe]),
+        reverse=True,
+    )
 
 
 def _select_decision_timeframe(
@@ -1172,11 +1254,11 @@ def _select_decision_timeframe(
     if not available:
         return None
 
-    return min(
+    return max(
         available,
         key=lambda timeframe: (
             int(TIMEFRAME_SECONDS[timeframe]),
-            SUPPORTED_TIMEFRAMES.index(timeframe),
+            -SUPPORTED_TIMEFRAMES.index(timeframe),
         ),
     )
 
@@ -1185,6 +1267,8 @@ def _build_decision_timeline(
     candles_by_timeframe: Mapping[str, Sequence[Candle]],
     setups: Sequence[UserSetup],
     decision_timeframe: Optional[str],
+    *,
+    progress: Optional[_PhaseAProgress] = None,
 ) -> List[Dict[str, Any]]:
     """Create chronological decision timestamps without copying future candles."""
     if decision_timeframe is None:
@@ -1205,10 +1289,19 @@ def _build_decision_timeline(
             "sample_origin": "HISTORICAL_CANDLE_CLOSE",
             "manual_setup_ids": [],
         }
+        if progress is not None and (index == len(source_candles) - 1 or index % 256 == 0):
+            progress.update_fraction(
+                6.0,
+                6.8,
+                index + 1,
+                len(source_candles),
+                "A3/8 DECISION TIMELINE",
+                f"Indexing decision candles: {index + 1}/{len(source_candles)}.",
+            )
 
     last_market_time = source_close_times[-1] if source_close_times else None
 
-    for setup in setups:
+    for setup_index, setup in enumerate(setups):
         decision_time = setup.decision_time
         if decision_time is None:
             continue
@@ -1235,9 +1328,19 @@ def _build_decision_timeline(
             points[decision_time] = point
 
         point["manual_setup_ids"].append(int(setup.id))
+        if progress is not None and (setup_index == len(setups) - 1 or setup_index % 64 == 0):
+            progress.update_fraction(
+                6.8,
+                7.4,
+                setup_index + 1,
+                len(setups),
+                "A3/8 DECISION TIMELINE",
+                f"Aligning Learning trades: {setup_index + 1}/{len(setups)}.",
+            )
 
     timeline: List[Dict[str, Any]] = []
-    for decision_time in sorted(points):
+    sorted_decision_times = sorted(points)
+    for point_index, decision_time in enumerate(sorted_decision_times):
         point = points[decision_time]
         setup_ids = sorted(set(int(value) for value in point["manual_setup_ids"]))
         source_candle_time = point.get("source_candle_time")
@@ -1258,8 +1361,180 @@ def _build_decision_timeline(
                 "point_in_time_policy": "CLOSED_CANDLES_ONLY",
             }
         )
+        if progress is not None and (
+            point_index == len(sorted_decision_times) - 1 or point_index % 512 == 0
+        ):
+            progress.update_fraction(
+                7.4,
+                8.0,
+                point_index + 1,
+                len(sorted_decision_times),
+                "A3/8 DECISION TIMELINE",
+                f"Finalizing chronological timeline: {point_index + 1}/{len(sorted_decision_times)}.",
+            )
 
     return timeline
+
+
+def _build_coarse_to_fine_windows(
+    timeframe_plan: TimeframePlan,
+    candles_by_timeframe: Mapping[str, Sequence[Candle]],
+    decision_timeline: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Attach compact child-candle index windows to every decision point.
+
+    Each child range points into the full normalized candle archive. Candle
+    rows are not copied into the timeline, keeping the stored bundle compact.
+    Only child candles fully closed by the decision cutoff are included.
+    """
+    flow = tuple(timeframe_plan.flow)
+    candle_archives = {
+        timeframe: list(candles_by_timeframe.get(timeframe, []))
+        for timeframe in flow
+    }
+    open_times = {
+        timeframe: [int(candle.time) for candle in candle_archives[timeframe]]
+        for timeframe in flow
+    }
+
+    complete_points = 0
+    partial_points = 0
+    points_without_parent = 0
+    total_windows = 0
+    incomplete_windows = 0
+
+    for point in decision_timeline:
+        decision_time = parse_timestamp(point.get("decision_time"))
+        setup_candle_time = parse_timestamp(point.get("source_candle_time"))
+        setup_archive = candle_archives.get(timeframe_plan.setup_timeframe, [])
+        setup_times = open_times.get(timeframe_plan.setup_timeframe, [])
+
+        setup_index: Optional[int] = None
+        raw_setup_index = point.get("source_candle_index")
+        try:
+            candidate_index = int(raw_setup_index)
+        except (TypeError, ValueError, OverflowError):
+            candidate_index = -1
+
+        if (
+            setup_candle_time is not None
+            and 0 <= candidate_index < len(setup_archive)
+            and int(setup_archive[candidate_index].time) == setup_candle_time
+        ):
+            setup_index = candidate_index
+        elif setup_candle_time is not None:
+            candidate_index = bisect_left(setup_times, setup_candle_time)
+            if candidate_index < len(setup_times) and setup_times[candidate_index] == setup_candle_time:
+                setup_index = candidate_index
+
+        level_records: List[Dict[str, Any]] = []
+        if len(flow) > 1:
+            parent_refs: List[Tuple[int, int]] = (
+                [(setup_candle_time, setup_index)]
+                if setup_index is not None and setup_candle_time is not None and decision_time is not None
+                else []
+            )
+
+            for level_index, (parent_timeframe, child_timeframe) in enumerate(zip(flow, flow[1:])):
+                expected_count = timeframe_candle_count(parent_timeframe, child_timeframe)
+                parent_duration = int(TIMEFRAME_SECONDS[parent_timeframe])
+                child_archive = candle_archives.get(child_timeframe, [])
+                child_open_times = open_times.get(child_timeframe, [])
+                windows: List[Dict[str, Any]] = []
+                next_parent_refs: List[Tuple[int, int]] = []
+
+                for parent_candle_time, parent_candle_index in parent_refs:
+                    parent_end_time = int(parent_candle_time) + parent_duration
+                    child_start_index = bisect_left(child_open_times, int(parent_candle_time))
+                    child_search_end = bisect_left(child_open_times, parent_end_time)
+                    candidate_rows = child_archive[child_start_index:child_search_end]
+
+                    selected_rows = select_child_candles(
+                        int(parent_candle_time),
+                        parent_timeframe,
+                        candidate_rows,
+                        child_timeframe,
+                        as_of_time=decision_time,
+                    )
+                    selected_count = len(selected_rows)
+                    child_end_index = child_start_index + selected_count
+                    complete = selected_count == expected_count
+
+                    windows.append(
+                        {
+                            "parent_candle_index": int(parent_candle_index),
+                            "parent_candle_time": int(parent_candle_time),
+                            "child_start_index": int(child_start_index),
+                            "child_end_index": int(child_end_index),
+                            "available_child_count": int(selected_count),
+                            "expected_child_count": int(expected_count),
+                            "complete": bool(complete),
+                        }
+                    )
+                    total_windows += 1
+                    if not complete:
+                        incomplete_windows += 1
+
+                    for offset, child_candle in enumerate(selected_rows):
+                        next_parent_refs.append(
+                            (int(child_candle.time), int(child_start_index + offset))
+                        )
+
+                if len(flow) == 2:
+                    child_role = "ENTRY"
+                elif level_index == 0:
+                    child_role = "CONFIRMATION"
+                else:
+                    child_role = "PRECISE_ENTRY"
+
+                level_records.append(
+                    {
+                        "level": int(level_index + 1),
+                        "parent_timeframe": parent_timeframe,
+                        "child_timeframe": child_timeframe,
+                        "child_role": child_role,
+                        "expected_child_count_per_parent": int(expected_count),
+                        "windows": windows,
+                    }
+                )
+                parent_refs = next_parent_refs
+
+        if len(flow) == 1:
+            status = "SINGLE_TIMEFRAME"
+            complete_points += 1
+        elif setup_index is None or decision_time is None:
+            status = "NO_PARENT_CANDLE"
+            points_without_parent += 1
+        elif any(
+            not window.get("complete", False)
+            for level in level_records
+            for window in level.get("windows", [])
+        ):
+            status = "PARTIAL"
+            partial_points += 1
+        else:
+            status = "COMPLETE"
+            complete_points += 1
+
+        point["coarse_to_fine_windows"] = {
+            "plan_id": timeframe_plan.configuration_id,
+            "flow": list(flow),
+            "setup_candle_time": setup_candle_time,
+            "setup_candle_index": setup_index,
+            "status": status,
+            "levels": level_records,
+        }
+
+    return {
+        "plan_id": timeframe_plan.configuration_id,
+        "flow": list(flow),
+        "decision_point_count": len(decision_timeline),
+        "complete_point_count": complete_points,
+        "partial_point_count": partial_points,
+        "points_without_parent_candle": points_without_parent,
+        "parent_child_window_count": total_windows,
+        "incomplete_parent_child_window_count": incomplete_windows,
+    }
 
 
 def _build_manual_trade_targets(
@@ -1327,6 +1602,7 @@ def _generate_no_trade_candidates(
     sample_every: int,
     exclusion_seconds: int,
     identity_payload: Mapping[str, str],
+    progress: Optional[_PhaseAProgress] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Build market-only candidate times without assigning WAIT labels prematurely."""
     if decision_timeframe is None:
@@ -1356,6 +1632,9 @@ def _generate_no_trade_candidates(
 
     if not isinstance(raw_candidates, Sequence) or isinstance(raw_candidates, (str, bytes)):
         return [], ["The no-trade candidate generator returned an invalid value."]
+
+    if progress is not None:
+        progress.update(9.5, "A4/8 TRADE TARGETS", "Filtering no-trade decision candidates.")
 
     decision_candles = list(candles_by_timeframe.get(decision_timeframe, []))
     decision_duration = int(TIMEFRAME_SECONDS[decision_timeframe])
@@ -1413,8 +1692,19 @@ def _generate_no_trade_candidates(
             }
         )
         candidates.append(record)
+        if progress is not None and (len(candidates) % 512 == 0):
+            progress.update_fraction(
+                9.5,
+                10.8,
+                len(candidates),
+                max(1, len(raw_candidates)),
+                "A4/8 TRADE TARGETS",
+                f"Filtering no-trade candidates: {len(candidates)}/{len(raw_candidates)} accepted.",
+            )
 
     candidates.sort(key=lambda item: int(item["decision_time"]))
+    if progress is not None:
+        progress.update(10.8, "A4/8 TRADE TARGETS", "No-trade candidate filtering completed.")
     return candidates, []
 
 
@@ -1480,6 +1770,8 @@ def _load_historical_data(
     market: str,
     timeframes: Sequence[str],
     identity: ClientIdentity,
+    *,
+    progress: Optional[_PhaseAProgress] = None,
 ) -> Tuple[Dict[str, List[Candle]], Dict[str, Dict[str, Any]], List[str]]:
     """Load shared market archives and return normalized candles plus reports."""
     if not timeframes:
@@ -1498,25 +1790,57 @@ def _load_historical_data(
     if not callable(loader):
         return {}, {}, ["history does not expose a supported candle loader."]
 
-    try:
-        loaded = _invoke_with_supported_keywords(
-            loader,
-            market,
-            list(timeframes),
-            identity=identity,
-        )
-    except Exception as error:
-        return {}, {}, [f"Could not load historical candles: {error}"]
-
     raw_candles: Any
     raw_reports: Any
-    if loader_kind == "with_reports":
-        if not isinstance(loaded, tuple) or len(loaded) != 2:
-            return {}, {}, ["history.load_candles_with_reports returned an invalid value."]
-        raw_candles, raw_reports = loaded
-    else:
-        raw_candles = loaded
+    single_loader = getattr(module, "load_candles_with_report", None)
+
+    # When progress reporting is active, read one timeframe at a time so the
+    # overall preparation callback can advance between historical archives.
+    if progress is not None and progress.callback is not None and callable(single_loader):
+        raw_candles = {}
         raw_reports = {}
+        for timeframe_index, timeframe in enumerate(timeframes):
+            try:
+                loaded_one = _invoke_with_supported_keywords(
+                    single_loader,
+                    market,
+                    timeframe,
+                    identity=identity,
+                )
+            except Exception as error:
+                return {}, {}, [f"Could not load historical candles for {timeframe}: {error}"]
+
+            if not isinstance(loaded_one, tuple) or len(loaded_one) != 2:
+                return {}, {}, [
+                    f"history.load_candles_with_report returned an invalid value for {timeframe}."
+                ]
+            raw_candles[timeframe], raw_reports[timeframe] = loaded_one
+            progress.update_fraction(
+                3.0,
+                4.4,
+                timeframe_index + 1,
+                len(timeframes),
+                "A2/8 HISTORICAL CANDLES",
+                f"Loaded historical archive: {timeframe} ({timeframe_index + 1}/{len(timeframes)}).",
+            )
+    else:
+        try:
+            loaded = _invoke_with_supported_keywords(
+                loader,
+                market,
+                list(timeframes),
+                identity=identity,
+            )
+        except Exception as error:
+            return {}, {}, [f"Could not load historical candles: {error}"]
+
+        if loader_kind == "with_reports":
+            if not isinstance(loaded, tuple) or len(loaded) != 2:
+                return {}, {}, ["history.load_candles_with_reports returned an invalid value."]
+            raw_candles, raw_reports = loaded
+        else:
+            raw_candles = loaded
+            raw_reports = {}
 
     if not isinstance(raw_candles, Mapping):
         return {}, {}, ["The historical candle loader did not return a mapping."]
@@ -1527,7 +1851,7 @@ def _load_historical_data(
     reports: Dict[str, Dict[str, Any]] = {}
     issues: List[str] = []
 
-    for timeframe in timeframes:
+    for timeframe_index, timeframe in enumerate(timeframes):
         raw_rows = raw_candles.get(timeframe, raw_candles.get(str(timeframe).lower(), []))
         candles, quality = normalize_candles(raw_rows or [])
         normalized[timeframe] = candles
@@ -1545,6 +1869,15 @@ def _load_historical_data(
         if quality["duplicate_candle_count"]:
             issues.append(
                 f"{timeframe} archive contains {quality['duplicate_candle_count']} duplicate timestamp(s)."
+            )
+        if progress is not None:
+            progress.update_fraction(
+                4.4 if progress.callback is not None else 3.0,
+                5.0,
+                timeframe_index + 1,
+                len(timeframes),
+                "A2/8 HISTORICAL CANDLES",
+                f"Validating historical candles: {timeframe} ({timeframe_index + 1}/{len(timeframes)}).",
             )
 
     return normalized, reports, issues
@@ -1606,6 +1939,8 @@ def _load_market_memory(
     setups: Sequence[UserSetup],
     decision_times: Optional[Sequence[int]] = None,
     required_timeframes: Optional[Sequence[str]] = None,
+    *,
+    progress: Optional[_PhaseAProgress] = None,
 ) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, List[Dict[str, Any]]], Dict[str, Any], List[str]]:
 
     """Load market patterns and events known by the latest training decision."""
@@ -1657,7 +1992,7 @@ def _load_market_memory(
     skipped_without_recognition_time = 0
     skipped_invalid_pattern_chronology = 0
 
-    for timeframe in selected_timeframes:
+    for timeframe_index, timeframe in enumerate(selected_timeframes):
         try:
             raw_patterns = list(
                 _invoke_with_supported_keywords(
@@ -1743,6 +2078,15 @@ def _load_market_memory(
             )
         )
         events_by_timeframe[timeframe] = normalized_events
+        if progress is not None:
+            progress.update_fraction(
+                14.0,
+                14.8,
+                timeframe_index + 1,
+                len(selected_timeframes),
+                "A6/8 MARKET MEMORY",
+                f"Loading stored market patterns and events: {timeframe} ({timeframe_index + 1}/{len(selected_timeframes)}).",
+            )
 
     report = {
         "pattern_count": sum(len(records) for records in patterns_by_timeframe.values()),
@@ -1766,11 +2110,13 @@ def _market_memory_by_setup(
     setups: Sequence[UserSetup],
     patterns_by_timeframe: Mapping[str, Sequence[Mapping[str, Any]]],
     events_by_timeframe: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    progress: Optional[_PhaseAProgress] = None,
 ) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
     """Create an as-of snapshot of market patterns and events for every setup."""
     memory_by_setup: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
 
-    for setup in setups:
+    for setup_index, setup in enumerate(setups):
         cutoff = setup.decision_time
         available_patterns: List[Dict[str, Any]] = []
         available_events: List[Dict[str, Any]] = []
@@ -1809,6 +2155,15 @@ def _market_memory_by_setup(
             "patterns": available_patterns,
             "events": available_events,
         }
+        if progress is not None:
+            progress.update_fraction(
+                14.8,
+                15.0,
+                setup_index + 1,
+                len(setups),
+                "A6/8 MARKET MEMORY",
+                f"Building point-in-time market-memory snapshots: {setup_index + 1}/{len(setups)}.",
+            )
 
     return memory_by_setup
 
@@ -1853,6 +2208,8 @@ def validate_training_data(bundle: Dict[str, Any]) -> Dict[str, Any]:
                 "market_memory_archive",
             }
         )
+    if int(bundle.get("schema_version", 0) or 0) >= 4:
+        required_keys.add("timeframe_plan")
     missing_keys = sorted(required_keys - set(bundle))
     if missing_keys:
         errors.append("Missing bundle keys: " + ", ".join(missing_keys))
@@ -1929,12 +2286,83 @@ def validate_training_data(bundle: Dict[str, Any]) -> Dict[str, Any]:
                 )
 
     historical_data = bundle.get("historical_data", {})
+    timeframe_plan = bundle.get("timeframe_plan")
+    plan_flow: List[str] = []
+    schema_version = int(bundle.get("schema_version", 0) or 0)
+    if schema_version >= 4 and not isinstance(timeframe_plan, Mapping):
+        errors.append("Schema-v4 Training Data Bundle requires a valid timeframe_plan mapping.")
+    elif timeframe_plan is not None:
+        if not isinstance(timeframe_plan, Mapping):
+            errors.append("timeframe_plan must be a mapping.")
+        else:
+            raw_flow = timeframe_plan.get("flow", timeframe_plan.get("timeframes", []))
+            if not isinstance(raw_flow, list) or not 1 <= len(raw_flow) <= 3:
+                errors.append("timeframe_plan.flow must contain one to three timeframe values.")
+            else:
+                normalized_flow = [str(value).strip().upper() for value in raw_flow]
+                unsupported_flow = [
+                    value for value in normalized_flow
+                    if value not in TIMEFRAME_SECONDS
+                ]
+                if unsupported_flow:
+                    errors.append(
+                        "timeframe_plan.flow contains unsupported timeframe value(s): "
+                        + ", ".join(unsupported_flow)
+                    )
+                else:
+                    duplicate_flow = len(set(normalized_flow)) != len(normalized_flow)
+                    sorted_flow = sorted(
+                        normalized_flow,
+                        key=lambda value: int(TIMEFRAME_SECONDS[value]),
+                        reverse=True,
+                    )
+                    if duplicate_flow:
+                        errors.append("timeframe_plan.flow contains duplicate timeframe values.")
+                    if normalized_flow != sorted_flow:
+                        errors.append("timeframe_plan.flow is not ordered from largest to smallest.")
+                    if not duplicate_flow and normalized_flow == sorted_flow:
+                        plan_flow = normalized_flow
+                        expected_setup = plan_flow[0]
+                        expected_entry = plan_flow[1] if len(plan_flow) > 1 else expected_setup
+                        expected_precise = plan_flow[2] if len(plan_flow) == 3 else None
+                        if str(timeframe_plan.get("setup_timeframe", "")).strip().upper() != expected_setup:
+                            errors.append("timeframe_plan.setup_timeframe does not match its flow.")
+                        if str(timeframe_plan.get("entry_timeframe", "")).strip().upper() != expected_entry:
+                            errors.append("timeframe_plan.entry_timeframe does not match its flow.")
+                        stored_precise = timeframe_plan.get("precise_timeframe")
+                        stored_precise = (
+                            str(stored_precise).strip().upper()
+                            if stored_precise not in (None, "")
+                            else None
+                        )
+                        if stored_precise != expected_precise:
+                            errors.append("timeframe_plan.precise_timeframe does not match its flow.")
+                        effective_entry = str(
+                            timeframe_plan.get("effective_entry_timeframe", "")
+                        ).strip().upper()
+                        if effective_entry != (expected_precise or expected_entry):
+                            errors.append("timeframe_plan.effective_entry_timeframe does not match its flow.")
+                        if timeframe_plan.get("count") is not None and timeframe_plan.get("count") != len(plan_flow):
+                            errors.append("timeframe_plan.count does not match its flow length.")
+                        stored_timeframes = timeframe_plan.get("timeframes")
+                        if stored_timeframes is not None and stored_timeframes != plan_flow:
+                            errors.append("timeframe_plan.timeframes does not match its flow.")
+            if not str(timeframe_plan.get("configuration_id", "")).strip():
+                errors.append("timeframe_plan.configuration_id is missing.")
+
     point_in_time_data = (
         historical_data.get("point_in_time_candles_by_setup", {})
         if isinstance(historical_data, Mapping)
         else {}
     )
     timeframe_data = bundle.get("timeframe_data", [])
+    if plan_flow and isinstance(historical_data, Mapping):
+        if bundle.get("decision_timeframe") != plan_flow[0]:
+            errors.append("Bundle decision_timeframe does not match the setup timeframe in timeframe_plan.")
+        stored_timeframes = historical_data.get("timeframes", [])
+        if isinstance(stored_timeframes, list) and set(str(value).upper() for value in stored_timeframes) != set(plan_flow):
+            errors.append("Historical candle archives do not match timeframe_plan.flow.")
+
     if isinstance(point_in_time_data, Mapping) and isinstance(timeframe_data, list):
         cutoff_by_setup = {
             str(record.get("id")): record.get("decision_time")
@@ -2053,6 +2481,94 @@ def validate_training_data(bundle: Dict[str, Any]) -> Dict[str, Any]:
                     errors.append(
                         f"Decision timeline row {index} uses a source candle not closed by its decision time."
                     )
+            if plan_flow:
+                if timeframe != plan_flow[0]:
+                    errors.append(
+                        f"Decision timeline row {index} does not use the setup timeframe as its source chart."
+                    )
+                nested_windows = point.get("coarse_to_fine_windows")
+                if not isinstance(nested_windows, Mapping):
+                    errors.append(f"Decision timeline row {index} has no coarse-to-fine window metadata.")
+                else:
+                    if nested_windows.get("plan_id") != timeframe_plan.get("configuration_id"):
+                        errors.append(f"Decision timeline row {index} references a different timeframe plan.")
+                    if nested_windows.get("flow") != plan_flow:
+                        errors.append(f"Decision timeline row {index} has a different timeframe flow.")
+                    if parse_timestamp(nested_windows.get("setup_candle_time")) != source_candle_time:
+                        errors.append(f"Decision timeline row {index} has a mismatched setup candle timestamp.")
+                    levels = nested_windows.get("levels", [])
+                    if not isinstance(levels, list) or len(levels) != max(0, len(plan_flow) - 1):
+                        errors.append(f"Decision timeline row {index} has an invalid coarse-to-fine level count.")
+                    else:
+                        candle_archives = historical_data.get("candles_by_timeframe", {}) if isinstance(historical_data, Mapping) else {}
+                        if not isinstance(candle_archives, Mapping):
+                            candle_archives = {}
+                        for level_index, level in enumerate(levels):
+                            if not isinstance(level, Mapping):
+                                errors.append(f"Decision timeline row {index} level {level_index} is not a mapping.")
+                                continue
+                            parent_timeframe = plan_flow[level_index]
+                            child_timeframe = plan_flow[level_index + 1]
+                            if level.get("parent_timeframe") != parent_timeframe or level.get("child_timeframe") != child_timeframe:
+                                errors.append(f"Decision timeline row {index} level {level_index} does not match timeframe flow.")
+                                continue
+                            expected_count = int(TIMEFRAME_SECONDS[parent_timeframe]) // int(TIMEFRAME_SECONDS[child_timeframe])
+                            if level.get("expected_child_count_per_parent") != expected_count:
+                                errors.append(f"Decision timeline row {index} level {level_index} has an invalid child candle ratio.")
+                            expected_role = (
+                                "ENTRY" if len(plan_flow) == 2
+                                else "CONFIRMATION" if level_index == 0
+                                else "PRECISE_ENTRY"
+                            )
+                            if level.get("child_role") != expected_role:
+                                errors.append(f"Decision timeline row {index} level {level_index} has an invalid child role.")
+                            windows = level.get("windows", [])
+                            if not isinstance(windows, list):
+                                errors.append(f"Decision timeline row {index} level {level_index} windows must be a list.")
+                                continue
+                            parent_rows = candle_archives.get(parent_timeframe, []) or []
+                            child_rows = candle_archives.get(child_timeframe, []) or []
+                            for window_index, window in enumerate(windows):
+                                if not isinstance(window, Mapping):
+                                    errors.append(f"Decision timeline row {index} has a malformed child window.")
+                                    continue
+                                try:
+                                    parent_index = int(window.get("parent_candle_index"))
+                                    child_start = int(window.get("child_start_index"))
+                                    child_end = int(window.get("child_end_index"))
+                                    available_count = int(window.get("available_child_count"))
+                                except (TypeError, ValueError, OverflowError):
+                                    errors.append(f"Decision timeline row {index} has invalid candle window indexes.")
+                                    continue
+                                if not (0 <= parent_index < len(parent_rows)):
+                                    errors.append(f"Decision timeline row {index} has an out-of-range parent candle index.")
+                                    continue
+                                if not (0 <= child_start <= child_end <= len(child_rows)) or child_end - child_start != available_count:
+                                    errors.append(f"Decision timeline row {index} has an invalid child candle index range.")
+                                    continue
+                                parent_time = parse_timestamp(_read_object_field(parent_rows[parent_index], "time"))
+                                expected_parent_time = parse_timestamp(window.get("parent_candle_time"))
+                                if parent_time is None or parent_time != expected_parent_time:
+                                    errors.append(f"Decision timeline row {index} child window parent timestamp does not match its index.")
+                                    continue
+                                if available_count > expected_count:
+                                    errors.append(f"Decision timeline row {index} has more child candles than the parent timeframe allows.")
+                                    continue
+                                if bool(window.get("complete")) != (available_count == expected_count):
+                                    errors.append(f"Decision timeline row {index} has an inconsistent child-window completeness flag.")
+                                if available_count:
+                                    first_child_time = parse_timestamp(_read_object_field(child_rows[child_start], "time"))
+                                    last_child_time = parse_timestamp(_read_object_field(child_rows[child_end - 1], "time"))
+                                    parent_end = parent_time + int(TIMEFRAME_SECONDS[parent_timeframe])
+                                    if (
+                                        first_child_time is None
+                                        or last_child_time is None
+                                        or first_child_time < parent_time
+                                        or last_child_time + int(TIMEFRAME_SECONDS[child_timeframe]) > parent_end
+                                        or last_child_time + int(TIMEFRAME_SECONDS[child_timeframe]) > decision_time
+                                    ):
+                                        errors.append(f"Decision timeline row {index} contains child candles outside the closed parent window.")
+
             for forbidden in (
                 "entry", "sl", "tp", "entry_target", "stop_loss_target",
                 "take_profit_target", "actual_outcome", "outcome_target",
@@ -2206,7 +2722,7 @@ def validate_training_data(bundle: Dict[str, Any]) -> Dict[str, Any]:
         "warnings": warnings,
     }
 
-def prepare_training_data(
+def _prepare_training_data_impl(
     market: str,
     user_id: Optional[str] = None,
     *,
@@ -2217,6 +2733,7 @@ def prepare_training_data(
     decision_timeframe: Optional[str] = None,
     no_trade_sample_every: int = DEFAULT_NO_TRADE_SAMPLE_EVERY,
     no_trade_exclusion_seconds: int = DEFAULT_NO_TRADE_EXCLUSION_SECONDS,
+    _progress: Optional[_PhaseAProgress] = None,
 ) -> Dict[str, Any]:
     """Assemble full-market history and point-in-time autonomous decision samples.
 
@@ -2244,48 +2761,91 @@ def prepare_training_data(
     normalized_market = safe_market_folder(resolved.market)
     identity_payload = _identity_to_dict(resolved)
 
+    if _progress is not None:
+        _progress.update(1, "A1/8 LEARNING DATA", "Loading the user's Learning trade records.")
     raw_records = load_learning_setup_records(
         normalized_market,
         identity=resolved,
     )
+    try:
+        timeframe_plan = build_timeframe_plan_from_setups(raw_records)
+    except TimeframeError as error:
+        raise DataBundleError(f"Learning timeframe configuration is invalid: {error}") from error
+
     setups = normalize_learning_setups(raw_records)
-
-    
-    required_timeframes = collect_required_timeframes(setups)
-
-    # Load only the timeframes referenced by the Learning setups.
-    # An explicitly requested decision timeframe must also be loaded.
-    load_timeframes = list(required_timeframes)
-
-    if decision_timeframe is not None:
-        requested_decision_timeframe = str(decision_timeframe).strip().upper()
-
-        if requested_decision_timeframe not in SUPPORTED_TIMEFRAMES:
-            raise ValueError(
-                f"Unsupported decision timeframe "
-                f"'{requested_decision_timeframe}' for the current runtime."
-            )
-
-        load_timeframes = select_required_timeframes(
-            [*load_timeframes, requested_decision_timeframe]
+    if _progress is not None:
+        _progress.update(
+            2,
+            "A1/8 LEARNING DATA",
+            f"Loaded and normalized {len(setups)} Learning trade(s).",
         )
 
+    required_timeframes = list(timeframe_plan.flow)
+
+    # The largest configured timeframe is the main setup and scanning chart.
+    if decision_timeframe is not None:
+        requested_decision_timeframe = str(decision_timeframe).strip().upper()
+        if requested_decision_timeframe not in TIMEFRAME_SECONDS:
+            raise ValueError(
+                f"Unsupported decision timeframe '{requested_decision_timeframe}' for the current runtime."
+            )
+        if requested_decision_timeframe != timeframe_plan.setup_timeframe:
+            raise DataBundleError(
+                "decision_timeframe must match the largest setup timeframe "
+                f"defined by the Timeframe Manager ({timeframe_plan.setup_timeframe})."
+            )
+
+    load_timeframes = list(timeframe_plan.flow)
+
+    if _progress is not None:
+        _progress.update(
+            3,
+            "A2/8 HISTORICAL CANDLES",
+            f"Loading historical candles for {len(load_timeframes)} timeframe(s).",
+        )
     candles_by_timeframe, history_reports, history_issues = _load_historical_data(
         normalized_market,
         load_timeframes,
         resolved,
+        progress=_progress,
     )
-
+    if _progress is not None and _progress.last_progress < 5:
+        _progress.update(
+            5,
+            "A2/8 HISTORICAL CANDLES",
+            "Historical candle loading and normalization completed.",
+        )
+        loaded_candle_count = sum(
+            len(candles_by_timeframe.get(timeframe, []))
+            for timeframe in load_timeframes
+        )
+        print(
+            f"[PHASE A] Inputs loaded | trades={len(setups)} | "
+            f"timeframes={len(load_timeframes)} | candles={loaded_candle_count}",
+            flush=True,
+        )
 
     selected_decision_timeframe = _select_decision_timeframe(
         candles_by_timeframe,
-        decision_timeframe,
+        timeframe_plan.setup_timeframe,
     )
+    if _progress is not None:
+        _progress.update(6, "A3/8 DECISION TIMELINE", "Building the chronological decision timeline.")
     decision_timeline = _build_decision_timeline(
         candles_by_timeframe,
         setups,
         selected_decision_timeframe,
+        progress=_progress,
     )
+    coarse_to_fine_report = _build_coarse_to_fine_windows(
+        timeframe_plan,
+        candles_by_timeframe,
+        decision_timeline,
+    )
+    if _progress is not None and _progress.last_progress < 8:
+        _progress.update(8, "A3/8 DECISION TIMELINE", "Decision timeline completed.")
+    if _progress is not None:
+        _progress.update(9, "A4/8 TRADE TARGETS", "Preparing manual trade targets and NO TRADE candidates.")
     manual_trade_targets = _build_manual_trade_targets(
         setups,
         identity_payload,
@@ -2310,6 +2870,7 @@ def prepare_training_data(
         sample_every=int(no_trade_sample_every),
         exclusion_seconds=int(no_trade_exclusion_seconds),
         identity_payload=identity_payload,
+        progress=_progress,
     )
 
     no_trade_times = {
@@ -2326,16 +2887,60 @@ def prepare_training_data(
         else:
             point["sample_type"] = "MARKET_CONTEXT"
 
+    if _progress is not None:
+        _progress.update(11, "A4/8 TRADE TARGETS", "Manual targets and NO TRADE candidates completed.")
+        _progress.update(12, "A5/8 SUPPORT RESISTANCE", "Building automatic and manual Support/Resistance levels.")
+
     auto_levels_by_setup, feature_issues = _build_automatic_levels(
         candles_by_timeframe,
         setups,
     )
     manual_levels_by_setup = extract_manual_levels(setups)
+    if _progress is not None:
+        _progress.update(13, "A5/8 SUPPORT RESISTANCE", "Support/Resistance preparation completed.")
 
     candle_counts = {
         timeframe: len(candles_by_timeframe.get(timeframe, []))
         for timeframe in load_timeframes
     }
+    timeline_times = [int(point["decision_time"]) for point in decision_timeline]
+    if _progress is not None:
+        _progress.update(14, "A6/8 MARKET MEMORY", "Loading stored patterns and market events.")
+
+    patterns_by_timeframe, events_by_timeframe, market_memory_report, market_memory_issues = (
+        _load_market_memory(
+            normalized_market,
+            setups,
+            decision_times=timeline_times,
+            required_timeframes=required_timeframes,
+            progress=_progress,
+        )
+    )
+
+    market_memory_by_setup = _market_memory_by_setup(
+        setups,
+        patterns_by_timeframe,
+        events_by_timeframe,
+        progress=_progress,
+    )
+    if _progress is not None and _progress.last_progress < 15:
+        _progress.update(15, "A6/8 MARKET MEMORY", "Market-memory snapshots completed.")
+    market_memory_archive = {
+        "patterns_by_timeframe": patterns_by_timeframe,
+        "events_by_timeframe": events_by_timeframe,
+    }
+    if _progress is not None:
+        print(
+            "[PHASE A] Context prepared | "
+            f"decisions={len(decision_timeline)} | "
+            f"manual_targets={len(manual_trade_targets)} | "
+            f"no_trade_candidates={len(no_trade_candidates)} | "
+            f"levels={sum(len(levels) for levels in auto_levels_by_setup.values())} | "
+            f"patterns={int((market_memory_report or {}).get('pattern_count', 0) or 0)} | "
+            f"events={int((market_memory_report or {}).get('event_count', 0) or 0)}",
+            flush=True,
+        )
+
     missing_timeframes = [
         timeframe
         for timeframe in required_timeframes
@@ -2367,7 +2972,10 @@ def prepare_training_data(
     point_in_time_candles_by_setup: Dict[str, Dict[str, List[Candle]]] = {}
     history_alignment_issues: List[str] = []
 
-    for setup in setups:
+    if _progress is not None:
+        _progress.update(16, "A7/8 POINT-IN-TIME HISTORY", "Building point-in-time history for each Learning trade.")
+
+    for setup_index, setup in enumerate(setups):
         setup_required_timeframes = [
             timeframe
             for timeframe in (
@@ -2425,11 +3033,23 @@ def prepare_training_data(
                 "entry_timeframe": setup.entry_timeframe,
                 "resolution_timeframe": setup.resolution_timeframe,
                 "required_timeframes": setup_required_timeframes,
+                "timeframe_plan_id": timeframe_plan.configuration_id,
+                "timeframe_flow": list(timeframe_plan.flow),
+                "effective_entry_timeframe": timeframe_plan.effective_entry_timeframe,
                 "feature_timeframes": list(SUPPORTED_TIMEFRAMES),
                 "available_at_decision": available_at_decision,
                 "feature_candle_limit": candle_limit,
             }
         )
+        if _progress is not None:
+            _progress.update_fraction(
+                16,
+                18,
+                setup_index + 1,
+                len(setups),
+                "A7/8 POINT-IN-TIME HISTORY",
+                f"Aligning closed-candle history: {setup_index + 1}/{len(setups)} trades.",
+            )
 
     setup_input_records = {
         str(setup.id): setup_input_record(setup)
@@ -2465,26 +3085,8 @@ def prepare_training_data(
         for result in setup_results
     ]
 
-    timeline_times = [int(point["decision_time"]) for point in decision_timeline]
-    
-    patterns_by_timeframe, events_by_timeframe, market_memory_report, market_memory_issues = (
-        _load_market_memory(
-            normalized_market,
-            setups,
-            decision_times=timeline_times,
-            required_timeframes=required_timeframes,
-        )
-    )
-
-    market_memory_by_setup = _market_memory_by_setup(
-        setups,
-        patterns_by_timeframe,
-        events_by_timeframe,
-    )
-    market_memory_archive = {
-        "patterns_by_timeframe": patterns_by_timeframe,
-        "events_by_timeframe": events_by_timeframe,
-    }
+    if _progress is not None:
+        _progress.update(18, "A7/8 POINT-IN-TIME HISTORY", "Point-in-time history and records completed.")
 
     invalid_setup_count = sum(1 for setup in setups if setup.validation_errors)
     label_validation_error_count = sum(
@@ -2562,6 +3164,8 @@ def prepare_training_data(
         "valid_setup_count": len(setups) - invalid_setup_count,
         "invalid_setup_count": invalid_setup_count,
         "required_timeframes": list(required_timeframes),
+        "timeframe_plan": timeframe_plan.as_dict(),
+        "coarse_to_fine_windows": coarse_to_fine_report,
         "loaded_timeframes": [
             timeframe for timeframe in load_timeframes if candles_by_timeframe.get(timeframe)
         ],
@@ -2617,6 +3221,7 @@ def prepare_training_data(
         "status": "READY_FOR_NEXT_STAGE" if ready_for_next_stage else "INCOMPLETE",
         "identity": identity_payload,
         "market": normalized_market,
+        "timeframe_plan": timeframe_plan.as_dict(),
         "created_at": datetime.now(timezone.utc).isoformat(),
         "learning_setups": {
             "raw": copy.deepcopy(raw_records),
@@ -2644,9 +3249,86 @@ def prepare_training_data(
         "model_training_started": False,
     }
 
+    if _progress is not None:
+        _progress.update(19, "A8/8 BUNDLE VALIDATION", "Validating the completed Training Data Bundle.")
     bundle["validation"] = validate_training_data(bundle)
     if not bundle["validation"].get("valid"):
         bundle["status"] = "INVALID"
+    if _progress is not None:
+        _progress.update(20, "A8/8 BUNDLE VALIDATION", "Training Data Bundle validation completed.")
+    return bundle
+
+
+def prepare_training_data(
+    market: str,
+    user_id: Optional[str] = None,
+    *,
+    strategy_id: Optional[str] = None,
+    tradingbot_id: Optional[str] = None,
+    identity: Optional[ClientIdentity] = None,
+    point_in_time_candle_limit: int = DEFAULT_POINT_IN_TIME_CANDLE_LIMIT,
+    decision_timeframe: Optional[str] = None,
+    no_trade_sample_every: int = DEFAULT_NO_TRADE_SAMPLE_EVERY,
+    no_trade_exclusion_seconds: int = DEFAULT_NO_TRADE_EXCLUSION_SECONDS,
+    progress_callback: Optional[Callable[[int, str, str], None]] = None,
+) -> Dict[str, Any]:
+    """Prepare Phase A data and report concise CMD logs plus optional progress updates."""
+    if progress_callback is not None and not callable(progress_callback):
+        raise TypeError("progress_callback must be callable.")
+
+    progress = _PhaseAProgress(progress_callback)
+    normalized_market = str(market or "").strip().upper()
+    print(
+        f"[PHASE A] Started | market={normalized_market or 'UNKNOWN'}",
+        flush=True,
+    )
+    progress.update(0, "A0/8 START", "Preparing Learning data and historical market context.")
+
+    try:
+        bundle = _prepare_training_data_impl(
+            market,
+            user_id,
+            strategy_id=strategy_id,
+            tradingbot_id=tradingbot_id,
+            identity=identity,
+            point_in_time_candle_limit=point_in_time_candle_limit,
+            decision_timeframe=decision_timeframe,
+            no_trade_sample_every=no_trade_sample_every,
+            no_trade_exclusion_seconds=no_trade_exclusion_seconds,
+            _progress=progress,
+        )
+    except Exception as error:
+        print(
+            f"[PHASE A][ERROR] Failed during {progress.current_stage}: "
+            f"{type(error).__name__}: {error}",
+            flush=True,
+        )
+        raise
+
+    report = bundle.get("report", {}) if isinstance(bundle, Mapping) else {}
+    report = report if isinstance(report, Mapping) else {}
+    historical = bundle.get("historical_data", {}) if isinstance(bundle, Mapping) else {}
+    historical = historical if isinstance(historical, Mapping) else {}
+    candle_map = historical.get("candles_by_timeframe", {})
+    candle_total = (
+        sum(len(rows or []) for rows in candle_map.values())
+        if isinstance(candle_map, Mapping)
+        else 0
+    )
+    validation = bundle.get("validation", {}) if isinstance(bundle, Mapping) else {}
+    validation = validation if isinstance(validation, Mapping) else {}
+    elapsed = progress.elapsed_seconds
+    print(
+        "[PHASE A] Completed | "
+        f"status={bundle.get('status', 'UNKNOWN')} | "
+        f"valid_trades={report.get('valid_setup_count', 0)} | "
+        f"invalid_trades={report.get('invalid_setup_count', 0)} | "
+        f"candles={candle_total} | "
+        f"decision_points={report.get('decision_point_count', 0)} | "
+        f"validation={'OK' if validation.get('valid') else 'FAILED'} | "
+        f"elapsed={elapsed:.2f}s",
+        flush=True,
+    )
     return bundle
 
 
