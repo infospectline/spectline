@@ -76,6 +76,7 @@ except ImportError:
 
 AI_LEVEL_LOOKBACK_CANDLES = 240
 TIMEFRAME_FEATURE_SIZE = 20
+PRICE_ACTION_MIN_CLOSED_CANDLES = 2
 
 PRICE_TIMEFRAME_PRIORITY = (
     "M1",
@@ -168,9 +169,6 @@ MARKET_STATE_FEATURE_NAMES = tuple(
 ) + CALENDAR_FEATURE_NAMES
 MARKET_STATE_FEATURE_SIZE = len(MARKET_STATE_FEATURE_NAMES)
 
-# Price Action values are emitted in the stable SUPPORTED_TIMEFRAMES order.
-# Validity fields are separate numeric inputs so unavailable detectors are not
-# confused with confirmed negative observations.
 PRICE_ACTION_TIMEFRAME_FEATURE_NAMES = tuple(
     f"price_action.{timeframe}.{feature_name}"
     for timeframe in SUPPORTED_TIMEFRAMES
@@ -201,11 +199,11 @@ USER_PROFILE_STATE_FEATURE_NAMES = (
 )
 USER_PROFILE_STATE_FEATURE_SIZE = len(USER_PROFILE_STATE_FEATURE_NAMES)
 
-COMBINED_MARKET_FEATURE_SCHEMA_VERSION = 1
+COMBINED_MARKET_FEATURE_SCHEMA_VERSION = 2
+COMBINED_MARKET_FEATURE_SCHEMA_KIND = "MARKET_PRICE_ACTION_POINT_IN_TIME"
 COMBINED_MARKET_STATE_FEATURE_NAMES = (
     *MARKET_STATE_FEATURE_NAMES,
     *PRICE_ACTION_STATE_FEATURE_NAMES,
-    *USER_PROFILE_STATE_FEATURE_NAMES,
 )
 COMBINED_MARKET_STATE_FEATURE_SIZE = len(COMBINED_MARKET_STATE_FEATURE_NAMES)
 
@@ -685,7 +683,6 @@ class PreparedMarketHistory:
             low_gap = np.abs(lows[1:] - closes[:-1])
             true_ranges[1:] = np.maximum(np.maximum(intrabar, high_gap), low_gap)
 
-        # A prefix sum makes each rolling ATR lookup constant-time.
         prefix = np.cumsum(true_ranges, dtype=np.float64)
         window = max(int(period), 1)
         indexes = np.arange(count, dtype=np.int64)
@@ -1038,11 +1035,12 @@ def _price_action_candles_at(
         lookbacks=lookbacks,
     )
 
-    # Keep only timeframes that were actually supplied, ordered coarse-to-fine.
-    # Missing timeframe blocks remain zero-valued with zero validity masks in
-    # _price_action_vectors(), preserving the fixed numerical feature schema.
     selected_timeframes = sorted(
-        prepared.loaded_timeframes,
+        (
+            timeframe
+            for timeframe in prepared.loaded_timeframes
+            if len(closed_frames.get(timeframe, ())) >= PRICE_ACTION_MIN_CLOSED_CANDLES
+        ),
         key=lambda timeframe: int(TIMEFRAME_SECONDS[timeframe]),
         reverse=True,
     )
@@ -1239,11 +1237,14 @@ def combined_market_state_at(
     config: Optional[PriceActionConfig | Mapping[str, Any]] = None,
     manual_zones_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
 ) -> np.ndarray:
-    """Build the combined market, Price Action and user-profile feature vector.
+    """Build the model input from point-in-time market and Price Action features.
 
-    The existing ``market_state_at`` contract remains unchanged. This separate
-    entry point is intended for the subsequent dataset and model integration.
+    ``manual_trades`` remains an accepted compatibility argument for callers
+    being migrated, but it is intentionally excluded from model inputs. The
+    model learns trading preferences from supervised training examples rather
+    than from a time-stamped user-profile vector at inference time.
     """
+    del manual_trades
     prepared = prepare_market_history(candles_by_timeframe)
     target_timestamp = _target_timestamp(target_time)
 
@@ -1254,16 +1255,11 @@ def combined_market_state_at(
         config=config,
         manual_zones_by_timeframe=manual_zones_by_timeframe,
     )
-    user_profile_vector = user_profile_state_at(
-        () if manual_trades is None else manual_trades,
-        prepared,
-        target_timestamp,
-        config=config,
-    )
 
-    result = np.concatenate(
-        (market_vector, price_action_vector, user_profile_vector)
-    ).astype(np.float32, copy=False)
+    result = np.concatenate((market_vector, price_action_vector)).astype(
+        np.float32,
+        copy=False,
+    )
     if result.shape != (COMBINED_MARKET_STATE_FEATURE_SIZE,):
         raise RuntimeError(
             f"Combined market state has shape {result.shape}; "
@@ -1288,6 +1284,7 @@ def combined_market_state_metadata_at(
     )
     return {
         "target_time": target_timestamp,
+        "combined_feature_schema_kind": COMBINED_MARKET_FEATURE_SCHEMA_KIND,
         "combined_feature_schema_version": COMBINED_MARKET_FEATURE_SCHEMA_VERSION,
         "feature_names": list(COMBINED_MARKET_STATE_FEATURE_NAMES),
         "feature_count": COMBINED_MARKET_STATE_FEATURE_SIZE,
@@ -1296,8 +1293,7 @@ def combined_market_state_metadata_at(
         "price_action_schema_version": PRICE_ACTION_SCHEMA_VERSION,
         "price_action_feature_names": list(PRICE_ACTION_STATE_FEATURE_NAMES),
         "price_action_feature_count": PRICE_ACTION_STATE_FEATURE_SIZE,
-        "user_profile_feature_names": list(USER_PROFILE_STATE_FEATURE_NAMES),
-        "user_profile_feature_count": USER_PROFILE_STATE_FEATURE_SIZE,
+        "user_profile_included_in_model_input": False,
         "price_action": price_action_metadata(parameters),
         "market_history": market_state_metadata_at(candles_by_timeframe, target_timestamp),
     }
@@ -2408,6 +2404,7 @@ def build_auto_levels_for_setups(
 __all__ = [
     "AI_LEVEL_LOOKBACK_CANDLES",
     "TIMEFRAME_FEATURE_SIZE",
+    "PRICE_ACTION_MIN_CLOSED_CANDLES",
     "MARKET_FEATURE_SCHEMA_VERSION",
     "TIMEFRAME_FEATURE_NAMES",
     "CALENDAR_FEATURE_NAMES",
@@ -2421,6 +2418,7 @@ __all__ = [
     "USER_PROFILE_MASK_NAMES",
     "USER_PROFILE_STATE_FEATURE_NAMES",
     "USER_PROFILE_STATE_FEATURE_SIZE",
+    "COMBINED_MARKET_FEATURE_SCHEMA_KIND",
     "COMBINED_MARKET_FEATURE_SCHEMA_VERSION",
     "COMBINED_MARKET_STATE_FEATURE_NAMES",
     "COMBINED_MARKET_STATE_FEATURE_SIZE",

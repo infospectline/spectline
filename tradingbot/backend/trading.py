@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import logging
 import math
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -34,7 +35,13 @@ LOGGER = logging.getLogger(__name__)
 
 DEFAULT_PROTECTION_TRIGGER_FRACTION = 0.33
 DEFAULT_PROTECTION_SL_FRACTION = 0.05
-DEFAULT_MIN_SETUP_PROBABILITY = 0.50
+DEFAULT_MIN_SETUP_PROBABILITY = float(
+    os.getenv("SPECTLINE_PROBABILITY_THRESHOLD", "0.60")
+)
+if not math.isfinite(DEFAULT_MIN_SETUP_PROBABILITY) or not 0.5 < DEFAULT_MIN_SETUP_PROBABILITY <= 1.0:
+    raise ValueError(
+        "SPECTLINE_PROBABILITY_THRESHOLD must be greater than 0.5 and at most 1.0."
+    )
 DEFAULT_MODEL_TESTING_COOLDOWN = 0
 
 LOWER_TIMEFRAME_PRIORITY = ("M5", "M1")
@@ -70,8 +77,8 @@ class TradingConfig:
             raise ValueError("protection_trigger_fraction must be between 0 and 1.")
         if not 0.0 <= self.protection_sl_fraction <= 1.0:
             raise ValueError("protection_sl_fraction must be between 0 and 1.")
-        if not 0.0 <= self.min_setup_probability <= 1.0:
-            raise ValueError("min_setup_probability must be between 0 and 1.")
+        if not 0.5 < self.min_setup_probability <= 1.0:
+            raise ValueError("min_setup_probability must be greater than 0.5 and at most 1.0 for a two-class model.")
         if (
             isinstance(self.model_testing_cooldown, bool)
             or int(self.model_testing_cooldown) != self.model_testing_cooldown
@@ -190,6 +197,84 @@ def _prediction_probability(setup: Mapping[str, Any]) -> Optional[float]:
         if normalized is not None:
             return normalized
     return None
+
+
+def _normalize_action_probabilities(value: Any) -> Optional[Dict[str, float]]:
+    """Validate the two-class BUY/SELL probability distribution."""
+    if not isinstance(value, Mapping):
+        return None
+
+    normalized: Dict[str, float] = {}
+    for raw_name, raw_probability in value.items():
+        name = str(raw_name).strip().upper()
+        if name not in {"BUY", "SELL"} or name in normalized:
+            return None
+        probability = _normalize_probability(raw_probability)
+        if probability is None:
+            return None
+        normalized[name] = probability
+
+    if set(normalized) != {"BUY", "SELL"}:
+        return None
+    if not math.isclose(sum(normalized.values()), 1.0, rel_tol=1e-4, abs_tol=1e-4):
+        return None
+    return {"BUY": normalized["BUY"], "SELL": normalized["SELL"]}
+
+
+def _build_trade_geometry(
+    setup: Mapping[str, Any],
+    *,
+    entry_time: int,
+    decision_time: int,
+    entry_price: float,
+    sl: float,
+    tp: float,
+) -> Optional[Dict[str, Any]]:
+    """Build the same time-price geometry used by MANUAL SETUPS."""
+    prediction = setup.get("prediction")
+    prediction = prediction if isinstance(prediction, Mapping) else {}
+    breakout = setup.get("breakout")
+    breakout = breakout if isinstance(breakout, Mapping) else {}
+    predicted_breakout = prediction.get("breakout")
+    predicted_breakout = predicted_breakout if isinstance(predicted_breakout, Mapping) else {}
+    breakout_candle = setup.get("breakout_candle")
+    breakout_candle = breakout_candle if isinstance(breakout_candle, Mapping) else {}
+
+    breakout_time = _safe_timestamp(setup.get("breakout_time"))
+    if breakout_time is None:
+        breakout_time = decision_time
+    geometry_entry_time = _safe_timestamp(setup.get("geometry_entry_time"))
+    if geometry_entry_time is None:
+        geometry_entry_time = breakout_time
+    if breakout_time > geometry_entry_time or geometry_entry_time > entry_time:
+        return None
+
+    breakout_price = None
+    for candidate in (
+        setup.get("breakout_price"),
+        breakout.get("price"),
+        prediction.get("breakout_price"),
+        predicted_breakout.get("price"),
+        setup.get("reference_price"),
+        prediction.get("reference_price"),
+        breakout_candle.get("close"),
+    ):
+        breakout_price = safe_float(candidate)
+        if breakout_price is not None and breakout_price > 0.0:
+            break
+        breakout_price = None
+
+    if breakout_price is None:
+        return None
+
+    return {
+        "start_time": min(int(breakout_time), int(geometry_entry_time)),
+        "end_time": None,
+        "breakout": {"time": int(breakout_time), "price": float(breakout_price)},
+        "entry": {"time": int(geometry_entry_time), "price": float(entry_price)},
+        "sl": {"time": int(geometry_entry_time), "price": float(sl)},
+        "tp": {"time": int(geometry_entry_time), "price": float(tp)},
+    }
 
 
 def _pattern_ids(setup: Mapping[str, Any]) -> List[str]:
@@ -527,6 +612,29 @@ def open_trade_position(
     action_probabilities = setup.get("action_probabilities")
     if not isinstance(action_probabilities, Mapping):
         action_probabilities = prediction.get("action_probabilities", prediction.get("direction_probabilities", {}))
+    normalized_probabilities = _normalize_action_probabilities(action_probabilities)
+    if action_probabilities and normalized_probabilities is None:
+        LOGGER.error("Cannot open AI trade with probabilities other than a valid BUY/SELL distribution.")
+        return None
+    if normalized_probabilities is not None:
+        if max(normalized_probabilities, key=normalized_probabilities.get) != normalized_direction:
+            LOGGER.error("Cannot open AI trade when its direction does not match the BUY/SELL probabilities.")
+            return None
+        action_probabilities = normalized_probabilities
+    else:
+        action_probabilities = {}
+
+    trade_geometry = _build_trade_geometry(
+        setup,
+        entry_time=entry_time,
+        decision_time=decision_time,
+        entry_price=entry_price,
+        sl=sl,
+        tp=tp,
+    )
+    if trade_geometry is None:
+        LOGGER.error("Cannot open AI trade without valid BREAKOUT, ENTRY, SL and TP geometry.")
+        return None
 
     setup_snapshot = copy.deepcopy(setup)
     setup_snapshot.update({
@@ -538,6 +646,9 @@ def open_trade_position(
         "model_filename": model_filename,
         "decision_time": decision_time,
         "feature_as_of_time": _safe_timestamp(setup.get("feature_as_of_time", prediction.get("feature_as_of_time"))),
+        "breakout_time": trade_geometry["breakout"]["time"],
+        "breakout_price": trade_geometry["breakout"]["price"],
+        "trade_geometry": copy.deepcopy(trade_geometry),
     })
     if model_version_id is not None:
         setup_snapshot["model_version_id"] = str(model_version_id)
@@ -585,8 +696,10 @@ def open_trade_position(
             "reference_price": structural_reference_price,
             "buffer_percent": 0.0,
         },
-        "breakout_time": _safe_timestamp(setup.get("breakout_time")),
+        "breakout_time": trade_geometry["breakout"]["time"],
+        "breakout_price": trade_geometry["breakout"]["price"],
         "breakout_index": setup.get("breakout_index"),
+        "trade_geometry": copy.deepcopy(trade_geometry),
         "breakout_candle": copy.deepcopy(setup.get("breakout_candle")),
         "setup_swings": setup_swings,
         "setup_snapshot": setup_snapshot,
@@ -675,7 +788,7 @@ def _build_setup_archive_record(trade: Dict[str, Any]) -> Dict[str, Any]:
         "setup_timeframe": record.get("setup_timeframe") or trade.get("model_timeframe"),
         "entry_timeframe": record.get("entry_timeframe") or trade.get("model_timeframe"),
         "zones": copy.deepcopy(record.get("zones", {})),
-        "trade_geometry": copy.deepcopy(record.get("trade_geometry", {})),
+        "trade_geometry": copy.deepcopy(trade.get("trade_geometry", record.get("trade_geometry", {}))),
         "entry": safe_float(trade.get("entry_price", trade.get("entry"))),
         "sl": safe_float(trade.get("initial_sl", trade.get("sl"))),
         "current_sl": safe_float(trade.get("sl")),
@@ -746,6 +859,7 @@ def close_trade(
     exit_reason: str,
     *,
     end_time: Optional[int] = None,
+    geometry_end_time: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     """Finalize the active AI trade and update its model-specific AI SETUP record."""
     if not isinstance(runtime, RuntimeContext):
@@ -795,6 +909,20 @@ def close_trade(
     else:
         closed_trade["actual_outcome"] = "TP" if normalized_result == "WIN" else "SL"
     closed_trade["training_eligible"] = normalized_result in {"WIN", "LOSS"}
+
+    trade_geometry = closed_trade.get("trade_geometry")
+    if not isinstance(trade_geometry, dict):
+        trade_geometry = {}
+    resolved_geometry_end = _safe_timestamp(geometry_end_time)
+    if resolved_geometry_end is None:
+        resolved_geometry_end = resolved_end_time
+    trade_geometry["end_time"] = (
+        int(resolved_geometry_end) if normalized_result in {"WIN", "LOSS"} else None
+    )
+    closed_trade["trade_geometry"] = trade_geometry
+    setup_snapshot = closed_trade.get("setup_snapshot")
+    if isinstance(setup_snapshot, dict):
+        setup_snapshot["trade_geometry"] = copy.deepcopy(trade_geometry)
 
     risk_distance = safe_float(closed_trade.get("risk_distance")) or 0.0
     entry = safe_float(closed_trade.get("entry_price", closed_trade.get("entry")))
@@ -1110,6 +1238,7 @@ def update_open_trade(
             evaluated["exit_price"],
             evaluated["exit_reason"],
             end_time=candle_end,
+            geometry_end_time=candle_start,
         )
 
     resolution = _lower_timeframe_exit_resolution(runtime, trade, normalized_candle, active_timeframe)
@@ -1120,6 +1249,11 @@ def update_open_trade(
             resolution["exit_price"],
             resolution["exit_reason"],
             end_time=int(resolution["end_time"]),
+            geometry_end_time=(
+                _safe_timestamp(resolution.get("candle", {}).get("time"))
+                if isinstance(resolution.get("candle"), Mapping)
+                else None
+            ),
         )
     if resolution["status"] == "updated":
         _copy_protection_state(resolution["trade"], trade)
@@ -1259,6 +1393,8 @@ def step_testing(
         return None
     if not session.trading_enabled:
         return None
+    if session.current_index >= len(candles) - 1:
+        return None
 
     selected_filename = model_filename
     if selected_filename is None and testing_state is not None:
@@ -1289,36 +1425,46 @@ def step_testing(
 
     prediction_value = strategy_result.get("prediction")
     prediction = dict(prediction_value) if isinstance(prediction_value, Mapping) else None
-    if prediction is None:
-        action = str(strategy_result.get("action", "WAIT")).upper()
-        if action != "WAIT":
+    action_value = strategy_result.get("action")
+    if action_value is None and prediction is not None:
+        action_value = prediction.get("action")
+    action = str(action_value or "NO_TRADE").strip().upper()
+
+    if prediction is not None:
+        prediction.setdefault("decision_time", decision_time)
+        prediction.setdefault("predicted_at", decision_time)
+        feature_as_of = _safe_timestamp(prediction.get("feature_as_of_time", decision_time))
+        reported_decision = _safe_timestamp(prediction.get("decision_time"))
+        if reported_decision != decision_time or feature_as_of is None or feature_as_of > decision_time:
             session.blocked_trades += 1
-        return None
+            LOGGER.error("Rejected model decision with invalid point-in-time metadata.")
+            return None
 
-    prediction.setdefault("decision_time", decision_time)
-    prediction.setdefault("predicted_at", decision_time)
-    feature_as_of = _safe_timestamp(prediction.get("feature_as_of_time", decision_time))
-    reported_decision = _safe_timestamp(prediction.get("decision_time"))
-    if reported_decision != decision_time or feature_as_of is None or feature_as_of > decision_time:
+        if testing_state is not None:
+            recorder = getattr(testing_state, "record_prediction", None)
+            if callable(recorder):
+                try:
+                    recorder(prediction)
+                except (TypeError, ValueError):
+                    session.blocked_trades += 1
+                    LOGGER.exception("Could not record the chronological AI prediction.")
+                    return None
+    else:
+        feature_as_of = None
+
+    if action == "NO_TRADE":
+        return None
+    if action not in {"BUY", "SELL"} or prediction is None:
         session.blocked_trades += 1
-        LOGGER.error("Rejected model decision with invalid point-in-time metadata.")
+        LOGGER.error("Rejected an AI trade decision with an invalid BUY/SELL action or missing prediction.")
         return None
 
-    if testing_state is not None:
-        recorder = getattr(testing_state, "record_prediction", None)
-        if callable(recorder):
-            try:
-                recorder(prediction)
-            except (TypeError, ValueError):
-                session.blocked_trades += 1
-                LOGGER.exception("Could not record the chronological AI prediction.")
-                return None
-
-    action = str(strategy_result.get("action", prediction.get("action", "WAIT"))).strip().upper()
-    if action not in {"WAIT", "BUY", "SELL"}:
+    prediction_action = str(
+        prediction.get("action", prediction.get("predicted_action", action))
+    ).strip().upper()
+    if prediction_action != action:
         session.blocked_trades += 1
-        return None
-    if action == "WAIT":
+        LOGGER.error("The strategy action does not match the model prediction action.")
         return None
 
     confidence = _normalize_probability(
@@ -1365,8 +1511,25 @@ def step_testing(
         return None
 
     model_probabilities = strategy_result.get("action_probabilities", prediction.get("action_probabilities", {}))
-    if not isinstance(model_probabilities, Mapping):
-        model_probabilities = {}
+    normalized_probabilities = _normalize_action_probabilities(model_probabilities)
+    if normalized_probabilities is None:
+        session.blocked_trades += 1
+        LOGGER.error("Rejected an AI trade decision without a valid BUY/SELL probability distribution.")
+        return None
+    if max(normalized_probabilities, key=normalized_probabilities.get) != action:
+        session.blocked_trades += 1
+        LOGGER.error("Rejected an AI trade decision that disagrees with its BUY/SELL probabilities.")
+        return None
+    if not math.isclose(
+        confidence,
+        max(normalized_probabilities.values()),
+        rel_tol=1e-4,
+        abs_tol=1e-4,
+    ):
+        session.blocked_trades += 1
+        LOGGER.error("Rejected an AI trade decision whose confidence does not match its BUY/SELL probabilities.")
+        return None
+    model_probabilities = normalized_probabilities
     model_version_id_value = strategy_result.get("model_version_id") or prediction.get("model_version_id")
     setup = {
         "direction": action,
@@ -1402,7 +1565,9 @@ def step_testing(
         "linked_pattern_ids": prediction.get("linked_pattern_ids", []),
         "pattern_id": prediction.get("pattern_id"),
         "target_schema": prediction.get("target_schema"),
-        "breakout_time": decision_time,
+        "breakout_time": candle_start,
+        "geometry_entry_time": candle_start,
+        "breakout_price": current_price,
         "breakout_index": session.current_index,
         "breakout_candle": copy.deepcopy(candle),
         "low1": {"time": decision_time, "price": safe_float(candle.get("low"))} if action == "BUY" else None,

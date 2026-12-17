@@ -82,25 +82,48 @@ except ImportError:
 # MODEL CONFIGURATION
 # ============================================================================
 
-MODEL_FORMAT_VERSION = 5
-MODEL_TARGET_SCHEMA = "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1"
-DATASET_TARGET_NAME = MODEL_TARGET_SCHEMA
-COMBINED_FEATURE_SCHEMA_KIND = "MARKET_PRICE_ACTION_USER_PROFILE_POINT_IN_TIME"
-USER_PROFILE_CUTOFF_POLICY = "PRIOR_TRADES_STRICTLY_BEFORE_DECISION_TIME"
-USER_PROFILE_FEATURE_SCOPE = "PREFERENCES_ONLY_PERFORMANCE_REMAINS_SEPARATE"
+MODEL_FORMAT_VERSION = int(getattr(settings_engine, "MODEL_FORMAT_VERSION", 6)) if settings_engine is not None else 6
+MODEL_TARGET_SCHEMA = str(
+    getattr(settings_engine, "MODEL_TARGET_SCHEMA", "AUTONOMOUS_ACTION_ENTRY_SL_TP_V2")
+) if settings_engine is not None else "AUTONOMOUS_ACTION_ENTRY_SL_TP_V2"
+DATASET_TARGET_NAME = str(
+    getattr(settings_engine, "DATASET_TARGET_NAME", MODEL_TARGET_SCHEMA)
+) if settings_engine is not None else MODEL_TARGET_SCHEMA
+COMBINED_FEATURE_SCHEMA_KIND = "MARKET_PRICE_ACTION_POINT_IN_TIME"
 
-ACTION_CLASSES = ("WAIT", "BUY", "SELL")
-ACTION_TO_INDEX = {name: index for index, name in enumerate(ACTION_CLASSES)}
-INDEX_TO_ACTION = {index: name for name, index in ACTION_TO_INDEX.items()}
-PRICE_TARGET_FIELDS = ("entry", "stop_loss", "take_profit")
-PRICE_TARGET_UNITS = "ATR_OFFSETS_FROM_LAST_CLOSED_CLOSE"
-PRICE_PARAMETERIZATION = "ENTRY_OFFSET_AND_POSITIVE_SL_TP_DISTANCES_ATR"
-OUTCOME_TARGET_NAME = "TP_BEFORE_SL_AUXILIARY"
+ACTION_CLASSES = tuple(
+    getattr(settings_engine, "ACTION_CLASSES", ("BUY", "SELL"))
+) if settings_engine is not None else ("BUY", "SELL")
+ACTION_TO_INDEX = dict(
+    getattr(settings_engine, "ACTION_TO_INDEX", {"BUY": 0, "SELL": 1})
+) if settings_engine is not None else {"BUY": 0, "SELL": 1}
+INDEX_TO_ACTION = dict(
+    getattr(settings_engine, "INDEX_TO_ACTION", {0: "BUY", 1: "SELL"})
+) if settings_engine is not None else {0: "BUY", 1: "SELL"}
+PRICE_TARGET_FIELDS = tuple(
+    getattr(settings_engine, "PRICE_TARGET_FIELDS", ("entry", "stop_loss", "take_profit"))
+) if settings_engine is not None else ("entry", "stop_loss", "take_profit")
+PRICE_TARGET_UNITS = str(
+    getattr(settings_engine, "PRICE_TARGET_UNITS", "ATR_OFFSETS_FROM_LAST_CLOSED_CLOSE")
+) if settings_engine is not None else "ATR_OFFSETS_FROM_LAST_CLOSED_CLOSE"
+PRICE_PARAMETERIZATION = str(
+    getattr(settings_engine, "PRICE_PARAMETERIZATION", "ENTRY_OFFSET_AND_POSITIVE_SL_TP_DISTANCES_ATR")
+) if settings_engine is not None else "ENTRY_OFFSET_AND_POSITIVE_SL_TP_DISTANCES_ATR"
+OUTCOME_TARGET_NAME = str(
+    getattr(settings_engine, "OUTCOME_TARGET_NAME", "TP_BEFORE_SL_AUXILIARY")
+) if settings_engine is not None else "TP_BEFORE_SL_AUXILIARY"
+
+if ACTION_CLASSES != ("BUY", "SELL") or ACTION_TO_INDEX != {"BUY": 0, "SELL": 1} or INDEX_TO_ACTION != {0: "BUY", 1: "SELL"}:
+    raise RuntimeError("The autonomous model requires the BUY=0 and SELL=1 action schema.")
+if MODEL_TARGET_SCHEMA != "AUTONOMOUS_ACTION_ENTRY_SL_TP_V2" or MODEL_FORMAT_VERSION < 6:
+    raise RuntimeError("The autonomous model settings do not use the BUY/SELL V2 schema.")
 
 DEFAULT_HIDDEN_SIZES = (256, 128, 64)
 DEFAULT_DROPOUT_1 = 0.10
 DEFAULT_DROPOUT_2 = 0.08
-DEFAULT_ACTION_CONFIDENCE_THRESHOLD = 0.50
+DEFAULT_ACTION_CONFIDENCE_THRESHOLD = float(
+    getattr(settings_engine, "DEFAULT_ACTION_CONFIDENCE_THRESHOLD", 0.60)
+) if settings_engine is not None else 0.60
 DEFAULT_CLASSIFICATION_THRESHOLD = DEFAULT_ACTION_CONFIDENCE_THRESHOLD
 DEFAULT_EARLY_STOPPING_PATIENCE = 12
 DEFAULT_MIN_DELTA = 1e-4
@@ -108,7 +131,9 @@ DEFAULT_SCALING_METHOD = "standard"
 DEFAULT_ACTION_LOSS_WEIGHT = 1.0
 DEFAULT_PRICE_LOSS_WEIGHT = 1.0
 DEFAULT_OUTCOME_LOSS_WEIGHT = 0.15
-MIN_PRICE_DISTANCE_ATR = 1e-4
+MIN_PRICE_DISTANCE_ATR = float(
+    getattr(settings_engine, "MIN_PRICE_DISTANCE_ATR", 1e-4)
+) if settings_engine is not None else 1e-4
 MAX_GRADIENT_NORM = 1.0
 
 if settings_engine is not None:
@@ -126,7 +151,6 @@ else:
     SEED = 42
     SUPPORTED_TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1")
 
-# Prefer NVIDIA CUDA automatically when the installed PyTorch build supports it.
 DEFAULT_TRAIN_DEVICE = str(
     getattr(settings_engine, "TRAIN_DEVICE", "auto") if settings_engine is not None else "auto"
 ).strip().lower() or "auto"
@@ -279,7 +303,7 @@ def _feature_schema_hash(feature_names: Sequence[str]) -> str:
 
 
 # ============================================================================
-# PRICE ACTION AND USER PROFILE METADATA
+# PRICE ACTION METADATA
 # ============================================================================
 
 def _json_safe_copy(value: Any, name: str) -> Any:
@@ -315,12 +339,15 @@ def _validate_price_action_contract(
     feature_schema: Mapping[str, Any],
     feature_names: Sequence[str],
 ) -> Dict[str, Any]:
-    """Validate the combined market, Price Action and user-profile schema."""
+    """Validate the market and Price Action-only model input schema."""
     schema_kind = str(feature_schema.get("kind", "")).strip().upper()
     if schema_kind != COMBINED_FEATURE_SCHEMA_KIND:
         raise ModelSchemaError(
-            "Autonomous training requires the combined market/Price Action/user-profile feature schema."
+            "Autonomous training requires the market and Price Action-only feature schema."
         )
+
+    if feature_schema.get("user_profile_included_in_model_input") is not False:
+        raise ModelSchemaError("User-profile features must not be included in autonomous model inputs.")
 
     raw_contract = feature_schema.get("price_action")
     if not isinstance(raw_contract, Mapping):
@@ -360,14 +387,14 @@ def _validate_price_action_contract(
     components = feature_schema.get("components")
     if not isinstance(components, Mapping):
         raise ModelSchemaError("Combined feature schema is missing its component definitions.")
+    market_component = components.get("market")
     price_component = components.get("price_action")
-    profile_component = components.get("user_profile")
-    if not isinstance(price_component, Mapping) or not isinstance(profile_component, Mapping):
-        raise ModelSchemaError("Combined feature schema is missing Price Action or user-profile components.")
+    if not isinstance(market_component, Mapping) or not isinstance(price_component, Mapping):
+        raise ModelSchemaError("Combined feature schema must contain market and Price Action components.")
+    if "user_profile" in components:
+        raise ModelSchemaError("The model input schema must not contain a user-profile component.")
     if int(price_component.get("schema_version", -1)) != dictionary_schema_version:
         raise ModelSchemaError("Price Action component and dictionary schema versions do not match.")
-    if profile_component.get("performance_in_features") is not False:
-        raise ModelSchemaError("User-profile performance outcomes must remain outside model input features.")
 
     timeframe_order = feature_schema.get("timeframe_order", ())
     if not isinstance(timeframe_order, Sequence) or isinstance(timeframe_order, (str, bytes)) or not timeframe_order:
@@ -377,38 +404,41 @@ def _validate_price_action_contract(
         raise ModelSchemaError("Combined feature schema timeframe order is invalid.")
 
     declared_pa_names = contract.get("feature_names", ())
-    declared_profile_names = contract.get("user_profile_feature_names", ())
     if not isinstance(declared_pa_names, Sequence) or isinstance(declared_pa_names, (str, bytes)):
         raise ModelSchemaError("Price Action feature_names must be a sequence.")
-    if not isinstance(declared_profile_names, Sequence) or isinstance(declared_profile_names, (str, bytes)):
-        raise ModelSchemaError("User-profile feature_names must be a sequence.")
     pa_names = tuple(str(item).strip() for item in declared_pa_names)
-    profile_names = tuple(str(item).strip() for item in declared_profile_names)
     if not pa_names or any(not item for item in pa_names) or len(pa_names) != len(set(pa_names)):
         raise ModelSchemaError("Price Action feature names are empty or duplicated.")
-    if not profile_names or any(not item for item in profile_names) or len(profile_names) != len(set(profile_names)):
-        raise ModelSchemaError("User-profile feature names are empty or duplicated.")
 
-    ordered_names = tuple(str(item) for item in feature_names)
+    ordered_names = tuple(str(item).strip() for item in feature_names)
+    if not ordered_names or any(not item for item in ordered_names) or len(set(ordered_names)) != len(ordered_names):
+        raise ModelSchemaError("Combined model feature names are empty or duplicated.")
+    if any(name.startswith("user_profile.") for name in ordered_names):
+        raise ModelSchemaError("User-profile feature names are not allowed in model inputs.")
+
+    market_input_names = tuple(
+        name for name in ordered_names
+        if name.startswith("market.") or name.startswith("calendar.")
+    )
     pa_input_names = tuple(name for name in ordered_names if name.startswith("price_action."))
-    profile_input_names = tuple(name for name in ordered_names if name.startswith("user_profile."))
-    profile_value_names = tuple(name for name in profile_input_names if not name.endswith(".valid"))
-    profile_mask_names = tuple(name for name in profile_input_names if name.endswith(".valid"))
-    expected_profile_values = tuple(f"user_profile.{name}" for name in profile_names)
-    expected_profile_masks = tuple(f"user_profile.{name}.valid" for name in profile_names)
-
+    if len(market_input_names) != int(market_component.get("feature_count", -1)):
+        raise ModelSchemaError("Market input feature count does not match its component schema.")
     if len(pa_input_names) != int(price_component.get("feature_count", -1)):
         raise ModelSchemaError("Price Action input feature count does not match its component schema.")
-    if tuple(name for name in profile_value_names) != expected_profile_values:
-        raise ModelSchemaError("User-profile value feature order does not match its dictionary.")
-    if tuple(name for name in profile_mask_names) != expected_profile_masks:
-        raise ModelSchemaError("User-profile validity-mask order does not match its dictionary.")
-    if len(profile_input_names) != int(profile_component.get("feature_count", -1)):
-        raise ModelSchemaError("User-profile input feature count does not match its component schema.")
+    if len(market_input_names) + len(pa_input_names) != len(ordered_names):
+        raise ModelSchemaError("Combined feature names contain an unknown or unsupported feature group.")
 
-    profile_scope = str(profile_component.get("scope", "")).strip().upper()
-    if profile_scope != "PREFERENCES_FROM_PRIOR_MANUAL_TRADES":
-        raise ModelSchemaError("User-profile scope must be based on prior manual trades.")
+    declared_market_names = market_component.get("feature_names", ())
+    if not isinstance(declared_market_names, Sequence) or isinstance(declared_market_names, (str, bytes)):
+        raise ModelSchemaError("Market component feature_names must be a sequence.")
+    market_names = tuple(str(item).strip() for item in declared_market_names)
+    if market_names != market_input_names:
+        raise ModelSchemaError("Market feature order does not match its component schema.")
+    if not market_names or len(market_names) != len(set(market_names)):
+        raise ModelSchemaError("Market feature names are empty or duplicated.")
+
+    if int(feature_schema.get("feature_count", -1)) != len(ordered_names):
+        raise ModelSchemaError("Combined feature count does not match its declared feature names.")
 
     return {
         "price_action_contract": contract,
@@ -420,80 +450,10 @@ def _validate_price_action_contract(
         "price_action_feature_names": list(pa_names),
         "price_action_input_feature_names": list(pa_input_names),
         "price_action_input_feature_count": len(pa_input_names),
+        "market_input_feature_names": list(market_names),
+        "market_input_feature_count": len(market_names),
         "timeframe_order": normalized_timeframes,
-        "user_profile_feature_names": list(profile_names),
-        "user_profile_value_feature_names": list(profile_value_names),
-        "user_profile_mask_feature_names": list(profile_mask_names),
-        "user_profile_feature_count": len(profile_input_names),
-        "user_profile_scope": profile_scope,
-        "user_profile_performance_in_features": False,
-    }
-
-
-def _build_user_profile_snapshot(
-    features: np.ndarray,
-    feature_names: Sequence[str],
-    train_indices: Sequence[int],
-    sample_metadata: Sequence[Mapping[str, Any]],
-    profile_metadata: Mapping[str, Any],
-) -> Dict[str, Any]:
-    """Store the latest point-in-time user preference profile from TRAIN rows."""
-    value_names = tuple(profile_metadata.get("user_profile_value_feature_names", ()))
-    mask_names = tuple(profile_metadata.get("user_profile_mask_feature_names", ()))
-    names = tuple(str(item) for item in feature_names)
-    name_to_index = {name: index for index, name in enumerate(names)}
-    if not value_names or len(value_names) != len(mask_names):
-        raise ModelSchemaError("User-profile value and mask feature schemas are incomplete.")
-
-    try:
-        latest_index = max(
-            (int(index) for index in train_indices),
-            key=lambda index: int(sample_metadata[index].get("decision_time")),
-        )
-    except (ValueError, TypeError, KeyError, IndexError, OverflowError) as error:
-        raise ModelSchemaError("A latest chronological TRAIN row is required for the user-profile snapshot.") from error
-
-    sample = sample_metadata[latest_index]
-    if not isinstance(sample, Mapping):
-        raise ModelSchemaError("Latest TRAIN sample metadata is invalid for the user profile.")
-    cutoff_policy = str(sample.get("user_profile_cutoff_policy", "")).strip().upper()
-    feature_scope = str(sample.get("user_profile_feature_scope", "")).strip().upper()
-    if cutoff_policy != USER_PROFILE_CUTOFF_POLICY:
-        raise ModelSchemaError("User-profile sample does not declare the strict prior-trades cutoff policy.")
-    if feature_scope != USER_PROFILE_FEATURE_SCOPE:
-        raise ModelSchemaError("User-profile sample does not keep preferences separate from performance.")
-
-    values: Dict[str, float] = {}
-    validity: Dict[str, bool] = {}
-    for value_name, mask_name in zip(value_names, mask_names):
-        if value_name not in name_to_index or mask_name not in name_to_index:
-            raise ModelSchemaError("User-profile snapshot feature names do not match the model input schema.")
-        raw_value = float(features[latest_index, name_to_index[value_name]])
-        raw_mask = float(features[latest_index, name_to_index[mask_name]])
-        if not math.isfinite(raw_value) or not math.isfinite(raw_mask) or raw_mask not in (0.0, 1.0):
-            raise ModelSchemaError("User-profile snapshot contains invalid numeric values or masks.")
-        values[value_name.removeprefix("user_profile.")] = raw_value if raw_mask else 0.0
-        validity[value_name.removeprefix("user_profile.")] = bool(raw_mask)
-
-    try:
-        decision_time = int(sample.get("decision_time"))
-        input_trade_count = int(sample.get("user_profile_input_trade_count"))
-    except (TypeError, ValueError, OverflowError) as error:
-        raise ModelSchemaError("User-profile snapshot timing or source trade count is invalid.") from error
-    if decision_time < 0 or input_trade_count < 0:
-        raise ModelSchemaError("User-profile snapshot timing and source trade count must be non-negative.")
-
-    return {
-        "source": "LATEST_CHRONOLOGICAL_TRAIN_ROW",
-        "decision_time": decision_time,
-        "input_trade_count": input_trade_count,
-        "cutoff_policy": cutoff_policy,
-        "scope": feature_scope,
-        "feature_names": [str(name) for name in value_names],
-        "values": values,
-        "validity": validity,
-        "valid_feature_count": int(sum(validity.values())),
-        "performance_in_features": False,
+        "user_profile_included_in_model_input": False,
     }
 
 
@@ -527,7 +487,7 @@ def _identity_dict(identity: Any) -> Dict[str, str]:
 # ============================================================================
 
 class TradingMicroModel(nn.Module):
-    """Multi-head model predicting WAIT/BUY/SELL and ATR-relative trade levels."""
+    """Multi-head model predicting BUY/SELL and ATR-relative trade levels."""
 
     architecture_version = MODEL_FORMAT_VERSION
     action_classes = ACTION_CLASSES
@@ -632,8 +592,8 @@ def _targets_to_price_parameters(
     stop_distance = torch.where(is_buy, entry - stop, stop - entry)
     take_distance = torch.where(is_buy, target - entry, entry - target)
     directional = is_buy | is_sell
-    stop_distance = torch.where(directional, stop_distance, torch.zeros_like(stop_distance))
-    take_distance = torch.where(directional, take_distance, torch.zeros_like(take_distance))
+    if not torch.all(directional):
+        raise ModelValidationError("Action targets must use BUY=0 or SELL=1.")
     return torch.stack((entry, stop_distance, take_distance), dim=1)
 
 
@@ -671,12 +631,18 @@ def compute_loss(
         raise ModelValidationError("Model outputs must be a mapping of named tensors.")
 
     action_logits = outputs.get("action_logits")
-    if not isinstance(action_logits, Tensor) or action_logits.ndim != 2 or action_logits.shape[1] != 3:
-        raise ModelValidationError("Model outputs do not contain three-class action logits.")
+    if (
+        not isinstance(action_logits, Tensor)
+        or action_logits.ndim != 2
+        or action_logits.shape[1] != len(ACTION_CLASSES)
+    ):
+        raise ModelValidationError("Model outputs do not contain two-class BUY/SELL action logits.")
     if not isinstance(targets, Mapping):
         action_targets = torch.as_tensor(targets, dtype=torch.long, device=action_logits.device).reshape(-1)
         if action_targets.shape[0] != action_logits.shape[0]:
             raise ModelValidationError("Action target count does not match model output rows.")
+        if not torch.all((action_targets >= 0) & (action_targets < len(ACTION_CLASSES))):
+            raise ModelValidationError("Action targets must use BUY=0 or SELL=1.")
         action_loss = nn.functional.cross_entropy(action_logits, action_targets)
         total = float(action_loss_weight) * action_loss
         if not return_metrics:
@@ -694,7 +660,7 @@ def compute_loss(
     if action_targets.shape[0] != action_logits.shape[0]:
         raise ModelValidationError("Action target count does not match model output rows.")
     if not torch.all((action_targets >= 0) & (action_targets < len(ACTION_CLASSES))):
-        raise ModelValidationError("Action targets must use WAIT=0, BUY=1 or SELL=2.")
+        raise ModelValidationError("Action targets must use BUY=0 or SELL=1.")
 
     sample_weights = torch.as_tensor(
         targets.get("sample_weights", torch.ones_like(action_targets, dtype=torch.float32)),
@@ -816,8 +782,8 @@ def _normalize_training_dataset(dataset: Mapping[str, Any]) -> Dict[str, Any]:
     outcomes = np.asarray(dataset.get("outcome_targets", np.full(sample_count, -1)), dtype=np.int64).reshape(-1)
     outcome_mask = np.asarray(dataset.get("outcome_mask", np.zeros(sample_count)), dtype=bool).reshape(-1)
 
-    if actions.shape != (sample_count,) or not np.all(np.isin(actions, (0, 1, 2))):
-        raise ModelValidationError("action_targets must contain one WAIT/BUY/SELL index per sample.")
+    if actions.shape != (sample_count,) or not np.all(np.isin(actions, tuple(ACTION_TO_INDEX.values()))):
+        raise ModelValidationError("action_targets must contain only BUY=0 or SELL=1.")
     if prices.shape != (sample_count, 3) or price_masks.shape != (sample_count, 3):
         raise ModelValidationError("Price target and mask arrays must have shape (samples, 3).")
     if sample_weights.shape != (sample_count,) or not np.all(np.isfinite(sample_weights)) or np.any(sample_weights <= 0.0):
@@ -833,14 +799,11 @@ def _normalize_training_dataset(dataset: Mapping[str, Any]) -> Dict[str, Any]:
 
     buy_rows = actions == ACTION_TO_INDEX["BUY"]
     sell_rows = actions == ACTION_TO_INDEX["SELL"]
-    wait_rows = actions == ACTION_TO_INDEX["WAIT"]
     directional_rows = buy_rows | sell_rows
+    if not np.all(directional_rows):
+        raise ModelValidationError("Every training sample must be BUY or SELL.")
     if np.any(directional_rows & ~np.all(price_masks, axis=1)):
         raise ModelValidationError("Every BUY/SELL sample must provide ENTRY, SL and TP targets.")
-    if np.any(wait_rows & np.any(price_masks, axis=1)):
-        raise ModelValidationError("WAIT samples must not contain price target masks.")
-    if np.any(wait_rows & (np.max(np.abs(prices), axis=1) > 1e-7)):
-        raise ModelValidationError("WAIT samples must have zero price targets.")
     if np.any(buy_rows & ~((prices[:, 1] < prices[:, 0]) & (prices[:, 0] < prices[:, 2]))):
         raise ModelValidationError("BUY targets must satisfy SL < ENTRY < TP in ATR-offset space.")
     if np.any(sell_rows & ~((prices[:, 2] < prices[:, 0]) & (prices[:, 0] < prices[:, 1]))):
@@ -949,14 +912,6 @@ def _normalize_training_dataset(dataset: Mapping[str, Any]) -> Dict[str, Any]:
     if not test_indices:
         warnings.append("No independent chronological test rows are available after purging.")
 
-    user_profile_snapshot = _build_user_profile_snapshot(
-        features,
-        feature_names,
-        train_indices,
-        sample_metadata,
-        price_action_metadata,
-    )
-
     return {
         "features": features,
         "action_targets": actions,
@@ -969,7 +924,6 @@ def _normalize_training_dataset(dataset: Mapping[str, Any]) -> Dict[str, Any]:
         "feature_schema_hash": schema_hash,
         "feature_schema": _json_safe_copy(dict(feature_schema), "Feature schema"),
         "price_action_metadata": price_action_metadata,
-        "user_profile_snapshot": user_profile_snapshot,
         "train_indices": np.asarray(train_indices, dtype=np.int64),
         "validation_indices": np.asarray(validation_indices, dtype=np.int64),
         "test_indices": np.asarray(test_indices, dtype=np.int64),
@@ -1197,7 +1151,7 @@ def _evaluate_split(
     truth = np.concatenate(action_true) if action_true else np.empty((0,), dtype=np.int64)
     prediction = np.concatenate(action_pred) if action_pred else np.empty((0,), dtype=np.int64)
     class_recalls = []
-    for class_index in range(3):
+    for class_index in range(len(ACTION_CLASSES)):
         selected = truth == class_index
         if np.any(selected):
             class_recalls.append(float(np.mean(prediction[selected] == class_index)))
@@ -1246,7 +1200,7 @@ def train_model(
         progress,
         40,
         "Phase C | C1/4 DATASET VALIDATION",
-        "Validating the combined Market, Price Action and User Profile dataset.",
+        "Validating the combined Market and Price Action dataset.",
     )
     normalized = _normalize_training_dataset(dataset)
     _emit_training_progress(
@@ -1617,16 +1571,6 @@ def train_model(
         "price_action_input_feature_names": list(normalized["price_action_metadata"]["price_action_input_feature_names"]),
         "price_action_input_feature_count": int(normalized["price_action_metadata"]["price_action_input_feature_count"]),
         "timeframe_order": list(normalized["price_action_metadata"]["timeframe_order"]),
-        "user_profile_schema": {
-            "feature_names": list(normalized["price_action_metadata"]["user_profile_feature_names"]),
-            "value_feature_names": list(normalized["price_action_metadata"]["user_profile_value_feature_names"]),
-            "mask_feature_names": list(normalized["price_action_metadata"]["user_profile_mask_feature_names"]),
-            "feature_count": int(normalized["price_action_metadata"]["user_profile_feature_count"]),
-            "scope": normalized["price_action_metadata"]["user_profile_scope"],
-            "cutoff_policy": USER_PROFILE_CUTOFF_POLICY,
-            "performance_in_features": False,
-        },
-        "user_profile_snapshot": dict(normalized["user_profile_snapshot"]),
         "model_architecture": {
             "model_class_module": type(model).__module__,
             "model_class_name": type(model).__name__,
@@ -1763,7 +1707,6 @@ def _load_data_bundle(
     if memory_engine is None:
         raise ModelDependencyError("engine.memory is unavailable.")
 
-    # First try to load an existing bundle whose source data is still current.
     reuse_bundle = getattr(
         memory_engine,
         "load_reusable_training_data_bundle",
@@ -1785,7 +1728,6 @@ def _load_data_bundle(
                 flush=True,
             )
 
-    # No reusable bundle exists, so prepare and store fresh training data.
     if result is None:
         prepare_and_store = getattr(
             memory_engine,
@@ -1810,7 +1752,6 @@ def _load_data_bundle(
             progress_callback=progress_callback,
         )
 
-    # Validate the returned bundle.
     if not isinstance(result, tuple) or len(result) != 2:
         raise ModelValidationError(
             "Training bundle storage returned an invalid result."
@@ -1836,11 +1777,9 @@ def _build_autonomous_dataset(
     bundle: Mapping[str, Any],
     identity: Any,
     *,
-    allow_heuristic_wait_training: bool = False,
-    wait_sample_weight: float = 0.25,
     progress_callback: Optional[Callable[[int, str, str], None]] = None,
 ) -> Dict[str, Any]:
-    """Build the combined market, Price Action and user-profile dataset."""
+    """Build the combined market and Price Action dataset."""
     if dataset_engine is None:
         raise ModelDependencyError("engine.dataset is unavailable.")
     builder = getattr(dataset_engine, "build_training_dataset", None)
@@ -1850,8 +1789,6 @@ def _build_autonomous_dataset(
         data_bundle=bundle,
         identity=_identity_dict(identity),
         require_identity=True,
-        allow_heuristic_wait_training=bool(allow_heuristic_wait_training),
-        wait_sample_weight=float(wait_sample_weight),
         progress_callback=progress_callback,
     )
     if not isinstance(result, Mapping):
@@ -1881,7 +1818,7 @@ def _register_dataset_and_approve(dataset: Mapping[str, Any], identity: Any) -> 
         "dataset",
         version_id,
         identity=identity,
-        reason="Validated autonomous WAIT/BUY/SELL and price-target dataset.",
+        reason="Validated autonomous BUY/SELL and price-target dataset.",
     )
     return version_id
 
@@ -1937,6 +1874,7 @@ def train_market(
     progress_callback: Optional[Callable[[int, str, str], None]] = None,
 ) -> Dict[str, Any]:
     """Build, train, evaluate and register one autonomous customer TradingBot model."""
+    _ = allow_heuristic_wait_training, wait_sample_weight
     pipeline_started = time.perf_counter()
     progress = (
         progress_callback
@@ -1956,7 +1894,6 @@ def train_market(
             tradingbot_id=tradingbot_id,
         )
 
-        # PHASE A: Prepare or reuse the validated source data bundle.
         bundle, bundle_path = _load_data_bundle(
             normalized_market,
             resolved,
@@ -1975,18 +1912,14 @@ def train_market(
                 + "; ".join(str(item) for item in issues)
             )
 
-        # PHASE B: Build the combined Market, Price Action and User Profile dataset.
         current_stage = "B | COMBINED DATASET GENERATION"
         dataset = _build_autonomous_dataset(
             bundle,
             resolved,
-            allow_heuristic_wait_training=allow_heuristic_wait_training,
-            wait_sample_weight=wait_sample_weight,
             progress_callback=progress,
         )
         progress(40, "Phase B | B8/8 DATASET READY", "Combined training dataset is ready for model preparation.")
 
-        # PHASE C AND D: Fit the scaler, initialize and train the neural model.
         current_stage = "C | MODEL PREPARATION"
         model, scaler, training_summary = train_model(
             dataset,
@@ -1997,7 +1930,6 @@ def train_market(
             progress_callback=progress,
         )
 
-        # PHASE E: Register artifacts, save the checkpoint and validate it.
         current_stage = "E1-E3 | FINAL DATASET VALIDATION"
         dataset_validation = dataset.get("validation", {})
         if not isinstance(dataset_validation, Mapping) or dataset_validation.get("valid") is not True:
@@ -2158,8 +2090,8 @@ def train_market(
 
 def _action_probabilities_to_dict(probabilities: np.ndarray) -> Dict[str, float]:
     values = np.asarray(probabilities, dtype=np.float64).reshape(-1)
-    if values.shape != (3,) or not np.all(np.isfinite(values)):
-        raise ModelValidationError("Action probabilities must contain three finite values.")
+    if values.shape != (len(ACTION_CLASSES),) or not np.all(np.isfinite(values)):
+        raise ModelValidationError("Action probabilities must contain two finite values.")
     return {name: float(values[index]) for name, index in ACTION_TO_INDEX.items()}
 
 
@@ -2211,7 +2143,7 @@ def predict_from_features(
     predicted_index = int(np.argmax(probabilities))
     predicted_action = INDEX_TO_ACTION[predicted_index]
     confidence = float(np.max(probabilities))
-    action = predicted_action if confidence >= threshold_value else "WAIT"
+    action = predicted_action if confidence >= threshold_value else "NO_TRADE"
 
     entry_offset = float(price_parameters[0])
     stop_distance = float(price_parameters[1])
@@ -2244,6 +2176,8 @@ def predict_from_features(
 
     return {
         "action": action,
+        "decision": "TRADE" if action in ACTION_CLASSES else "NO_TRADE",
+        "trade_allowed": action in ACTION_CLASSES,
         "predicted_action": predicted_action,
         "action_index": predicted_index,
         "action_probabilities": _action_probabilities_to_dict(probabilities),
@@ -2397,8 +2331,6 @@ def show_model_info(
         "price_action_dictionary_version": summary.get("price_action_dictionary_version"),
         "price_action_schema_version": summary.get("price_action_schema_version"),
         "price_action_contract_sha256": summary.get("price_action_contract_sha256"),
-        "user_profile_schema": dict(summary.get("user_profile_schema", {})) if isinstance(summary.get("user_profile_schema"), Mapping) else {},
-        "user_profile_snapshot": dict(summary.get("user_profile_snapshot", {})) if isinstance(summary.get("user_profile_snapshot"), Mapping) else {},
         "training_summary": dict(summary),
     }
     print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
@@ -2417,7 +2349,7 @@ def _add_identity_arguments(parser: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Train, inspect and query Spectline autonomous multi-output trading models."
+        description="Train, inspect and query Spectline BUY/SELL autonomous trading models."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -2427,8 +2359,6 @@ def build_parser() -> argparse.ArgumentParser:
     train_parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     train_parser.add_argument("--learning-rate", type=float, default=DEFAULT_LEARNING_RATE)
     train_parser.add_argument("--weight-decay", type=float, default=DEFAULT_WEIGHT_DECAY)
-    train_parser.add_argument("--allow-heuristic-wait-training", action="store_true")
-    train_parser.add_argument("--wait-sample-weight", type=float, default=0.25)
     _add_identity_arguments(train_parser)
 
     info_parser = subparsers.add_parser("info", help="Show the approved autonomous model checkpoint.")
@@ -2464,8 +2394,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 batch_size=args.batch_size,
                 learning_rate=args.learning_rate,
                 weight_decay=args.weight_decay,
-                allow_heuristic_wait_training=args.allow_heuristic_wait_training,
-                wait_sample_weight=args.wait_sample_weight,
                 **identity_args,
             )
             print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
@@ -2516,8 +2444,6 @@ __all__ = [
     "MODEL_TARGET_SCHEMA",
     "DATASET_TARGET_NAME",
     "COMBINED_FEATURE_SCHEMA_KIND",
-    "USER_PROFILE_CUTOFF_POLICY",
-    "USER_PROFILE_FEATURE_SCOPE",
     "ACTION_CLASSES",
     "ACTION_TO_INDEX",
     "INDEX_TO_ACTION",

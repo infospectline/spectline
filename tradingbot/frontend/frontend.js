@@ -392,7 +392,7 @@ function appendManualSetupElement(className, styles = {}, text = null) {
     return element;
 }
 
-function renderManualSetupOverlay(trade, index) {
+function renderManualSetupOverlay(trade, index, titlePrefix = "MANUAL SETUP") {
     const geometry = trade?.trade_geometry;
 
     if (
@@ -445,7 +445,7 @@ function renderManualSetupOverlay(trade, index) {
             width: `${width}px`,
             height: `${height}px`
         }
-    ).title = `MANUAL SETUP ${index + 1}`;
+    ).title = `${titlePrefix} ${index + 1}`;
 
     const entryY = geometry.entry?.price != null
         ? geometryPriceToY(geometry.entry.price)
@@ -557,95 +557,293 @@ function renderManualSetupsOverlay() {
 // TRADE DISPLAY SOURCE
 // ============================================================================
 
-function normalizeTradeForOverlay(trade, index) {
+function firstFiniteValue(...values) {
+    for (const value of values) {
+        if (value === null || value === undefined || value === "") {
+            continue;
+        }
+
+        const number = Number(value);
+        if (Number.isFinite(number)) {
+            return number;
+        }
+    }
+
+    return null;
+}
+
+function normalizeTradeResult(trade = {}) {
+    const rawResult = String(
+        trade.result ?? trade.status ?? ""
+    ).trim().toUpperCase();
+    const rawOutcome = String(
+        trade.actual_outcome ?? trade.exit_reason ?? ""
+    ).trim().toUpperCase();
+
+    if (rawResult === "WIN" || rawResult === "LOSS") {
+        return rawResult;
+    }
+
+    if (rawResult === "TP" || rawOutcome === "TP") {
+        return "WIN";
+    }
+
+    if (rawResult === "SL" || rawOutcome === "SL") {
+        return "LOSS";
+    }
+
+    if (rawResult === "AMBIGUOUS" || rawOutcome === "AMBIGUOUS") {
+        return "AMBIGUOUS";
+    }
+
+    if (["BE", "BREAKEVEN", "BREAK_EVEN", "BREAK EVEN"].includes(rawResult) ||
+        ["BE", "BREAKEVEN", "BREAK_EVEN", "BREAK EVEN"].includes(rawOutcome)) {
+        return "BREAKEVEN";
+    }
+
+    if (
+        rawResult === "PROTECTED_SL" ||
+        rawOutcome === "PROTECTED_SL" ||
+        String(trade.exit_reason ?? "").toUpperCase().includes("PROTECTED_SL")
+    ) {
+        const realizedR = firstFiniteValue(trade.realized_r);
+        if (realizedR !== null && Math.abs(realizedR) > 1e-12) {
+            return realizedR > 0 ? "WIN" : "LOSS";
+        }
+    }
+
+    return null;
+}
+
+function normalizeGeometryPoint(point, fallbackTime, fallbackPrice) {
+    const source = point && typeof point === "object" ? point : {};
+    const time = firstFiniteValue(
+        source.time,
+        source.timestamp,
+        source.candle_time,
+        fallbackTime
+    );
+    const price = firstFiniteValue(
+        source.price,
+        fallbackPrice
+    );
+
+    if (time === null || price === null) {
+        return null;
+    }
+
+    return { ...source, time, price };
+}
+
+function normalizeTradeForOverlay(trade, index, source, currentTime = null) {
     if (!trade || typeof trade !== "object") {
         return null;
     }
 
-    const entryGeometry =
-        trade.trade_geometry?.entry ||
-        trade.setup_snapshot?.trade_geometry?.entry ||
-        null;
+    const snapshot = trade.setup_snapshot && typeof trade.setup_snapshot === "object"
+        ? trade.setup_snapshot
+        : {};
+    const tradeGeometry = trade.trade_geometry && typeof trade.trade_geometry === "object"
+        ? trade.trade_geometry
+        : {};
+    const snapshotGeometry = snapshot.trade_geometry && typeof snapshot.trade_geometry === "object"
+        ? snapshot.trade_geometry
+        : {};
+    const sourceGeometry = {
+        ...snapshotGeometry,
+        ...tradeGeometry,
+        breakout: tradeGeometry.breakout ?? snapshotGeometry.breakout,
+        entry: tradeGeometry.entry ?? snapshotGeometry.entry,
+        sl: tradeGeometry.sl ?? snapshotGeometry.sl,
+        tp: tradeGeometry.tp ?? snapshotGeometry.tp
+    };
 
-    const openedAt =
-        trade.opened_at ??
-        trade.entry_time ??
-        trade.entry_candle_time ??
-        trade.setup_snapshot?.entry_time ??
-        trade.setup_snapshot?.entry_candle_time ??
-        entryGeometry?.time ??
-        entryGeometry?.timestamp ??
-        trade.breakout_time ??
-        trade.setup_snapshot?.breakout_time ??
-        null;
+    const openedAt = firstFiniteValue(
+        trade.opened_at,
+        trade.entry_time,
+        trade.entry_candle_time,
+        trade.entry_candle,
+        snapshot.opened_at,
+        snapshot.entry_time,
+        snapshot.entry_candle_time,
+        sourceGeometry.entry?.time,
+        sourceGeometry.entry?.timestamp,
+        trade.breakout_time,
+        snapshot.breakout_time
+    );
 
-    const outcome = String(
-        trade.result ?? trade.actual_outcome ?? ""
-    ).trim().toUpperCase();
+    const closedAt = firstFiniteValue(
+        trade.closed_at,
+        trade.end_time,
+        trade.exit_time,
+        snapshot.closed_at,
+        snapshot.end_time,
+        sourceGeometry.end_time
+    );
 
-    let result = trade.result;
+    const result = normalizeTradeResult(trade);
+    const normalizedSource = source === "ai" ? "ai" : "manual";
 
-    if (
-        result === undefined ||
-        result === null ||
-        result === "" ||
-        String(result).toUpperCase() === "OPEN"
-    ) {
-        if (outcome === "TP") {
-            result = "WIN";
-        } else if (outcome === "SL") {
-            result = "LOSS";
-        } else if (outcome === "AMBIGUOUS") {
-            result = "AMBIGUOUS";
-        } else {
-            result = null;
+    if (normalizedSource === "ai") {
+        const completedTpSl =
+            (result === "WIN" || result === "LOSS") &&
+            closedAt !== null;
+
+        if (!completedTpSl) {
+            return null;
         }
     }
+
+    const breakoutCandle =
+        trade.breakout_candle && typeof trade.breakout_candle === "object"
+            ? trade.breakout_candle
+            : snapshot.breakout_candle && typeof snapshot.breakout_candle === "object"
+                ? snapshot.breakout_candle
+                : {};
+
+    const breakoutTime = firstFiniteValue(
+        sourceGeometry.breakout?.time,
+        sourceGeometry.breakout?.timestamp,
+        trade.breakout_time,
+        snapshot.breakout_time,
+        breakoutCandle.time,
+        breakoutCandle.timestamp
+    );
+
+    const breakoutPrice = firstFiniteValue(
+        sourceGeometry.breakout?.price,
+        trade.breakout_price,
+        snapshot.breakout_price,
+        breakoutCandle.close
+    );
+
+    const entryPrice = firstFiniteValue(
+        sourceGeometry.entry?.price,
+        trade.entry,
+        trade.entry_price,
+        snapshot.entry,
+        snapshot.entry_price
+    );
+
+    const slPrice = firstFiniteValue(
+        sourceGeometry.sl?.price,
+        trade.sl,
+        trade.current_sl,
+        trade.initial_sl,
+        trade.stop_loss,
+        snapshot.sl,
+        snapshot.initial_sl
+    );
+
+    const tpPrice = firstFiniteValue(
+        sourceGeometry.tp?.price,
+        trade.tp,
+        trade.take_profit,
+        snapshot.tp
+    );
+
+    const entryTime = firstFiniteValue(
+        sourceGeometry.entry?.time,
+        sourceGeometry.entry?.timestamp,
+        openedAt,
+        breakoutTime
+    );
+
+    const fallbackEndTime = normalizedSource === "ai"
+        ? closedAt
+        : firstFiniteValue(closedAt, currentTime, sourceGeometry.end_time, openedAt);
+
+    const startTime = firstFiniteValue(
+        sourceGeometry.start_time,
+        breakoutTime,
+        entryTime
+    );
+
+    if (
+        startTime === null ||
+        fallbackEndTime === null ||
+        entryPrice === null ||
+        slPrice === null ||
+        tpPrice === null
+    ) {
+        return null;
+    }
+
+    const breakout = normalizeGeometryPoint(
+        sourceGeometry.breakout,
+        breakoutTime,
+        breakoutPrice
+    );
+    const entry = normalizeGeometryPoint(
+        sourceGeometry.entry,
+        entryTime,
+        entryPrice
+    );
+    const sl = normalizeGeometryPoint(
+        sourceGeometry.sl,
+        entryTime,
+        slPrice
+    );
+    const tp = normalizeGeometryPoint(
+        sourceGeometry.tp,
+        entryTime,
+        tpPrice
+    );
+
+    if (!entry || !sl || !tp) {
+        return null;
+    }
+
+    if (normalizedSource === "ai" && !breakout) {
+        return null;
+    }
+
+    const normalizedGeometry = {
+        ...sourceGeometry,
+        start_time: startTime,
+        end_time: fallbackEndTime,
+        breakout,
+        entry,
+        sl,
+        tp
+    };
 
     return {
         ...trade,
         trade_id: trade.trade_id ?? trade.id ?? index + 1,
         opened_at: openedAt,
-        closed_at: trade.closed_at ?? trade.end_time ?? trade.exit_time ?? null,
-        result
+        closed_at: closedAt,
+        result,
+        _display_source: normalizedSource,
+        trade_geometry: normalizedGeometry
     };
 }
 
-
-function getTradesForCurrentSource(data) {
+function getTradesForCurrentSource(data, currentTime = data?.current_time) {
     const source = state.tradeDisplay?.source === "manual"
         ? "manual"
         : "ai";
 
-    // MANUAL TRADES
     if (source === "manual") {
-        const manualResults = data?.manual_analysis_results;
+        const manualResults = data?.manual_analysis_results &&
+            typeof data.manual_analysis_results === "object"
+            ? data.manual_analysis_results
+            : state.tradeDisplay?.manualResults;
 
         if (!Array.isArray(manualResults?.trades)) {
             return [];
         }
 
         const resultSymbol = String(
-            manualResults.symbol || ""
+            manualResults.symbol || manualResults.market || ""
         ).toUpperCase();
-
         const resultTimeframe = String(
             manualResults.timeframe || ""
         ).toUpperCase();
+        const currentSymbol = String(data?.symbol || "").toUpperCase();
+        const currentTimeframe = String(data?.timeframe || "").toUpperCase();
 
-        const currentSymbol = String(
-            data?.symbol || ""
-        ).toUpperCase();
-
-        const currentTimeframe = String(
-            data?.timeframe || ""
-        ).toUpperCase();
-
-        if (
-            resultSymbol &&
-            currentSymbol &&
-            resultSymbol !== currentSymbol
-        ) {
+        if (resultSymbol && currentSymbol && resultSymbol !== currentSymbol) {
             return [];
         }
 
@@ -658,19 +856,24 @@ function getTradesForCurrentSource(data) {
         }
 
         return manualResults.trades
-            .map(normalizeTradeForOverlay)
+            .map((trade, index) => normalizeTradeForOverlay(
+                trade,
+                index,
+                "manual",
+                currentTime
+            ))
             .filter(Boolean);
     }
 
-    // AI TRADES
     const hasModelField = Object.prototype.hasOwnProperty.call(
         data || {},
         "active_model_filename"
     );
-
     const rawModelFilename = hasModelField
         ? data.active_model_filename
-        : state.tradeDisplay?.activeModelFilename;
+        : data?.selected_model_filename ??
+            state.tradeDisplay?.activeModelFilename ??
+            state.testing?.selectedModelFilename;
 
     const activeModelFilename = String(rawModelFilename || "")
         .replace(/\\/g, "/")
@@ -708,13 +911,71 @@ function getTradesForCurrentSource(data) {
                 .trim()
                 .toLowerCase();
 
-            return (
-                !tradeModel ||
-                tradeModel === activeModelFilename
-            );
+            return !tradeModel || tradeModel === activeModelFilename;
         })
-        .map(normalizeTradeForOverlay)
+        .map((trade, index) => normalizeTradeForOverlay(
+            trade,
+            index,
+            "ai",
+            currentTime
+        ))
         .filter(Boolean);
+}
+
+function renderTradeSetupsOverlay(trades, {
+    showWinningTrades = false,
+    showLosingTrades = false
+} = {}) {
+    clearManualSetupOverlays();
+
+    if (!Array.isArray(trades)) {
+        return 0;
+    }
+
+    let rendered = 0;
+    const timeScale = state.chart.instance?.timeScale?.();
+    const visibleRange = timeScale?.getVisibleRange?.();
+    const visibleFrom = visibleRange
+        ? firstFiniteValue(visibleRange.from)
+        : null;
+    const visibleTo = visibleRange
+        ? firstFiniteValue(visibleRange.to)
+        : null;
+
+    trades.forEach((trade, index) => {
+        if (trade?.result === "WIN" && !showWinningTrades) {
+            return;
+        }
+
+        if (trade?.result === "LOSS" && !showLosingTrades) {
+            return;
+        }
+
+        const geometry = trade?.trade_geometry;
+        const startTime = firstFiniteValue(geometry?.start_time);
+        const endTime = firstFiniteValue(geometry?.end_time);
+
+        if (startTime === null || endTime === null) {
+            return;
+        }
+
+        const tradeFrom = Math.min(startTime, endTime);
+        const tradeTo = Math.max(startTime, endTime);
+
+        if (
+            visibleFrom !== null &&
+            visibleTo !== null &&
+            (tradeTo < visibleFrom || tradeFrom > visibleTo)
+        ) {
+            return;
+        }
+
+        if (renderManualSetupOverlay(trade, index, "TRADE SETUP")) {
+            rendered += 1;
+        }
+    });
+
+    return rendered;
 }
 
 
@@ -860,27 +1121,33 @@ function renderOverlay() {
 
     } else {
 
-        // Remove static Manual Setup overlays when switching
-        // back to the regular trade results view.
-        clearManualSetupOverlays();
+        const showLevels = Boolean(
+            elements.showLevels?.classList.contains("active")
+        );
+        const showWinningTrades = Boolean(
+            elements.showWinningTrades?.classList.contains("active")
+        );
+        const showLosingTrades = Boolean(
+            elements.showLosingTrades?.classList.contains("active")
+        );
 
-        // Select trades belonging to the active display source.
-        const displayData = {
+        const displayTrades = getTradesForCurrentSource(data);
+
+        // Keep the existing results module for market levels and legacy detail cleanup.
+        // Trade geometry is rendered through the shared Manual Setup renderer below.
+        renderResultsOverlay({
             ...data,
-            trades: getTradesForCurrentSource(data),
+            trades: [],
             trade: null
-        };
+        }, {
+            showLevels,
+            showWinningTrades: false,
+            showLosingTrades: false
+        });
 
-        renderResultsOverlay(displayData, {
-            showLevels: Boolean(
-                elements.showLevels?.classList.contains("active")
-            ),
-            showWinningTrades: Boolean(
-                elements.showWinningTrades?.classList.contains("active")
-            ),
-            showLosingTrades: Boolean(
-                elements.showLosingTrades?.classList.contains("active")
-            )
+        renderTradeSetupsOverlay(displayTrades, {
+            showWinningTrades,
+            showLosingTrades
         });
     }
 

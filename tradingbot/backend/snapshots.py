@@ -58,13 +58,11 @@ if __package__:
     from . import models as model_service
     from . import setups as setup_storage
     from . import strategy as strategy_engine
-    from . import trading as trading_engine
 
 else:
     import models as model_service
     import setups as setup_storage
     import strategy as strategy_engine
-    import trading as trading_engine
 
 
 # ============================================================================
@@ -357,6 +355,117 @@ def startup_snapshot(
 
 
 # ============================================================================
+# AI TRADE RESULT FILTERS
+# ============================================================================
+
+_AI_OPEN_STATES = frozenset({"OPEN", "ACTIVE", "PENDING", "IN_PROGRESS"})
+_AI_NON_TP_SL_OUTCOMES = frozenset({"OPEN", "ACTIVE", "PENDING", "BE", "BREAKEVEN", "AMBIGUOUS"})
+_AI_TP_SL_OUTCOMES = frozenset({"TP", "SL", "PROTECTED_SL"})
+_AI_CLOSED_STATES = frozenset({"CLOSED", "COMPLETED", "FINISHED", "TP", "SL", "WIN", "LOSS"})
+
+
+def _has_completion_marker(trade: Dict[str, Any]) -> bool:
+    """Return whether the trade contains an explicit terminal-state marker."""
+
+    status = str(trade.get("status", "")).strip().upper()
+    if status in _AI_CLOSED_STATES:
+        return True
+
+    for field_name in ("end_time", "exit_time", "closed_at", "exit_price", "exit"):
+        value = trade.get(field_name)
+        if value is not None and value != "":
+            return True
+
+    geometry = trade.get("trade_geometry")
+    if isinstance(geometry, dict):
+        value = geometry.get("end_time")
+        if value is not None and value != "":
+            return True
+
+    return False
+
+
+def _completed_ai_trade_result(trade: Dict[str, Any]) -> Optional[str]:
+    """Return WIN or LOSS only for an explicitly completed TP/SL trade."""
+
+    if not isinstance(trade, dict):
+        return None
+
+    status = str(trade.get("status", "")).strip().upper()
+    result = str(trade.get("result", "")).strip().upper()
+    outcome = str(trade.get("actual_outcome", "")).strip().upper()
+
+    if (
+        status in _AI_OPEN_STATES
+        or result in _AI_NON_TP_SL_OUTCOMES
+        or outcome in _AI_NON_TP_SL_OUTCOMES
+    ):
+        return None
+
+    exit_reason = str(trade.get("exit_reason", "")).strip().upper()
+    reason_tokens = {
+        token
+        for token in exit_reason.replace("-", "_").replace("/", "_").split("_")
+        if token
+    }
+
+    has_tp_sl_exit = (
+        outcome in _AI_TP_SL_OUTCOMES
+        or result in {"TP", "SL"}
+        or status in {"TP", "SL"}
+        or bool(reason_tokens.intersection({"TP", "SL"}))
+        or "PROTECTED_SL" in exit_reason
+    )
+
+    if not has_tp_sl_exit or not _has_completion_marker(trade):
+        return None
+
+    if result in {"WIN", "LOSS"}:
+        return result
+
+    if outcome == "TP" or result == "TP" or status == "TP" or "TP" in reason_tokens:
+        return "WIN"
+
+    if outcome == "SL" or result == "SL" or status == "SL" or "SL" in reason_tokens:
+        return "LOSS"
+
+    if outcome == "PROTECTED_SL" or "PROTECTED_SL" in exit_reason:
+        try:
+            realized_r = float(trade.get("realized_r"))
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+        if not math.isfinite(realized_r) or math.isclose(realized_r, 0.0, abs_tol=1e-12):
+            return None
+
+        return "WIN" if realized_r > 0.0 else "LOSS"
+
+    return None
+
+
+def _filter_completed_ai_trades(
+    trades: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Keep only completed TP/SL trades for AI chart and result payloads."""
+
+    completed: List[Dict[str, Any]] = []
+
+    for trade in trades:
+        if not isinstance(trade, dict):
+            continue
+
+        outcome = _completed_ai_trade_result(trade)
+        if outcome is None:
+            continue
+
+        item = copy.deepcopy(trade)
+        item["result"] = outcome
+        completed.append(item)
+
+    return completed
+
+
+# ============================================================================
 # AI RESULT SUMMARY
 # ============================================================================
 
@@ -398,6 +507,8 @@ def _build_ai_result_summary(
                 if isinstance(stored, list):
                     trades = copy.deepcopy(stored)
 
+    trades = _filter_completed_ai_trades(trades)
+
     balance = float(STARTING_BALANCE)
     peak = balance
     max_drawdown = 0.0
@@ -405,7 +516,8 @@ def _build_ai_result_summary(
     gross_profit = 0.0
     gross_loss = 0.0
 
-    wins = losses = breakeven = ambiguous = opened = 0
+    wins = losses = 0
+    invalid = 0
 
     expectancy_values: List[float] = []
     summaries: List[Dict[str, Any]] = []
@@ -414,21 +526,13 @@ def _build_ai_result_summary(
 
     for trade in trades:
 
-        if not isinstance(trade, dict):
+        item = copy.deepcopy(trade)
+        result = _completed_ai_trade_result(item)
+
+        if result is None:
             continue
 
-        item = copy.deepcopy(trade)
-
-        status = str(
-            item.get(
-                "status",
-                item.get("result", "OPEN"),
-            )
-        ).strip().upper()
-
-        result = str(
-            item.get("result", status)
-        ).strip().upper()
+        item["result"] = result
 
         realized_r = item.get("realized_r")
 
@@ -450,42 +554,23 @@ def _build_ai_result_summary(
 
         pnl = 0.0
 
-        if status in {"OPEN", "ACTIVE"} or result == "OPEN":
-            opened += 1
+        if result == "WIN":
+            wins += 1
+        else:
+            losses += 1
 
-        elif (
-            result == "AMBIGUOUS"
-            or str(item.get("actual_outcome", "")).upper() == "AMBIGUOUS"
-        ):
-            ambiguous += 1
-
-        elif realized_r_value is None:
-
-            if result in {"BREAKEVEN", "BE"}:
-                breakeven += 1
-
-            else:
-                ambiguous += 1
-
+        if realized_r_value is None:
+            invalid += 1
         else:
             risk_amount = max(balance, 0.0) * risk_fraction
-
             pnl = risk_amount * realized_r_value
-
             balance += pnl
-
             expectancy_values.append(realized_r_value)
 
             if realized_r_value > 1e-12:
-                wins += 1
                 gross_profit += pnl
-
             elif realized_r_value < -1e-12:
-                losses += 1
                 gross_loss += abs(pnl)
-
-            else:
-                breakeven += 1
 
             peak = max(peak, balance)
 
@@ -496,10 +581,9 @@ def _build_ai_result_summary(
                 )
 
         item["pnl"] = pnl
-
         summaries.append(item)
 
-    resolved = wins + losses + breakeven
+    resolved = wins + losses
 
     profit_factor = (
         gross_profit / gross_loss
@@ -535,10 +619,10 @@ def _build_ai_result_summary(
         "trades": summaries,
         "winning_trades": wins,
         "losing_trades": losses,
-        "breakeven_trades": breakeven,
-        "ambiguous_trades": ambiguous,
-        "open_trades": opened,
-        "invalid_trades": 0,
+        "breakeven_trades": 0,
+        "ambiguous_trades": 0,
+        "open_trades": 0,
+        "invalid_trades": invalid,
         "winning_percentage": (
             wins / resolved * 100.0
             if resolved
@@ -746,6 +830,8 @@ def snapshot(
         if isinstance(cached_trades, list):
             ai_trades = copy.deepcopy(cached_trades)
 
+    ai_trades = _filter_completed_ai_trades(ai_trades)
+
     # Build AI performance results.
 
     ai_results = _build_ai_result_summary(
@@ -761,9 +847,30 @@ def snapshot(
     )
 
     if cached_result_matches and not testing_is_running:
-        ai_results.update(
-            copy.deepcopy(testing_results)
+        calculated_fields = (
+            "starting_balance",
+            "final_balance",
+            "total_return",
+            "trades",
+            "winning_trades",
+            "losing_trades",
+            "breakeven_trades",
+            "ambiguous_trades",
+            "open_trades",
+            "invalid_trades",
+            "winning_percentage",
+            "losing_percentage",
+            "profit_factor",
+            "expectancy_r",
+            "maximum_drawdown_percent",
         )
+        calculated_values = {
+            key: copy.deepcopy(ai_results[key])
+            for key in calculated_fields
+            if key in ai_results
+        }
+        ai_results.update(copy.deepcopy(testing_results))
+        ai_results.update(calculated_values)
 
     ai_results["trades"] = copy.deepcopy(ai_trades)
 
@@ -846,7 +953,7 @@ def snapshot(
     # Evaluate the current trading strategy.
 
     decision = {
-        "action": "WAIT",
+        "action": "NO_TRADE",
         "reason": "No chart data available.",
         "levels": session.major_levels,
         "model_available": session.model_available,
@@ -869,7 +976,7 @@ def snapshot(
 
         else:
             decision = {
-                "action": "WAIT",
+                "action": "NO_TRADE",
                 "reason": "AI historical replay is processing the chart.",
                 "levels": session.major_levels,
                 "model_available": session.model_available,
@@ -885,7 +992,7 @@ def snapshot(
 
         except Exception as error:
             decision = {
-                "action": "WAIT",
+                "action": "NO_TRADE",
                 "reason": f"Strategy evaluation error: {error}",
                 "levels": session.major_levels,
                 "model_available": session.model_available,
@@ -980,7 +1087,7 @@ def snapshot(
             "strategy": decision,
             "levels": decision.get("levels", []),
             "trade": (
-                trading_engine.get_active_ai_trade(runtime)
+                None
                 if display_source == "ai"
                 else session.open_trade
             ),
@@ -998,7 +1105,7 @@ def snapshot(
     current = visible[-1]
 
     selected_trade = (
-        trading_engine.get_active_ai_trade(runtime)
+        None
         if display_source == "ai"
         else session.open_trade
     )

@@ -1120,7 +1120,7 @@ def predict_market(
     require_approved: bool = True,
     persist: bool = True,
 ) -> Dict[str, Any]:
-    """Predict WAIT/BUY/SELL directly from the market without a setup ID.
+    """Predict BUY/SELL and return NO_TRADE when confidence is insufficient.
 
     The optional legacy ``setup_id`` is retained only as response metadata for
     older integrations. It is not required and is never supplied as a model
@@ -1271,14 +1271,39 @@ def build_probability_bundle(bundle: Mapping[str, Any], **kwargs: Any) -> Dict[s
 
 
 def get_engine_capabilities(*, import_modules: bool = False) -> Dict[str, Any]:
-    """Return the available engine module map without forcing imports by default."""
+    """Return the available engine modules and active model contract."""
+    settings_module = _import_engine_module("settings")
+
+    action_classes = tuple(
+        getattr(settings_module, "ACTION_CLASSES", ())
+    )
+    action_to_index = dict(
+        getattr(settings_module, "ACTION_TO_INDEX", {})
+    )
+    index_to_action = dict(
+        getattr(settings_module, "INDEX_TO_ACTION", {})
+    )
+
+    if (
+        action_classes != ("BUY", "SELL")
+        or action_to_index != {"BUY": 0, "SELL": 1}
+        or index_to_action != {0: "BUY", 1: "SELL"}
+    ):
+        raise AIEngineCompatibilityError(
+            "The active engine settings do not expose the BUY/SELL model contract."
+        )
+
     result: Dict[str, Any] = {
         "facade_schema_version": 3,
         "modules": {},
-        "target": "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1",
-        "model_format_version": 5,
-        "action_classes": ["WAIT", "BUY", "SELL"],
-        "price_target_fields": ["entry", "stop_loss", "take_profit"],
+        "target": str(getattr(settings_module, "MODEL_TARGET_SCHEMA")),
+        "model_format_version": int(
+            getattr(settings_module, "MODEL_FORMAT_VERSION")
+        ),
+        "action_classes": list(action_classes),
+        "price_target_fields": list(
+            getattr(settings_module, "PRICE_TARGET_FIELDS", ())
+        ),
     }
     for module_name in _ENGINE_MODULES:
         if not import_modules:

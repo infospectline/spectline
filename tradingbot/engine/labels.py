@@ -13,14 +13,34 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 try:
-    from .settings import OUTCOME_SL_FIRST, OUTCOME_TP_FIRST, DIRECTION_TO_INDEX
+    from .settings import (
+        ACTION_CLASSES,
+        ACTION_TO_INDEX,
+        AUTONOMOUS_LABEL_SCHEMA_VERSION,
+        INDEX_TO_ACTION,
+        MODEL_TARGET_SCHEMA,
+        OUTCOME_SL_FIRST,
+        OUTCOME_TP_FIRST,
+    )
 except ImportError:
     try:
-        from engine.settings import OUTCOME_SL_FIRST, OUTCOME_TP_FIRST, DIRECTION_TO_INDEX
+        from engine.settings import (
+            ACTION_CLASSES,
+            ACTION_TO_INDEX,
+            AUTONOMOUS_LABEL_SCHEMA_VERSION,
+            INDEX_TO_ACTION,
+            MODEL_TARGET_SCHEMA,
+            OUTCOME_SL_FIRST,
+            OUTCOME_TP_FIRST,
+        )
     except ImportError:
         OUTCOME_SL_FIRST = 0
         OUTCOME_TP_FIRST = 1
-        DIRECTION_TO_INDEX = {"WAIT": 0, "LONG": 1, "SHORT": 2}
+        ACTION_CLASSES = ("BUY", "SELL")
+        ACTION_TO_INDEX = {"BUY": 0, "SELL": 1}
+        INDEX_TO_ACTION = {0: "BUY", 1: "SELL"}
+        AUTONOMOUS_LABEL_SCHEMA_VERSION = 1
+        MODEL_TARGET_SCHEMA = "AUTONOMOUS_ACTION_ENTRY_SL_TP_V2"
 
 
 # ============================================================================
@@ -72,31 +92,31 @@ OUTCOME_ALIASES = {
 # AUTONOMOUS MULTI-OUTPUT LABEL CONFIGURATION
 # ============================================================================
 
-AUTONOMOUS_LABEL_SCHEMA_VERSION = 1
-AUTONOMOUS_TARGET_SCHEMA = "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1"
-AUTONOMOUS_ACTION_TARGET_NAME = "ACTION_WAIT_BUY_SELL"
+AUTONOMOUS_TARGET_SCHEMA = str(MODEL_TARGET_SCHEMA)
+AUTONOMOUS_ACTION_TARGET_NAME = "ACTION_BUY_SELL"
 AUTONOMOUS_PRICE_TARGET_FIELDS = (
     "entry_target",
     "stop_loss_target",
     "take_profit_target",
 )
-AUTONOMOUS_ACTION_CLASSES = ("WAIT", "BUY", "SELL")
-
-# Keep the action indexes aligned with engine.features.setup_target_vector.
+AUTONOMOUS_ACTION_CLASSES = tuple(str(action) for action in ACTION_CLASSES)
 AUTONOMOUS_ACTION_TO_INDEX = {
-    "WAIT": int(DIRECTION_TO_INDEX.get("WAIT", 0)),
-    "BUY": int(DIRECTION_TO_INDEX.get("LONG", 1)),
-    "SELL": int(DIRECTION_TO_INDEX.get("SHORT", 2)),
+    str(action): int(index) for action, index in ACTION_TO_INDEX.items()
 }
 AUTONOMOUS_INDEX_TO_ACTION = {
-    index: action for action, index in AUTONOMOUS_ACTION_TO_INDEX.items()
+    int(index): str(action) for index, action in INDEX_TO_ACTION.items()
 }
 AUTONOMOUS_OUTCOME_TO_INDEX = {
     "SL": int(OUTCOME_SL_FIRST),
     "TP": int(OUTCOME_TP_FIRST),
 }
-DEFAULT_WAIT_SAMPLE_WEIGHT = 0.25
-DEFAULT_WAIT_EXCLUSION_SECONDS = 1800
+
+if AUTONOMOUS_ACTION_CLASSES != ("BUY", "SELL"):
+    raise RuntimeError("Autonomous label actions must be BUY and SELL.")
+if AUTONOMOUS_ACTION_TO_INDEX != {"BUY": 0, "SELL": 1}:
+    raise RuntimeError("Autonomous action indexes must be BUY=0 and SELL=1.")
+if AUTONOMOUS_INDEX_TO_ACTION != {0: "BUY", 1: "SELL"}:
+    raise RuntimeError("Autonomous inverse action indexes are inconsistent.")
 
 
 # ============================================================================
@@ -231,15 +251,11 @@ def normalize_outcome(value: Any) -> Optional[str]:
 
 
 def normalize_action(value: Any) -> Optional[str]:
-    """Normalize action aliases to WAIT, BUY or SELL."""
+    """Normalize action aliases to BUY or SELL."""
     if value is None or isinstance(value, bool):
         return None
     text = str(value).strip().upper().replace("-", "_").replace(" ", "_")
     aliases = {
-        "WAIT": "WAIT",
-        "NONE": "WAIT",
-        "NO_TRADE": "WAIT",
-        "NO_TRADE_CANDIDATE": "WAIT",
         "BUY": "BUY",
         "LONG": "BUY",
         "SELL": "SELL",
@@ -832,7 +848,7 @@ def split_feature_records_and_labels(
 # ============================================================================
 
 def validate_autonomous_label_record(record: Mapping[str, Any]) -> Dict[str, Any]:
-    """Validate one WAIT/BUY/SELL decision label and its optional price targets."""
+    """Validate one BUY/SELL decision label and its price targets."""
     errors: List[str] = []
     warnings: List[str] = []
     if not isinstance(record, Mapping):
@@ -840,7 +856,7 @@ def validate_autonomous_label_record(record: Mapping[str, Any]) -> Dict[str, Any
 
     action = normalize_action(record.get("action_target"))
     if action not in AUTONOMOUS_ACTION_TO_INDEX:
-        errors.append("action_target must be WAIT, BUY or SELL.")
+        errors.append("action_target must be BUY or SELL.")
     else:
         try:
             action_index = int(record.get("action_index"))
@@ -889,18 +905,6 @@ def validate_autonomous_label_record(record: Mapping[str, Any]) -> Dict[str, Any
         for field_name in ("entry", "stop_loss", "take_profit"):
             if price_mask.get(field_name) is not True:
                 errors.append(f"{field_name} price target mask must be true for {action}.")
-    elif action == "WAIT":
-        if any(value is not None for value in price_values):
-            errors.append("WAIT labels must not contain ENTRY, SL or TP price targets.")
-        if any(price_mask.get(field_name) is not False for field_name in ("entry", "stop_loss", "take_profit")):
-            errors.append("WAIT price target masks must all be false.")
-        if record.get("is_pseudo_label") is not True:
-            errors.append("WAIT labels from untraded chart samples must be marked as pseudo labels.")
-        if record.get("label_quality") != "HEURISTIC":
-            errors.append("WAIT labels from untraded chart samples must declare HEURISTIC quality.")
-        if training_eligible and record.get("heuristic_wait_training_enabled") is not True:
-            errors.append("Heuristic WAIT samples cannot be training-eligible unless explicitly enabled.")
-
     entry_time = parse_timestamp(record.get("entry_time"))
     if action in ("BUY", "SELL"):
         if entry_time is None:
@@ -1062,7 +1066,6 @@ def _build_manual_action_label(
         "label_quality": "MANUAL",
         "is_pseudo_label": False,
         "training_eligible": True,
-        "heuristic_wait_training_enabled": False,
         "outcome_target": outcome if outcome_eligible else None,
         "outcome_index": AUTONOMOUS_OUTCOME_TO_INDEX[outcome] if outcome_eligible else None,
         "outcome_known_at": end_time if outcome_eligible else None,
@@ -1076,84 +1079,31 @@ def _build_manual_action_label(
     return label, None
 
 
-def _build_wait_action_label(
-    candidate: Mapping[str, Any],
-    identity: Mapping[str, str],
-    *,
-    allow_heuristic_wait_training: bool,
-    wait_sample_weight: float,
-) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    identity_error = _identity_matches_record(candidate, identity)
-    if identity_error:
-        return None, identity_error
-    decision_time = parse_timestamp(candidate.get("decision_time"))
-    if decision_time is None:
-        return None, "No-trade candidate has an invalid decision_time."
-    if candidate.get("target") is not None or candidate.get("action_target") is not None:
-        return None, "No-trade candidate already contains a target and cannot be relabelled."
-
-    sample_id = str(candidate.get("sample_id") or f"NO_TRADE:{identity['market']}:{decision_time}")
-    label: Dict[str, Any] = {
-        "label_schema_version": AUTONOMOUS_LABEL_SCHEMA_VERSION,
-        "target_schema": AUTONOMOUS_TARGET_SCHEMA,
-        "sample_id": sample_id,
-        "sample_type": "NO_TRADE_CANDIDATE",
-        "sample_origin": "HISTORICAL_MARKET_CONTEXT",
-        "label_source": "NO_TRADE_CANDIDATE_HEURISTIC",
-        **dict(identity),
-        "decision_time": decision_time,
-        "feature_cutoff_time": decision_time,
-        "entry_time": None,
-        "action_target": "WAIT",
-        "action_index": AUTONOMOUS_ACTION_TO_INDEX["WAIT"],
-        "entry_target": None,
-        "stop_loss_target": None,
-        "take_profit_target": None,
-        "price_target_mask": {"entry": False, "stop_loss": False, "take_profit": False},
-        "sample_weight": float(wait_sample_weight),
-        "label_quality": "HEURISTIC",
-        "is_pseudo_label": True,
-        "training_eligible": bool(allow_heuristic_wait_training),
-        "heuristic_wait_training_enabled": bool(allow_heuristic_wait_training),
-        "outcome_target": None,
-        "outcome_index": None,
-        "outcome_known_at": None,
-        "outcome_eligible": False,
-        "outcome_status": "NOT_APPLICABLE",
-        "target_available_at": decision_time,
-    }
-    validation = validate_autonomous_label_record(label)
-    if validation["errors"]:
-        return None, "; ".join(validation["errors"])
-    return label, None
-
-
 def build_autonomous_labels_from_bundle(
     data_bundle: Mapping[str, Any],
-    *,
-    allow_heuristic_wait_training: bool = False,
-    wait_sample_weight: float = DEFAULT_WAIT_SAMPLE_WEIGHT,
-    wait_exclusion_seconds: int = DEFAULT_WAIT_EXCLUSION_SECONDS,
+    **legacy_options: Any,
 ) -> Dict[str, Any]:
-    """Build WAIT/BUY/SELL and ENTRY/SL/TP targets from a schema-v3 data bundle.
+    """Build BUY/SELL and ENTRY/SL/TP targets from a schema-v3 data bundle.
 
-    BUY/SELL targets come from validated manual Learning trades. WAIT targets
-    are explicitly marked heuristic because the absence of a manual trade is
-    not proof that no valid market opportunity existed. Heuristic WAIT labels
-    are excluded from training unless allow_heuristic_wait_training is enabled.
+    BUY/SELL targets come from validated manual Learning trades. Chart samples
+    without a trade target are excluded instead of being assigned an action.
+    Legacy WAIT-related keyword options are accepted temporarily for callers
+    that have not yet been updated, but they do not affect label generation.
     """
     if not isinstance(data_bundle, Mapping):
         raise TypeError("data_bundle must be a mapping.")
     if int(data_bundle.get("schema_version", 0) or 0) < 3:
         raise LabelValidationError("Autonomous labels require a schema-v3 engine.data bundle.")
 
-    if isinstance(wait_exclusion_seconds, bool) or int(wait_exclusion_seconds) < 0:
-        raise ValueError("wait_exclusion_seconds must be a non-negative integer.")
-    if isinstance(wait_sample_weight, bool):
-        raise ValueError("wait_sample_weight must be a finite number.")
-    weight = float(wait_sample_weight)
-    if not math.isfinite(weight) or not 0.0 < weight <= 1.0:
-        raise ValueError("wait_sample_weight must be greater than 0 and at most 1.")
+    supported_legacy_options = {
+        "allow_heuristic_wait_training",
+        "wait_sample_weight",
+        "wait_exclusion_seconds",
+    }
+    unexpected_options = set(legacy_options) - supported_legacy_options
+    if unexpected_options:
+        names = ", ".join(sorted(str(name) for name in unexpected_options))
+        raise TypeError(f"Unexpected keyword option(s): {names}.")
 
     identity = _normalize_complete_identity(data_bundle.get("identity"))
     if str(data_bundle.get("market", "")).strip().upper() != identity["market"].upper():
@@ -1221,64 +1171,20 @@ def build_autonomous_labels_from_bundle(
             continue
         labels.append(label)
 
-    manual_decision_times = {
-        int(label["decision_time"])
-        for label in labels
-        if label.get("sample_type") == "MANUAL_TRADE"
-    }
-    manual_trade_intervals: List[Tuple[int, int]] = []
-    positive_times = set(manual_decision_times)
-    maximum_decision_time = max(valid_timeline_times, default=0)
-    for target in manual_targets:
-        if not isinstance(target, Mapping):
-            continue
-        entry_time = parse_timestamp(target.get("entry_time"))
-        end_time = parse_timestamp(target.get("end_time"))
-        decision_time = parse_timestamp(target.get("decision_time"))
-        if entry_time is not None:
-            # An open trade remains active through the end of the available timeline.
-            interval_end = end_time if end_time is not None else maximum_decision_time
-            if interval_end >= entry_time:
-                manual_trade_intervals.append((entry_time, interval_end))
-            positive_times.add(entry_time)
-        if decision_time is not None:
-            positive_times.add(decision_time)
-
-    seen_wait_times: set[int] = set()
     for index, candidate in enumerate(no_trade_candidates):
-        if not isinstance(candidate, Mapping):
-            excluded.append({"index": index, "sample_type": "NO_TRADE_CANDIDATE", "reason": "No-trade candidate must be a mapping."})
-            continue
-        decision_time = parse_timestamp(candidate.get("decision_time"))
-        if decision_time is None:
-            excluded.append({"index": index, "sample_type": "NO_TRADE_CANDIDATE", "reason": "Invalid decision_time."})
-            continue
-        if decision_time in seen_wait_times:
-            excluded.append({"sample_id": candidate.get("sample_id"), "decision_time": decision_time, "sample_type": "NO_TRADE_CANDIDATE", "reason": "Duplicate no-trade decision time."})
-            continue
-        seen_wait_times.add(decision_time)
-        if decision_time not in valid_timeline_times:
-            excluded.append({"sample_id": candidate.get("sample_id"), "decision_time": decision_time, "sample_type": "NO_TRADE_CANDIDATE", "reason": "No-trade decision time is missing from decision_timeline."})
-            continue
-        if decision_time in manual_decision_times:
-            excluded.append({"sample_id": candidate.get("sample_id"), "decision_time": decision_time, "sample_type": "NO_TRADE_CANDIDATE", "reason": "A manual trade already exists at this decision time."})
-            continue
-        if any(abs(decision_time - positive_time) <= int(wait_exclusion_seconds) for positive_time in positive_times):
-            excluded.append({"sample_id": candidate.get("sample_id"), "decision_time": decision_time, "sample_type": "NO_TRADE_CANDIDATE", "reason": "Candidate is too close to a manual trade decision."})
-            continue
-        if any(start <= decision_time <= stop for start, stop in manual_trade_intervals):
-            excluded.append({"sample_id": candidate.get("sample_id"), "decision_time": decision_time, "sample_type": "NO_TRADE_CANDIDATE", "reason": "Candidate falls inside a manually recorded trade interval."})
-            continue
-        label, reason = _build_wait_action_label(
-            candidate,
-            identity,
-            allow_heuristic_wait_training=bool(allow_heuristic_wait_training),
-            wait_sample_weight=weight,
-        )
-        if label is None:
-            excluded.append({"sample_id": candidate.get("sample_id"), "decision_time": decision_time, "sample_type": "NO_TRADE_CANDIDATE", "reason": reason or "WAIT label could not be built."})
-            continue
-        labels.append(label)
+        if isinstance(candidate, Mapping):
+            sample_id = candidate.get("sample_id")
+            decision_time = parse_timestamp(candidate.get("decision_time"))
+        else:
+            sample_id = None
+            decision_time = None
+        excluded.append({
+            "index": index,
+            "sample_id": sample_id,
+            "decision_time": decision_time,
+            "sample_type": "NO_TRADE_CANDIDATE",
+            "reason": "No action label is generated for chart samples without a manual trade target.",
+        })
 
     labels.sort(key=lambda item: (int(item["decision_time"]), str(item["sample_id"])))
     validation = validate_autonomous_label_collection(labels)
@@ -1305,20 +1211,18 @@ def build_autonomous_labels_from_bundle(
         "target_schema": AUTONOMOUS_TARGET_SCHEMA,
         "input_manual_target_count": len(manual_targets),
         "input_no_trade_candidate_count": len(no_trade_candidates),
+        "no_trade_candidate_count_ignored": len(no_trade_candidates),
         "label_count": len(labels),
         "training_eligible_count": len(eligible_labels),
         "excluded_count": len(excluded),
         "action_counts": action_counts,
         "training_eligible_action_counts": eligible_action_counts,
-        "heuristic_wait_training_enabled": bool(allow_heuristic_wait_training),
-        "wait_sample_weight": weight,
-        "wait_exclusion_seconds": int(wait_exclusion_seconds),
         "action_mapping": dict(AUTONOMOUS_ACTION_TO_INDEX),
         "outcome_mapping": dict(AUTONOMOUS_OUTCOME_TO_INDEX),
         "validation": validation,
         "excluded": excluded,
         "warnings": [
-            "WAIT labels are heuristic because no manual trade does not prove that no valid opportunity existed."
+            "Chart samples without a manual trade target are excluded from action-label training."
         ] if no_trade_candidates else [],
     }
     result = {
@@ -1418,8 +1322,6 @@ __all__ = [
     "AUTONOMOUS_ACTION_TO_INDEX",
     "AUTONOMOUS_INDEX_TO_ACTION",
     "AUTONOMOUS_OUTCOME_TO_INDEX",
-    "DEFAULT_WAIT_SAMPLE_WEIGHT",
-    "DEFAULT_WAIT_EXCLUSION_SECONDS",
     "LabelError",
     "LabelValidationError",
     "LabelBuildResult",

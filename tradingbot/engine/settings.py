@@ -54,7 +54,6 @@ ENGINE_ROOT: Final[Path] = BASE_DIR / "engine"
 
 WEB_MODE: Final[bool] = bool(CLIENT_WEB_MODE)
 
-# All shared application paths are resolved through client.py.
 TRADING_SETUP_ROOT: Final[Path] = (
     Path(CLIENT_TRADING_SETUP_ROOT).expanduser().resolve()
 )
@@ -68,8 +67,6 @@ CHARTS_ROOT: Final[Path] = (
 # CUSTOMER AND MODEL STORAGE ROOTS
 # ============================================================================
 
-# Customer storage exists only in WEB mode.
-# In PC mode there is no CUSTOMERS/LOCAL dependency.
 
 USER_DATA_ROOT: Final[Path | None] = (
     Path(CLIENT_DATA_ROOT).expanduser().resolve()
@@ -80,8 +77,6 @@ USER_DATA_ROOT: Final[Path | None] = (
 CUSTOMERS_ROOT: Final[Path | None] = USER_DATA_ROOT
 
 
-# A global model root cannot identify a specific customer and market
-# in WEB mode. Exact model paths must always come from client.py.
 
 LOCAL_MODELS_ROOT: Final[Path | None] = (
     BASE_DIR / "MODELS"
@@ -393,7 +388,7 @@ POSITIVE_EXCLUSION_SECONDS: Final[int] = 30 * 60
 
 
 # ============================================================================
-# LABEL INDEXES
+# MARKET DIRECTION INDEXES
 # ============================================================================
 
 DIRECTION_TO_INDEX: Final[dict[str, int]] = {
@@ -522,18 +517,12 @@ validate_configuration()
 # AUTONOMOUS MODEL CONFIGURATION
 # ============================================================================
 
-
-# ============================================================================
-# AUTONOMOUS MODEL CONFIGURATION
-# ============================================================================
-
-# The autonomous model predicts an action and ATR-relative execution levels.
-MODEL_FORMAT_VERSION: Final[int] = 5
+MODEL_FORMAT_VERSION: Final[int] = 7
 MODEL_ARCHITECTURE_VERSION: Final[int] = MODEL_FORMAT_VERSION
-MODEL_TARGET_SCHEMA: Final[str] = "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1"
+MODEL_TARGET_SCHEMA: Final[str] = "AUTONOMOUS_ACTION_ENTRY_SL_TP_V2"
 DATASET_TARGET_NAME: Final[str] = MODEL_TARGET_SCHEMA
 
-ACTION_CLASSES: Final[tuple[str, ...]] = ("WAIT", "BUY", "SELL")
+ACTION_CLASSES: Final[tuple[str, ...]] = ("BUY", "SELL")
 ACTION_TO_INDEX: Final[dict[str, int]] = {
     action: index for index, action in enumerate(ACTION_CLASSES)
 }
@@ -541,10 +530,7 @@ INDEX_TO_ACTION: Final[dict[int, str]] = {
     index: action for action, index in ACTION_TO_INDEX.items()
 }
 
-# Keep DIRECTION_TO_INDEX above unchanged for the existing market feature schema.
-# The autonomous action mapping uses BUY/SELL, while legacy direction values use LONG/SHORT.
 DIRECTION_TO_ACTION: Final[dict[str, str]] = {
-    "WAIT": "WAIT",
     "LONG": "BUY",
     "SHORT": "SELL",
 }
@@ -570,38 +556,41 @@ AUTONOMOUS_PRICE_FIELDS: Final[tuple[str, ...]] = PRICE_TARGET_FIELDS
 AUTONOMOUS_PRICE_TARGET_UNITS: Final[str] = PRICE_TARGET_UNITS
 AUTONOMOUS_OUTCOME_UNKNOWN: Final[int] = -1
 
-# Schema versions are stored with checkpoints and dataset artifacts.
-AUTONOMOUS_DATASET_SCHEMA_VERSION: Final[int] = 2
+AUTONOMOUS_DATASET_SCHEMA_VERSION: Final[int] = 5
 AUTONOMOUS_LABEL_SCHEMA_VERSION: Final[int] = 1
 MARKET_FEATURE_SCHEMA_VERSION: Final[int] = 1
-SCALING_SCHEMA_VERSION: Final[int] = 2
+PRICE_ACTION_SCHEMA_VERSION: Final[int] = 1
+SCALING_SCHEMA_VERSION: Final[int] = 3
 
-# Every supported timeframe contributes a fixed-width market feature block.
-# Four calendar features follow the timeframe blocks.
+COMBINED_MARKET_FEATURE_SCHEMA_KIND: Final[str] = "MARKET_PRICE_ACTION_POINT_IN_TIME"
+COMBINED_MARKET_FEATURE_SCHEMA_VERSION: Final[int] = 2
+AUTONOMOUS_FEATURE_SCHEMA_KIND: Final[str] = COMBINED_MARKET_FEATURE_SCHEMA_KIND
+AUTONOMOUS_FEATURE_SCHEMA_VERSION: Final[int] = COMBINED_MARKET_FEATURE_SCHEMA_VERSION
+
 MARKET_FEATURES_PER_TIMEFRAME: Final[int] = 20
 CALENDAR_FEATURE_COUNT: Final[int] = 4
+PRICE_ACTION_FEATURES_PER_TIMEFRAME: Final[int] = 62
+PRICE_ACTION_VALIDITY_MASKS_PER_FEATURE: Final[int] = 1
 MODEL_INPUT_TIMEFRAME_ORDER: Final[tuple[str, ...]] = SUPPORTED_TIMEFRAMES
-MODEL_INPUT_FEATURE_COUNT: Final[int] = (
+
+MARKET_STATE_FEATURE_COUNT: Final[int] = (
     len(MODEL_INPUT_TIMEFRAME_ORDER) * MARKET_FEATURES_PER_TIMEFRAME
     + CALENDAR_FEATURE_COUNT
 )
+PRICE_ACTION_STATE_FEATURE_COUNT: Final[int] = (
+    len(MODEL_INPUT_TIMEFRAME_ORDER)
+    * PRICE_ACTION_FEATURES_PER_TIMEFRAME
+    * (1 + PRICE_ACTION_VALIDITY_MASKS_PER_FEATURE)
+)
+MODEL_INPUT_FEATURE_COUNT: Final[int] = (
+    MARKET_STATE_FEATURE_COUNT + PRICE_ACTION_STATE_FEATURE_COUNT
+)
 AUTONOMOUS_FEATURE_COUNT: Final[int] = MODEL_INPUT_FEATURE_COUNT
-MODEL_FEATURE_SCHEMA_NAME: Final[str] = "MARKET_STATE_V1"
+MODEL_FEATURE_SCHEMA_NAME: Final[str] = COMBINED_MARKET_FEATURE_SCHEMA_KIND
+MODEL_FEATURE_SCHEMA_VERSION: Final[int] = COMBINED_MARKET_FEATURE_SCHEMA_VERSION
 MODEL_FEATURE_DTYPE: Final[str] = "float32"
 
-AUTONOMOUS_FEATURE_NAMES: Final[tuple[str, ...]] = tuple(
-    f"market.{timeframe}.feature_{index:02d}"
-    for timeframe in MODEL_INPUT_TIMEFRAME_ORDER
-    for index in range(MARKET_FEATURES_PER_TIMEFRAME)
-) + (
-    "calendar.day_sin",
-    "calendar.day_cos",
-    "calendar.weekday_sin",
-    "calendar.weekday_cos",
-)
-
-# Confidence is derived from the softmax action probabilities.
-DEFAULT_ACTION_CONFIDENCE_THRESHOLD: Final[float] = 0.50
+DEFAULT_ACTION_CONFIDENCE_THRESHOLD: Final[float] = 0.60
 DEFAULT_CLASSIFICATION_THRESHOLD: Final[float] = DEFAULT_ACTION_CONFIDENCE_THRESHOLD
 MIN_PRICE_DISTANCE_ATR: Final[float] = 1e-4
 
@@ -620,22 +609,13 @@ DEFAULT_EARLY_STOPPING_PATIENCE: Final[int] = 12
 DEFAULT_MIN_DELTA: Final[float] = 1e-4
 DEFAULT_MAX_GRADIENT_NORM: Final[float] = 1.0
 
-# Neural network training device: auto, cpu, cuda or cuda:N.
 TRAIN_DEVICE: Final[str] = "auto"
-
-# Heuristic WAIT labels are not treated as ground truth by default.
-DEFAULT_ALLOW_HEURISTIC_WAIT_TRAINING: Final[bool] = False
-DEFAULT_WAIT_SAMPLE_WEIGHT: Final[float] = 0.25
-DEFAULT_WAIT_EXCLUSION_SECONDS: Final[int] = 30 * 60
-DEFAULT_AUTONOMOUS_WAIT_SAMPLE_WEIGHT: Final[float] = DEFAULT_WAIT_SAMPLE_WEIGHT
-DEFAULT_AUTONOMOUS_WAIT_EXCLUSION_SECONDS: Final[int] = DEFAULT_WAIT_EXCLUSION_SECONDS
 
 DEFAULT_SPLIT_FRACTIONS: Final[tuple[float, float, float]] = (0.70, 0.15, 0.15)
 DEFAULT_PURGE_SECONDS: Final[int] = 0
 DEFAULT_NEGATIVE_SAMPLE_EVERY: Final[int] = 24
 DEFAULT_NEGATIVE_EXCLUSION_SECONDS: Final[int] = 30 * 60
 
-# Incremental training defaults.
 DEFAULT_FINETUNE_EPOCHS: Final[int] = 20
 DEFAULT_FINETUNE_BATCH_SIZE: Final[int] = 32
 DEFAULT_FINETUNE_LEARNING_RATE: Final[float] = 1e-4
@@ -646,7 +626,6 @@ DEFAULT_HEAD_ONLY_EPOCHS: Final[int] = 2
 DEFAULT_VALIDATION_LOSS_TOLERANCE: Final[float] = 0.01
 DEFAULT_FINETUNE_MAX_GRADIENT_NORM: Final[float] = 0.5
 
-# Scaling configuration. Scaler statistics must be fitted on TRAIN rows only.
 DEFAULT_SCALING_METHOD: Final[str] = "standard"
 DEFAULT_SCALING_CLIP_VALUE: Final[float] = 10.0
 MIN_SCALING_VALUE: Final[float] = 1e-8
@@ -672,30 +651,64 @@ def validate_autonomous_configuration() -> None:
 
     if MODEL_FORMAT_VERSION <= 0 or AUTONOMOUS_DATASET_SCHEMA_VERSION <= 0:
         raise RuntimeError("Autonomous schema versions must be positive.")
-    if MODEL_TARGET_SCHEMA != "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1":
+    if MODEL_TARGET_SCHEMA != "AUTONOMOUS_ACTION_ENTRY_SL_TP_V2":
         raise RuntimeError("The autonomous model target schema is invalid.")
-    if ACTION_CLASSES != ("WAIT", "BUY", "SELL"):
-        raise RuntimeError("Autonomous action classes must remain WAIT, BUY, SELL.")
-    if ACTION_TO_INDEX != {"WAIT": 0, "BUY": 1, "SELL": 2}:
-        raise RuntimeError("Autonomous action indexes must remain WAIT=0, BUY=1, SELL=2.")
-    if INDEX_TO_ACTION != {0: "WAIT", 1: "BUY", 2: "SELL"}:
+    if ACTION_CLASSES != ("BUY", "SELL"):
+        raise RuntimeError("Autonomous action classes must be BUY and SELL.")
+    if ACTION_TO_INDEX != {"BUY": 0, "SELL": 1}:
+        raise RuntimeError("Autonomous action indexes must be BUY=0 and SELL=1.")
+    if INDEX_TO_ACTION != {0: "BUY", 1: "SELL"}:
         raise RuntimeError("Autonomous inverse action indexes are inconsistent.")
+    if DIRECTION_TO_ACTION != {"LONG": "BUY", "SHORT": "SELL"}:
+        raise RuntimeError("Autonomous direction aliases are inconsistent.")
     if PRICE_TARGET_FIELDS != ("entry", "stop_loss", "take_profit"):
         raise RuntimeError("Autonomous price target fields are invalid.")
     if PRICE_TARGET_UNITS != "ATR_OFFSETS_FROM_LAST_CLOSED_CLOSE":
         raise RuntimeError("Autonomous price target units are invalid.")
     if MODEL_OUTPUT_HEADS != ("action_head", "price_head", "outcome_head"):
         raise RuntimeError("Autonomous model output heads are inconsistent.")
-    if MODEL_INPUT_FEATURE_COUNT <= 0:
-        raise RuntimeError("Autonomous model input feature count must be positive.")
-    if len(AUTONOMOUS_FEATURE_NAMES) != MODEL_INPUT_FEATURE_COUNT:
-        raise RuntimeError("Autonomous feature names do not match the model input width.")
-    if len(set(AUTONOMOUS_FEATURE_NAMES)) != len(AUTONOMOUS_FEATURE_NAMES):
-        raise RuntimeError("Autonomous feature names must be unique.")
+    if COMBINED_MARKET_FEATURE_SCHEMA_KIND != "MARKET_PRICE_ACTION_POINT_IN_TIME":
+        raise RuntimeError("The combined feature schema kind is invalid.")
+    if AUTONOMOUS_FEATURE_SCHEMA_KIND != COMBINED_MARKET_FEATURE_SCHEMA_KIND:
+        raise RuntimeError("Autonomous and combined feature schema kinds must match.")
+    if AUTONOMOUS_FEATURE_SCHEMA_VERSION != COMBINED_MARKET_FEATURE_SCHEMA_VERSION:
+        raise RuntimeError("Autonomous and combined feature schema versions must match.")
+    if MODEL_FEATURE_SCHEMA_NAME != COMBINED_MARKET_FEATURE_SCHEMA_KIND:
+        raise RuntimeError("The model feature schema name is inconsistent.")
+    if MODEL_FEATURE_SCHEMA_VERSION != COMBINED_MARKET_FEATURE_SCHEMA_VERSION:
+        raise RuntimeError("The model feature schema version is inconsistent.")
+    if min(
+        MARKET_FEATURE_SCHEMA_VERSION,
+        PRICE_ACTION_SCHEMA_VERSION,
+        COMBINED_MARKET_FEATURE_SCHEMA_VERSION,
+        SCALING_SCHEMA_VERSION,
+    ) <= 0:
+        raise RuntimeError("Feature and scaling schema versions must be positive.")
+    if PRICE_ACTION_FEATURES_PER_TIMEFRAME <= 0:
+        raise RuntimeError("Price Action feature count must be positive.")
+    if PRICE_ACTION_VALIDITY_MASKS_PER_FEATURE != 1:
+        raise RuntimeError("Each Price Action feature must have exactly one validity mask.")
     if tuple(MODEL_INPUT_TIMEFRAME_ORDER) != tuple(SUPPORTED_TIMEFRAMES):
         raise RuntimeError("Autonomous feature timeframe order does not match runtime settings.")
-    if not 0.0 <= DEFAULT_ACTION_CONFIDENCE_THRESHOLD <= 1.0:
-        raise RuntimeError("Action confidence threshold must be between zero and one.")
+    expected_market_feature_count = (
+        len(MODEL_INPUT_TIMEFRAME_ORDER) * MARKET_FEATURES_PER_TIMEFRAME
+        + CALENDAR_FEATURE_COUNT
+    )
+    expected_price_action_feature_count = (
+        len(MODEL_INPUT_TIMEFRAME_ORDER)
+        * PRICE_ACTION_FEATURES_PER_TIMEFRAME
+        * (1 + PRICE_ACTION_VALIDITY_MASKS_PER_FEATURE)
+    )
+    if MARKET_STATE_FEATURE_COUNT != expected_market_feature_count:
+        raise RuntimeError("Market state feature count is inconsistent.")
+    if PRICE_ACTION_STATE_FEATURE_COUNT != expected_price_action_feature_count:
+        raise RuntimeError("Price Action state feature count is inconsistent.")
+    if MODEL_INPUT_FEATURE_COUNT != expected_market_feature_count + expected_price_action_feature_count:
+        raise RuntimeError("Combined model input feature count is inconsistent.")
+    if AUTONOMOUS_FEATURE_COUNT != MODEL_INPUT_FEATURE_COUNT:
+        raise RuntimeError("Autonomous feature count does not match the model input width.")
+    if not 0.5 < DEFAULT_ACTION_CONFIDENCE_THRESHOLD <= 1.0:
+        raise RuntimeError("A binary action confidence threshold must be greater than 0.5 and at most 1.0.")
     if MIN_PRICE_DISTANCE_ATR <= 0.0:
         raise RuntimeError("Minimum ATR price distance must be positive.")
     if any(int(size) <= 0 for size in DEFAULT_HIDDEN_SIZES):
@@ -710,10 +723,6 @@ def validate_autonomous_configuration() -> None:
         raise RuntimeError("Dataset split fractions must contain three positive values.")
     if abs(sum(DEFAULT_SPLIT_FRACTIONS) - 1.0) > 1e-9:
         raise RuntimeError("Dataset split fractions must sum to one.")
-    if DEFAULT_WAIT_SAMPLE_WEIGHT <= 0.0:
-        raise RuntimeError("WAIT sample weight must be positive.")
-    if DEFAULT_WAIT_EXCLUSION_SECONDS < 0:
-        raise RuntimeError("WAIT exclusion interval cannot be negative.")
     if DEFAULT_SCALING_METHOD not in {"standard", "robust"}:
         raise RuntimeError("Unsupported default scaling method.")
     if DEFAULT_SCALING_CLIP_VALUE <= 0.0 or MIN_SCALING_VALUE <= 0.0:

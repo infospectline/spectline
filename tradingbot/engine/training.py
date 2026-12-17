@@ -71,13 +71,28 @@ except ImportError:
 
 MODULE_SCHEMA_VERSION = 1
 TRAINING_RUN_ARTIFACT_TYPE = "training_run"
-MODEL_FORMAT_VERSION = 5
-MODEL_TARGET_SCHEMA = "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1"
-DATASET_TARGET_NAME = MODEL_TARGET_SCHEMA
-ACTION_CLASSES = ("WAIT", "BUY", "SELL")
-PRICE_TARGET_FIELDS = ("entry", "stop_loss", "take_profit")
-PRICE_TARGET_UNITS = "ATR_OFFSETS_FROM_LAST_CLOSED_CLOSE"
+MODEL_FORMAT_VERSION = int(getattr(settings_engine, "MODEL_FORMAT_VERSION", 6)) if settings_engine else 6
+MODEL_TARGET_SCHEMA = str(
+    getattr(settings_engine, "MODEL_TARGET_SCHEMA", "AUTONOMOUS_ACTION_ENTRY_SL_TP_V2")
+) if settings_engine else "AUTONOMOUS_ACTION_ENTRY_SL_TP_V2"
+DATASET_TARGET_NAME = str(
+    getattr(settings_engine, "DATASET_TARGET_NAME", MODEL_TARGET_SCHEMA)
+) if settings_engine else MODEL_TARGET_SCHEMA
+ACTION_CLASSES = tuple(getattr(settings_engine, "ACTION_CLASSES", ("BUY", "SELL"))) if settings_engine else ("BUY", "SELL")
+PRICE_TARGET_FIELDS = tuple(
+    getattr(settings_engine, "PRICE_TARGET_FIELDS", ("entry", "stop_loss", "take_profit"))
+) if settings_engine else ("entry", "stop_loss", "take_profit")
+PRICE_TARGET_UNITS = str(
+    getattr(settings_engine, "PRICE_TARGET_UNITS", "ATR_OFFSETS_FROM_LAST_CLOSED_CLOSE")
+) if settings_engine else "ATR_OFFSETS_FROM_LAST_CLOSED_CLOSE"
 RUN_EVENT_SCHEMA_VERSION = 1
+
+if ACTION_CLASSES != ("BUY", "SELL"):
+    raise RuntimeError("The training orchestrator requires the BUY/SELL two-class action schema.")
+if MODEL_TARGET_SCHEMA != "AUTONOMOUS_ACTION_ENTRY_SL_TP_V2":
+    raise RuntimeError("The training orchestrator requires the autonomous BUY/SELL V2 target schema.")
+if DATASET_TARGET_NAME != MODEL_TARGET_SCHEMA:
+    raise RuntimeError("The training and dataset target schemas must match.")
 
 DEFAULT_EPOCHS = int(getattr(settings_engine, "DEFAULT_EPOCHS", 80)) if settings_engine else 80
 DEFAULT_BATCH_SIZE = int(getattr(settings_engine, "DEFAULT_BATCH_SIZE", 64)) if settings_engine else 64
@@ -117,8 +132,6 @@ class TrainingConfig:
     batch_size: int = DEFAULT_BATCH_SIZE
     learning_rate: float = DEFAULT_LEARNING_RATE
     weight_decay: float = DEFAULT_WEIGHT_DECAY
-    allow_heuristic_wait_training: bool = False
-    wait_sample_weight: float = 0.25
 
     def __post_init__(self) -> None:
         if isinstance(self.epochs, bool) or not _is_finite(self.epochs):
@@ -139,18 +152,10 @@ class TrainingConfig:
             raise TrainingValidationError("learning_rate must be greater than zero.")
         if float(self.weight_decay) < 0.0:
             raise TrainingValidationError("weight_decay cannot be negative.")
-        if not isinstance(self.allow_heuristic_wait_training, bool):
-            raise TrainingValidationError("allow_heuristic_wait_training must be a boolean.")
-        if isinstance(self.wait_sample_weight, bool) or not _is_finite(self.wait_sample_weight):
-            raise TrainingValidationError("wait_sample_weight must be a finite number greater than zero and at most one.")
-        wait_weight = float(self.wait_sample_weight)
-        if wait_weight <= 0.0 or wait_weight > 1.0:
-            raise TrainingValidationError("wait_sample_weight must be greater than zero and at most one.")
         object.__setattr__(self, "epochs", int(epochs_value))
         object.__setattr__(self, "batch_size", int(batch_value))
         object.__setattr__(self, "learning_rate", float(self.learning_rate))
         object.__setattr__(self, "weight_decay", float(self.weight_decay))
-        object.__setattr__(self, "wait_sample_weight", wait_weight)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -1172,7 +1177,7 @@ def train_market(
 ) -> Dict[str, Any]:
     """Run the complete autonomous multi-output training pipeline for one TradingBot.
 
-    The model engine builds and validates point-in-time WAIT/BUY/SELL samples,
+    The model engine builds and validates point-in-time BUY/SELL samples,
     fits the feature scaler on training rows only, trains action and price heads,
     and stores the resulting model as DRAFT. This orchestration layer adds
     per-TradingBot concurrency control and append-only run tracking.
@@ -1241,8 +1246,6 @@ def train_market(
             "learning_rate": selected_config.learning_rate,
             "weight_decay": selected_config.weight_decay,
             "identity": resolved_identity,
-            "allow_heuristic_wait_training": selected_config.allow_heuristic_wait_training,
-            "wait_sample_weight": selected_config.wait_sample_weight,
         }
 
         progress_reporter = _build_progress_callback(

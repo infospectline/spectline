@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import sys
 
@@ -106,9 +107,18 @@ DEFAULT_TIMEFRAME = os.getenv(
 DEFAULT_PROBABILITY_THRESHOLD = float(
     os.getenv(
         "SPECTLINE_PROBABILITY_THRESHOLD",
-        "0.50",
+        "0.60",
     )
 )
+
+if (
+    not math.isfinite(DEFAULT_PROBABILITY_THRESHOLD)
+    or not 0.5 < DEFAULT_PROBABILITY_THRESHOLD <= 1.0
+):
+    raise ValueError(
+        "SPECTLINE_PROBABILITY_THRESHOLD must be greater than 0.5 "
+        "and at most 1.0 for the two-class autonomous model."
+    )
 
 STARTING_BALANCE = float(
     os.getenv(
@@ -154,10 +164,10 @@ MODEL_OPERATION_TASKS = (
 )
 
 AUTONOMOUS_MODEL_TARGET_SCHEMA = (
-    "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1"
+    "AUTONOMOUS_ACTION_ENTRY_SL_TP_V2"
 )
 
-AUTONOMOUS_MODEL_FORMAT_VERSION = 5
+AUTONOMOUS_MODEL_FORMAT_VERSION = 7
 
 
 # ============================================================================

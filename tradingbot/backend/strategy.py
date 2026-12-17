@@ -707,15 +707,18 @@ def clear_pending_setup(runtime: RuntimeContext) -> None:
             delattr(runtime, "_spectline_pending_setup")
 
 
-def _wait_decision(
+def _no_trade_decision(
     reason: str,
     levels: Sequence[Dict[str, Any]],
     model_available: bool,
     **extra: Any,
 ) -> Dict[str, Any]:
-    """Build a consistent WAIT result for unavailable or rejected predictions."""
+    """Build a consistent NO_TRADE result for unavailable or rejected predictions."""
     return {
-        "action": "WAIT",
+        "action": "NO_TRADE",
+        "decision": "NO_TRADE",
+        "status": "NO_TRADE",
+        "trade_allowed": False,
         "reason": str(reason),
         "levels": copy.deepcopy(list(levels)),
         "model_available": bool(model_available),
@@ -740,6 +743,8 @@ def _decision_threshold(
     selected = current if current is not None else legacy
     if selected is not None and not 0.0 <= selected <= 1.0:
         raise ValueError("confidence_threshold must be between 0 and 1.")
+    if selected is not None and selected <= 0.5:
+        return None
     return selected
 
 
@@ -762,8 +767,8 @@ def evaluate_strategy(
     """Create a complete trade decision directly from the autonomous market model.
 
     Legacy candidate_setup and pending-setup values are deliberately ignored.
-    The model receives only closed market candles and predicts WAIT/BUY/SELL
-    together with ENTRY, STOP LOSS and TAKE PROFIT when a trade is proposed.
+    The model receives only closed market candles and predicts BUY or SELL.
+    NO_TRADE is a runtime decision used when a prediction is rejected.
     """
     if not isinstance(runtime, RuntimeContext):
         raise TypeError("runtime must be a RuntimeContext instance.")
@@ -775,7 +780,7 @@ def evaluate_strategy(
     session = runtime.current_session
     visible = list(visible_candles or [])
     if not visible:
-        return _wait_decision(
+        return _no_trade_decision(
             "No visible chart candles are available.",
             session.major_levels,
             runtime.ai_status == "loaded",
@@ -784,7 +789,7 @@ def evaluate_strategy(
     active_timeframe = str(runtime.active_timeframe).strip().upper()
     duration = TIMEFRAME_SECONDS.get(active_timeframe)
     if duration is None:
-        return _wait_decision(
+        return _no_trade_decision(
             f"Unsupported active timeframe: {active_timeframe}.",
             session.major_levels,
             runtime.ai_status == "loaded",
@@ -797,13 +802,13 @@ def evaluate_strategy(
             timestamp_value = _candle_field(candle, "timestamp")
         timestamp = _timestamp_seconds(timestamp_value)
         if timestamp is None:
-            return _wait_decision(
+            return _no_trade_decision(
                 f"Chart candle at index {index} has an invalid timestamp.",
                 session.major_levels,
                 runtime.ai_status == "loaded",
             )
         if candle_times and timestamp <= candle_times[-1]:
-            return _wait_decision(
+            return _no_trade_decision(
                 "Visible chart candles are not strictly chronological.",
                 session.major_levels,
                 runtime.ai_status == "loaded",
@@ -813,7 +818,7 @@ def evaluate_strategy(
     current_candle = visible[-1]
     current_price = safe_float(_candle_field(current_candle, "close"))
     if current_price is None or current_price <= 0.0:
-        return _wait_decision(
+        return _no_trade_decision(
             "The latest visible chart candle has an invalid closing price.",
             session.major_levels,
             runtime.ai_status == "loaded",
@@ -842,7 +847,7 @@ def evaluate_strategy(
         )
         active_closed = candles_by_timeframe.get(active_timeframe, [])
         if not active_closed:
-            return _wait_decision(
+            return _no_trade_decision(
                 "No fully closed candles are available for the active timeframe.",
                 session.major_levels,
                 runtime.ai_status == "loaded",
@@ -864,7 +869,7 @@ def evaluate_strategy(
             require_approved=require_approved,
         )
         if selection["model_filename"] is None and selection["model_version_id"] is None:
-            return _wait_decision(
+            return _no_trade_decision(
                 "No exact model is selected or identified in the runtime checkpoint.",
                 session.major_levels,
                 False,
@@ -910,25 +915,79 @@ def evaluate_strategy(
         if reported_decision_time != decision_time or feature_as_of_time is None or feature_as_of_time > decision_time:
             raise ValueError("The model prediction does not match the current point-in-time decision.")
 
-        action = str(prediction.get("action", "WAIT")).strip().upper()
-        if action not in {"WAIT", "BUY", "SELL"}:
-            raise ValueError("The model returned an unsupported action.")
+        action = str(prediction.get("action", "NO_TRADE")).strip().upper()
+        predicted_action = str(
+            prediction.get("predicted_action", action if action in {"BUY", "SELL"} else "")
+        ).strip().upper()
+        if action not in {"NO_TRADE", "BUY", "SELL"}:
+            raise ValueError("The model returned an unsupported decision action.")
+        if predicted_action not in {"BUY", "SELL"}:
+            raise ValueError("The model did not return a valid BUY/SELL predicted action.")
+        if action in {"BUY", "SELL"} and action != predicted_action:
+            raise ValueError("The model decision does not match its predicted action.")
 
         confidence = safe_float(prediction.get("confidence"))
         if confidence is None or not 0.0 <= confidence <= 1.0:
             raise ValueError("The model returned an invalid confidence value.")
-        if threshold is not None and confidence < threshold:
-            action = "WAIT"
-            prediction["action"] = "WAIT"
-            prediction["status"] = "NO_TRADE"
+
+        action_probabilities = prediction.get("action_probabilities")
+        if not isinstance(action_probabilities, Mapping):
+            raise ValueError("The model did not return BUY/SELL probabilities.")
+        supplied_probabilities: Dict[str, Any] = {}
+        for key, raw_value in action_probabilities.items():
+            normalized_name = str(key).strip().upper()
+            if normalized_name in supplied_probabilities:
+                raise ValueError("The model returned duplicate action probability names.")
+            supplied_probabilities[normalized_name] = raw_value
+        if set(supplied_probabilities) != {"BUY", "SELL"}:
+            raise ValueError("The model action probabilities must contain only BUY and SELL.")
+
+        normalized_probabilities: Dict[str, float] = {}
+        for name in ("BUY", "SELL"):
+            value = safe_float(supplied_probabilities.get(name))
+            if value is None or not 0.0 <= value <= 1.0:
+                raise ValueError(f"The model returned an invalid {name} probability.")
+            normalized_probabilities[name] = value
+        if not math.isclose(
+            sum(normalized_probabilities.values()),
+            1.0,
+            rel_tol=1e-4,
+            abs_tol=1e-4,
+        ):
+            raise ValueError("The model BUY/SELL probabilities do not sum to one.")
+        if max(normalized_probabilities, key=normalized_probabilities.get) != predicted_action:
+            raise ValueError("The predicted action does not match the BUY/SELL probabilities.")
+        if not math.isclose(
+            confidence,
+            max(normalized_probabilities.values()),
+            rel_tol=1e-4,
+            abs_tol=1e-4,
+        ):
+            raise ValueError("The model confidence does not match its action probabilities.")
+
+        reported_threshold = safe_float(prediction.get("confidence_threshold"))
+        effective_threshold = threshold if threshold is not None else reported_threshold
+        threshold_rejected = False
+        if effective_threshold is not None:
+            if not 0.5 < effective_threshold <= 1.0:
+                raise ValueError("The two-class confidence threshold must be greater than 0.5 and at most 1.0.")
+            expected_action = predicted_action if confidence >= effective_threshold else "NO_TRADE"
+            if action != expected_action:
+                raise ValueError("The model decision does not match its BUY/SELL confidence threshold.")
+            threshold_rejected = action == "NO_TRADE" and confidence < effective_threshold
+        if threshold_rejected:
             prediction["threshold_rejected"] = True
 
         calibrated = bool(prediction.get("is_calibrated", False))
         if require_calibrated and not calibrated:
-            action = "WAIT"
-            prediction["action"] = "WAIT"
-            prediction["status"] = "NO_TRADE"
+            action = "NO_TRADE"
             prediction["calibration_rejected"] = True
+
+        prediction["action"] = action
+        prediction["predicted_action"] = predicted_action
+        prediction["status"] = "TRADE_PROPOSAL" if action in {"BUY", "SELL"} else "NO_TRADE"
+        prediction["decision"] = prediction["status"]
+        prediction["trade_allowed"] = action in {"BUY", "SELL"}
 
         reference_price = safe_float(prediction.get("reference_price"))
         atr = safe_float(prediction.get("atr"))
@@ -938,18 +997,6 @@ def evaluate_strategy(
             atr = _calculate_atr(active_closed)
         if atr is None or atr <= 0.0:
             raise ValueError("The inference result has no valid point-in-time ATR value.")
-
-        action_probabilities = prediction.get("action_probabilities")
-        if not isinstance(action_probabilities, Mapping):
-            raise ValueError("The model did not return WAIT/BUY/SELL probabilities.")
-        normalized_probabilities: Dict[str, float] = {}
-        for name in ("WAIT", "BUY", "SELL"):
-            value = safe_float(action_probabilities.get(name))
-            if value is None or not 0.0 <= value <= 1.0:
-                raise ValueError(f"The model returned an invalid {name} probability.")
-            normalized_probabilities[name] = value
-        if not math.isclose(sum(normalized_probabilities.values()), 1.0, rel_tol=1e-4, abs_tol=1e-4):
-            raise ValueError("The model action probabilities do not sum to one.")
 
         entry = safe_float(prediction.get("entry", prediction.get("entry_price")))
         stop_loss = safe_float(prediction.get("stop_loss", prediction.get("sl")))
@@ -1007,7 +1054,7 @@ def evaluate_strategy(
             "prediction": copy.deepcopy(prediction),
             "model_filename": prediction.get("model_filename"),
             "model_version_id": prediction.get("model_version_id"),
-            "status": "WAIT" if action == "WAIT" else "TRADE_PROPOSAL",
+            "status": "NO_TRADE" if action == "NO_TRADE" else "TRADE_PROPOSAL",
         }
         session.last_prediction = copy.deepcopy(prediction)
         session.last_prediction_time = decision_time
@@ -1015,8 +1062,18 @@ def evaluate_strategy(
         if candidate_setup is not None:
             prediction["legacy_candidate_ignored"] = True
 
-        if action == "WAIT":
-            reason = "The autonomous model returned WAIT."
+        if action == "NO_TRADE":
+            if prediction.get("threshold_rejected"):
+                threshold_label = (
+                    f"{effective_threshold:.2%}"
+                    if effective_threshold is not None
+                    else "the configured threshold"
+                )
+                reason = f"The BUY/SELL confidence did not meet {threshold_label}."
+            elif prediction.get("calibration_rejected"):
+                reason = "The model prediction was rejected because calibration is required."
+            else:
+                reason = "The autonomous model decision is NO_TRADE."
         else:
             reason = (
                 f"Autonomous {action} decision | confidence: {confidence:.2%}"
@@ -1027,6 +1084,10 @@ def evaluate_strategy(
 
         return {
             "action": action,
+            "decision": "TRADE" if action in {"BUY", "SELL"} else "NO_TRADE",
+            "status": "TRADE_PROPOSAL" if action in {"BUY", "SELL"} else "NO_TRADE",
+            "trade_allowed": action in {"BUY", "SELL"},
+            "predicted_action": predicted_action,
             "reason": reason,
             "levels": copy.deepcopy(session.major_levels),
             "model_available": True,
@@ -1059,7 +1120,7 @@ def evaluate_strategy(
             "status": "PREDICTION_REJECTED",
             "error": str(error),
         }
-        return _wait_decision(
+        return _no_trade_decision(
             f"Autonomous inference rejected the decision: {error}",
             session.major_levels,
             False,

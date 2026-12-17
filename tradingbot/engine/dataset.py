@@ -19,20 +19,41 @@ import numpy as np
 
 try:
     from .settings import (
+        ACTION_CLASSES,
+        ACTION_TO_INDEX,
+        INDEX_TO_ACTION,
         MARKET_EVENT_TYPES,
+        MODEL_TARGET_SCHEMA,
         PATTERN_CATEGORY_ID_TO_NAME,
+        PRICE_TARGET_FIELDS,
+        PRICE_TARGET_UNITS,
+        AUTONOMOUS_OUTCOME_UNKNOWN as SETTINGS_AUTONOMOUS_OUTCOME_UNKNOWN,
         SUPPORTED_TIMEFRAMES,
         TIMEFRAME_SECONDS,
     )
 except ImportError:
     try:
         from engine.settings import (
+            ACTION_CLASSES,
+            ACTION_TO_INDEX,
+            INDEX_TO_ACTION,
             MARKET_EVENT_TYPES,
+            MODEL_TARGET_SCHEMA,
             PATTERN_CATEGORY_ID_TO_NAME,
+            PRICE_TARGET_FIELDS,
+            PRICE_TARGET_UNITS,
+            AUTONOMOUS_OUTCOME_UNKNOWN as SETTINGS_AUTONOMOUS_OUTCOME_UNKNOWN,
             SUPPORTED_TIMEFRAMES,
             TIMEFRAME_SECONDS,
         )
     except ImportError:
+        ACTION_CLASSES = ("BUY", "SELL")
+        ACTION_TO_INDEX = {"BUY": 0, "SELL": 1}
+        INDEX_TO_ACTION = {0: "BUY", 1: "SELL"}
+        MODEL_TARGET_SCHEMA = "AUTONOMOUS_ACTION_ENTRY_SL_TP_V2"
+        PRICE_TARGET_FIELDS = ("entry", "stop_loss", "take_profit")
+        PRICE_TARGET_UNITS = "ATR_OFFSETS_FROM_LAST_CLOSED_CLOSE"
+        SETTINGS_AUTONOMOUS_OUTCOME_UNKNOWN = -1
         SUPPORTED_TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1")
         TIMEFRAME_SECONDS = {
             "M1": 60,
@@ -1749,9 +1770,8 @@ def make_negative_times(
 ) -> List[Dict[str, Any]]:
     """Create deterministic unlabelled no-trade decision timestamps.
 
-    These records are not labelled as SL-first. They represent market-only
-    candidate contexts and must not be mixed into the binary TP-before-SL
-    target unless a separate, explicitly defined WAIT/NO-TRADE target is added.
+    These records are market-only candidate contexts and are not added to
+    supervised action or TP-before-SL target arrays.
     """
     step = _finite_int(sample_every)
     exclusion = _finite_int(exclusion_seconds)
@@ -1945,22 +1965,31 @@ def dataset_to_serializable(dataset: Mapping[str, Any]) -> Dict[str, Any]:
 build_legacy_training_dataset = build_training_dataset
 _validate_legacy_training_dataset = validate_training_dataset
 
-AUTONOMOUS_DATASET_SCHEMA_VERSION = 4
+AUTONOMOUS_DATASET_SCHEMA_VERSION = 5
 AUTONOMOUS_HIERARCHICAL_EXECUTION_SCHEMA_VERSION = 1
-AUTONOMOUS_DATASET_TARGET = "AUTONOMOUS_ACTION_ENTRY_SL_TP_V1"
-AUTONOMOUS_PRICE_TARGET_UNITS = "ATR_OFFSETS_FROM_LAST_CLOSED_CLOSE"
+AUTONOMOUS_DATASET_TARGET = str(MODEL_TARGET_SCHEMA)
+AUTONOMOUS_PRICE_TARGET_UNITS = str(PRICE_TARGET_UNITS)
 AUTONOMOUS_RAW_PRICE_TARGET_UNITS = "ABSOLUTE_MARKET_PRICE"
-AUTONOMOUS_ACTIONS = ("WAIT", "BUY", "SELL")
-AUTONOMOUS_ACTION_TO_INDEX = {"WAIT": 0, "BUY": 1, "SELL": 2}
-AUTONOMOUS_INDEX_TO_ACTION = {value: key for key, value in AUTONOMOUS_ACTION_TO_INDEX.items()}
-AUTONOMOUS_PRICE_FIELDS = ("entry", "stop_loss", "take_profit")
-AUTONOMOUS_OUTCOME_UNKNOWN = -1
-DEFAULT_AUTONOMOUS_WAIT_SAMPLE_WEIGHT = 0.25
-DEFAULT_AUTONOMOUS_WAIT_EXCLUSION_SECONDS = 1800
+AUTONOMOUS_ACTIONS = tuple(str(action) for action in ACTION_CLASSES)
+AUTONOMOUS_ACTION_TO_INDEX = {
+    str(action): int(index) for action, index in ACTION_TO_INDEX.items()
+}
+AUTONOMOUS_INDEX_TO_ACTION = {
+    int(index): str(action) for index, action in INDEX_TO_ACTION.items()
+}
+AUTONOMOUS_PRICE_FIELDS = tuple(str(field) for field in PRICE_TARGET_FIELDS)
+AUTONOMOUS_OUTCOME_UNKNOWN = int(SETTINGS_AUTONOMOUS_OUTCOME_UNKNOWN)
+
+if AUTONOMOUS_ACTIONS != ("BUY", "SELL"):
+    raise RuntimeError("Autonomous dataset actions must be BUY and SELL.")
+if AUTONOMOUS_ACTION_TO_INDEX != {"BUY": 0, "SELL": 1}:
+    raise RuntimeError("Autonomous action indexes must be BUY=0 and SELL=1.")
+if AUTONOMOUS_INDEX_TO_ACTION != {0: "BUY", 1: "SELL"}:
+    raise RuntimeError("Autonomous inverse action indexes are inconsistent.")
 
 
 def _load_autonomous_feature_module() -> Any:
-    """Load the combined market, Price Action and user-profile feature engine."""
+    """Load the combined market and Price Action feature engine."""
     failures: List[str] = []
     for module_name in ("engine.features", ".features"):
         try:
@@ -1975,7 +2004,7 @@ def _load_autonomous_feature_module() -> Any:
                 "MARKET_STATE_FEATURE_SIZE",
                 "PRICE_ACTION_SCHEMA_VERSION",
                 "PRICE_ACTION_STATE_FEATURE_SIZE",
-                "USER_PROFILE_STATE_FEATURE_SIZE",
+                "COMBINED_MARKET_FEATURE_SCHEMA_KIND",
                 "COMBINED_MARKET_FEATURE_SCHEMA_VERSION",
                 "COMBINED_MARKET_STATE_FEATURE_NAMES",
                 "COMBINED_MARKET_STATE_FEATURE_SIZE",
@@ -1998,6 +2027,8 @@ def _load_autonomous_feature_module() -> Any:
     )
 
 
+AUTONOMOUS_FEATURE_SCHEMA_KIND = "MARKET_PRICE_ACTION_POINT_IN_TIME"
+
 try:
     _autonomous_feature_schema = _load_autonomous_feature_module()
     AUTONOMOUS_FEATURE_NAMES = tuple(
@@ -2007,12 +2038,18 @@ try:
     AUTONOMOUS_FEATURE_SCHEMA_VERSION = int(
         _autonomous_feature_schema.COMBINED_MARKET_FEATURE_SCHEMA_VERSION
     )
+    runtime_feature_kind = str(
+        _autonomous_feature_schema.COMBINED_MARKET_FEATURE_SCHEMA_KIND
+    ).strip().upper()
+    if runtime_feature_kind != AUTONOMOUS_FEATURE_SCHEMA_KIND:
+        raise DatasetDependencyError(
+            "The feature engine must expose the market and Price Action-only schema."
+        )
 except DatasetDependencyError:
     AUTONOMOUS_FEATURE_NAMES = tuple()
     AUTONOMOUS_FEATURE_SCHEMA_VERSION = 0
 
 AUTONOMOUS_FEATURE_COUNT = len(AUTONOMOUS_FEATURE_NAMES)
-AUTONOMOUS_FEATURE_SCHEMA_KIND = "MARKET_PRICE_ACTION_USER_PROFILE_POINT_IN_TIME"
 if AUTONOMOUS_FEATURE_NAMES:
     FEATURE_NAMES = AUTONOMOUS_FEATURE_NAMES
     FEATURE_COUNT = AUTONOMOUS_FEATURE_COUNT
@@ -2653,20 +2690,18 @@ def _autonomous_feature_record(
     market_history: Any,
     feature_module: Any,
     *,
-    profile_trades: Sequence[Any],
     hierarchical_scan: Mapping[str, Any],
     manual_zones_by_timeframe: Optional[Mapping[str, Sequence[Any]]] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any], Optional[float], Optional[float]]:
-    """Build point-in-time combined features from prepared market history."""
+    """Build point-in-time market and Price Action features."""
 
     target_time = int(decision_time)
 
-    # Build one combined numeric row from market, Price Action and user profile.
+    # Build the model input from market and Price Action features only.
     vector = np.asarray(
         feature_module.combined_market_state_at(
             market_history,
             target_time,
-            manual_trades=profile_trades,
             manual_zones_by_timeframe=manual_zones_by_timeframe,
         ),
         dtype=np.float32,
@@ -2696,6 +2731,13 @@ def _autonomous_feature_record(
     if not isinstance(feature_metadata, Mapping):
         raise DatasetValidationError(
             "combined_market_state_metadata_at returned invalid metadata."
+        )
+    reported_feature_kind = str(
+        feature_metadata.get("combined_feature_schema_kind", "")
+    ).strip().upper()
+    if reported_feature_kind != AUTONOMOUS_FEATURE_SCHEMA_KIND:
+        raise DatasetValidationError(
+            "The feature engine returned an incompatible combined feature schema kind."
         )
 
     market_metadata = feature_metadata.get("market_history", {})
@@ -2770,9 +2812,7 @@ def _autonomous_feature_record(
         "combined_feature_schema_version": int(
             feature_module.COMBINED_MARKET_FEATURE_SCHEMA_VERSION
         ),
-        "user_profile_input_trade_count": int(len(profile_trades)),
-        "user_profile_cutoff_policy": "PRIOR_TRADES_STRICTLY_BEFORE_DECISION_TIME",
-        "user_profile_feature_scope": "PREFERENCES_ONLY_PERFORMANCE_REMAINS_SEPARATE",
+        "user_profile_included_in_model_input": False,
         "manual_zone_count_at_decision": int(manual_zone_count),
     }
 
@@ -2780,7 +2820,7 @@ def _autonomous_feature_record(
 
 
 def _autonomous_learning_setups(bundle: Mapping[str, Any]) -> List[Any]:
-    """Return normalized Learning setups used as historical user-trade observations."""
+    """Return normalized Learning setups used for manual-zone context."""
     learning = bundle.get("learning_setups", {})
     if not isinstance(learning, Mapping):
         raise DatasetValidationError("data_bundle.learning_setups must be a mapping.")
@@ -2804,24 +2844,6 @@ def _autonomous_setup_index(setups: Sequence[Any]) -> Dict[str, Any]:
         result[str(setup_id)] = setup
     return result
 
-
-def _autonomous_profile_trades_before(
-    setups: Sequence[Any],
-    decision_time: int,
-) -> List[Any]:
-    """Select only earlier manual trades for the profile at a decision point."""
-    selected: List[Tuple[int, Any]] = []
-    for setup in setups:
-        trade_time = parse_timestamp(_get_value(setup, "decision_time"))
-        if trade_time is None:
-            for field_name in ("prediction_time", "entry_candle_time", "entry_time"):
-                trade_time = parse_timestamp(_get_value(setup, field_name))
-                if trade_time is not None:
-                    break
-        if trade_time is not None and trade_time < int(decision_time):
-            selected.append((trade_time, setup))
-    selected.sort(key=lambda item: item[0])
-    return [setup for _, setup in selected]
 
 
 def _autonomous_manual_zones_for_point(
@@ -2911,18 +2933,28 @@ def _build_autonomous_training_dataset_impl(
     split_fractions: Sequence[float] = DEFAULT_SPLIT_FRACTIONS,
     include_unlabelled_candidates: bool = True,
     require_identity: bool = True,
-    allow_heuristic_wait_training: bool = False,
-    wait_sample_weight: float = DEFAULT_AUTONOMOUS_WAIT_SAMPLE_WEIGHT,
-    wait_exclusion_seconds: int = DEFAULT_AUTONOMOUS_WAIT_EXCLUSION_SECONDS,
     _progress: Optional[_PhaseBProgress] = None,
+    **legacy_options: Any,
 ) -> Dict[str, Any]:
-    """Build the autonomous WAIT/BUY/SELL and ENTRY/SL/TP training dataset.
+    """Build a BUY/SELL and ENTRY/SL/TP training dataset.
 
     The preferred input is the schema-v4 bundle returned by
     engine.data.prepare_training_data. Features combine point-in-time market
-    observations, Price Action measurements and a profile from prior manual
-    trades. Current trade prices and action labels remain in target arrays.
+    observations and Price Action measurements. Validated MANUAL SETUPS provide
+    BUY/SELL labels and ENTRY/SL/TP targets. Chart samples without validated
+    manual trade targets are not
+    converted into action labels. Former orchestration options for heuristic
+    non-trade labels are accepted for compatibility but ignored.
     """
+    supported_legacy_options = {
+        "allow_heuristic_wait_training",
+        "wait_sample_weight",
+        "wait_exclusion_seconds",
+    }
+    unexpected_options = set(legacy_options) - supported_legacy_options
+    if unexpected_options:
+        names = ", ".join(sorted(str(name) for name in unexpected_options))
+        raise TypeError(f"Unexpected keyword option(s): {names}.")
     if _progress is not None:
         _progress.update(
             20,
@@ -3064,16 +3096,11 @@ def _build_autonomous_training_dataset_impl(
         _progress.update(
             22,
             "B2/8 LABEL GENERATION",
-            "Building WAIT, BUY and SELL labels from validated manual targets and no-trade candidates.",
+            "Building BUY and SELL labels from validated manual trade targets.",
         )
 
     if labels is None:
-        label_bundle = label_module.build_autonomous_labels_from_bundle(
-            bundle,
-            allow_heuristic_wait_training=bool(allow_heuristic_wait_training),
-            wait_sample_weight=float(wait_sample_weight),
-            wait_exclusion_seconds=int(wait_exclusion_seconds),
-        )
+        label_bundle = label_module.build_autonomous_labels_from_bundle(bundle)
     else:
         label_bundle = _normalize_explicit_autonomous_labels(labels, label_module)
 
@@ -3148,7 +3175,7 @@ def _build_autonomous_training_dataset_impl(
         _progress.update(
             23,
             "B3-B6/8 COMBINED FEATURE GENERATION",
-            "Generating point-in-time Market, Price Action and User Profile features.",
+            "Generating point-in-time Market and Price Action features.",
         )
 
     for label_index, label in enumerate(label_records):
@@ -3208,10 +3235,6 @@ def _build_autonomous_training_dataset_impl(
                     lookbacks,
                 )
                 market_history = feature_module.prepare_market_history(scoped_candles)
-                profile_trades = _autonomous_profile_trades_before(
-                    learning_setups,
-                    decision_time,
-                )
                 manual_zones = _autonomous_manual_zones_for_point(
                     timeline_point,
                     setups_by_id,
@@ -3221,7 +3244,6 @@ def _build_autonomous_training_dataset_impl(
                     timeline_point,
                     market_history,
                     feature_module,
-                    profile_trades=profile_trades,
                     hierarchical_scan=hierarchical_scan,
                     manual_zones_by_timeframe=manual_zones,
                 )
@@ -3282,6 +3304,23 @@ def _build_autonomous_training_dataset_impl(
 
 
         action = str(label.get("action_target", "")).strip().upper()
+        expected_action_index = AUTONOMOUS_ACTION_TO_INDEX.get(action)
+        supplied_action_index = _finite_int(label.get("action_index"))
+        if expected_action_index is None:
+            excluded_samples.append({
+                "sample_id": sample_id,
+                "decision_time": decision_time,
+                "reason": "Only BUY and SELL action targets are supported.",
+            })
+            continue
+        if supplied_action_index != expected_action_index:
+            excluded_samples.append({
+                "sample_id": sample_id,
+                "decision_time": decision_time,
+                "reason": "Action target and action index do not match the BUY/SELL schema.",
+            })
+            continue
+
         raw_targets = [
             _finite_float(label.get("entry_target")),
             _finite_float(label.get("stop_loss_target")),
@@ -3298,7 +3337,7 @@ def _build_autonomous_training_dataset_impl(
         raw_values = [float(value) if value is not None else 0.0 for value in raw_targets]
         normalized_values = [0.0, 0.0, 0.0]
 
-        if action in ("BUY", "SELL"):
+        if action in AUTONOMOUS_ACTIONS:
             if not all(price_mask) or any(value is None or value <= 0.0 for value in raw_targets):
                 excluded_samples.append({"sample_id": sample_id, "decision_time": decision_time, "reason": "BUY/SELL label is missing valid absolute price targets."})
                 continue
@@ -3318,10 +3357,6 @@ def _build_autonomous_training_dataset_impl(
             if action == "SELL" and not normalized_values[2] < normalized_values[0] < normalized_values[1]:
                 excluded_samples.append({"sample_id": sample_id, "decision_time": decision_time, "reason": "Normalized SELL price targets violate TP < ENTRY < SL."})
                 continue
-        elif action == "WAIT":
-            if any(price_mask) or any(value is not None for value in raw_targets):
-                excluded_samples.append({"sample_id": sample_id, "decision_time": decision_time, "reason": "WAIT labels must not contain price targets."})
-                continue
         else:
             excluded_samples.append({"sample_id": sample_id, "decision_time": decision_time, "reason": "Unsupported action target."})
             continue
@@ -3339,7 +3374,7 @@ def _build_autonomous_training_dataset_impl(
             "sample_type": str(label.get("sample_type", "UNKNOWN")),
             "sample_origin": str(label.get("sample_origin", "UNKNOWN")),
             "action_target": action,
-            "action_index": int(label.get("action_index")),
+            "action_index": int(supplied_action_index),
             "decision_time": decision_time,
             "feature_cutoff_time": decision_time,
             "entry_time": parse_timestamp(label.get("entry_time")),
@@ -3486,10 +3521,10 @@ def _build_autonomous_training_dataset_impl(
     warnings.extend(split.get("warnings", []))
     if not training_ids:
         warnings.append("No autonomous labels are currently eligible for supervised training.")
-    if action_counts.get("WAIT", 0) == 0:
-        warnings.append("No WAIT samples are enabled for training. Heuristic WAIT labels are disabled by default.")
+    if bool(legacy_options.get("allow_heuristic_wait_training", False)):
+        warnings.append("The legacy non-trade labeling option was ignored; only BUY and SELL action labels are supported.")
     if action_counts.get("BUY", 0) == 0 or action_counts.get("SELL", 0) == 0:
-        warnings.append("The eligible dataset does not contain both BUY and SELL classes.")
+        warnings.append("The eligible dataset does not contain both BUY and SELL action classes.")
 
     result = {
         "schema_version": AUTONOMOUS_DATASET_SCHEMA_VERSION,
@@ -3530,6 +3565,7 @@ def _build_autonomous_training_dataset_impl(
             "feature_names": list(feature_names),
             "sha256": feature_schema_hash,
             "kind": AUTONOMOUS_FEATURE_SCHEMA_KIND,
+            "user_profile_included_in_model_input": False,
             "timeframe_order": list(SUPPORTED_TIMEFRAMES),
             "timeframe_plan_id": timeframe_plan["configuration_id"],
             "timeframe_flow": list(timeframe_plan["flow"]),
@@ -3545,11 +3581,6 @@ def _build_autonomous_training_dataset_impl(
                 "price_action": {
                     "schema_version": int(feature_module.PRICE_ACTION_SCHEMA_VERSION),
                     "feature_count": int(feature_module.PRICE_ACTION_STATE_FEATURE_SIZE),
-                },
-                "user_profile": {
-                    "feature_count": int(feature_module.USER_PROFILE_STATE_FEATURE_SIZE),
-                    "scope": "PREFERENCES_FROM_PRIOR_MANUAL_TRADES",
-                    "performance_in_features": False,
                 },
             },
         },
@@ -3605,13 +3636,11 @@ def _build_autonomous_training_dataset_impl(
             "hierarchical_parent_child_window_count": hierarchical_window_count,
             "hierarchical_incomplete_window_count": hierarchical_incomplete_window_count,
             "learning_setup_count": len(learning_setups),
-            "unique_user_profile_decision_times": len(feature_cache_by_decision_time),
             "unique_price_action_decision_times": len(feature_cache_by_decision_time),
             "combined_feature_decision_times": len(feature_cache_by_decision_time),
             "market_history_cache": market_history_cache_totals,
             "unique_feature_decision_times": len(feature_cache_by_decision_time),
-
-            "wait_training_enabled": bool(allow_heuristic_wait_training),
+            "action_classes": list(AUTONOMOUS_ACTIONS),
         },
         "warnings": warnings,
     }
@@ -3656,10 +3685,8 @@ def build_training_dataset(
     split_fractions: Sequence[float] = DEFAULT_SPLIT_FRACTIONS,
     include_unlabelled_candidates: bool = True,
     require_identity: bool = True,
-    allow_heuristic_wait_training: bool = False,
-    wait_sample_weight: float = DEFAULT_AUTONOMOUS_WAIT_SAMPLE_WEIGHT,
-    wait_exclusion_seconds: int = DEFAULT_AUTONOMOUS_WAIT_EXCLUSION_SECONDS,
     progress_callback: Optional[Callable[[int, str, str], None]] = None,
+    **legacy_options: Any,
 ) -> Dict[str, Any]:
     """Build the autonomous dataset and report progress within 20-40 percent."""
     progress = _PhaseBProgress(progress_callback)
@@ -3677,10 +3704,8 @@ def build_training_dataset(
             split_fractions=split_fractions,
             include_unlabelled_candidates=include_unlabelled_candidates,
             require_identity=require_identity,
-            allow_heuristic_wait_training=allow_heuristic_wait_training,
-            wait_sample_weight=wait_sample_weight,
-            wait_exclusion_seconds=wait_exclusion_seconds,
             _progress=progress,
+            **legacy_options,
         )
 
         stats = result.get("stats", {})
@@ -3947,7 +3972,7 @@ def validate_training_dataset(dataset: Mapping[str, Any]) -> Dict[str, Any]:
         errors.append("outcome_mask does not match outcome_targets.")
 
     if actions.size and not np.all(np.isin(actions, tuple(AUTONOMOUS_ACTION_TO_INDEX.values()))):
-        errors.append("action_targets must contain WAIT=0, BUY=1 or SELL=2.")
+        errors.append("action_targets must contain only BUY=0 or SELL=1.")
     if dataset.get("model_target_schema") != AUTONOMOUS_DATASET_TARGET:
         errors.append("model_target_schema does not match the autonomous target schema.")
 
@@ -3991,19 +4016,23 @@ def validate_training_dataset(dataset: Mapping[str, Any]) -> Dict[str, Any]:
             action = int(actions[index])
         except (TypeError, ValueError, OverflowError):
             action = -1
-        if action == AUTONOMOUS_ACTION_TO_INDEX["WAIT"]:
-            if masks.shape == (sample_count, 3) and np.any(masks[index]):
-                errors.append(f"WAIT sample {index} must not have price target masks.")
-            if prices.shape == (sample_count, 3) and np.any(np.abs(prices[index]) > 1e-8):
-                errors.append(f"WAIT sample {index} must have zero price targets.")
-        elif action in (AUTONOMOUS_ACTION_TO_INDEX["BUY"], AUTONOMOUS_ACTION_TO_INDEX["SELL"]):
+        metadata_action = str(label.get("action_target", "")).strip().upper()
+        expected_metadata_action = AUTONOMOUS_ACTION_TO_INDEX.get(metadata_action)
+        if expected_metadata_action is None or expected_metadata_action != action:
+            errors.append(f"Sample/label metadata row {index} has an action target/index mismatch.")
+        if action == AUTONOMOUS_ACTION_TO_INDEX["BUY"]:
             if masks.shape == (sample_count, 3) and not np.all(masks[index]):
-                errors.append(f"BUY/SELL sample {index} must have all price target masks enabled.")
+                errors.append(f"BUY sample {index} must have all price target masks enabled.")
             if prices.shape == (sample_count, 3):
                 entry, stop, target = [float(value) for value in prices[index]]
-                if action == AUTONOMOUS_ACTION_TO_INDEX["BUY"] and not stop < entry < target:
+                if not stop < entry < target:
                     errors.append(f"BUY sample {index} violates SL < ENTRY < TP.")
-                if action == AUTONOMOUS_ACTION_TO_INDEX["SELL"] and not target < entry < stop:
+        elif action == AUTONOMOUS_ACTION_TO_INDEX["SELL"]:
+            if masks.shape == (sample_count, 3) and not np.all(masks[index]):
+                errors.append(f"SELL sample {index} must have all price target masks enabled.")
+            if prices.shape == (sample_count, 3):
+                entry, stop, target = [float(value) for value in prices[index]]
+                if not target < entry < stop:
                     errors.append(f"SELL sample {index} violates TP < ENTRY < SL.")
 
     split = dataset.get("splits", {})

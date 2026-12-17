@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, Mapping, Optional, Sequence, Union
 
 try:
-    from client import normalize_market
+    from client import ClientIdentity, get_client_paths, normalize_market
     from engine.settings import (
         MARKET_EVENT_ROOT,
         MARKET_PATTERN_ROOT,
@@ -29,9 +29,11 @@ try:
         SUPPORTED_TIMEFRAMES,
         ALL_TIMEFRAMES,
         MARKET_EVENT_TYPES,
+        CUSTOMER_TIMELINE_DIRECTORY_NAME,
+        CUSTOMER_RUNTIME_DIRECTORY_NAME,
     )
 except ImportError:
-    from ..client import normalize_market
+    from ..client import ClientIdentity, get_client_paths, normalize_market
     from .settings import (
         MARKET_EVENT_ROOT,
         MARKET_PATTERN_ROOT,
@@ -39,6 +41,7 @@ except ImportError:
         SUPPORTED_TIMEFRAMES,
         ALL_TIMEFRAMES,
         MARKET_EVENT_TYPES,
+        CUSTOMER_TIMELINE_DIRECTORY_NAME,
     )
 
 
@@ -49,6 +52,7 @@ except ImportError:
 STORAGE_SCHEMA_VERSION = 1
 PATTERN_OCCURRENCES_DIRECTORY_NAME = "OCCURRENCES"
 MARKET_EVENTS_DIRECTORY_NAME = "OBSERVATIONS"
+TIMELINE_STORAGE_SCHEMA_VERSION = 1
 CATALOG_FILENAME_PREFIX = "catalog_"
 CATALOG_FILENAME_SUFFIX = ".json"
 JSONL_SUFFIX = ".jsonl"
@@ -480,18 +484,149 @@ def _validate_market_event(
     )
     return normalized
 
+
+def _client_identity_payload(identity: Any) -> tuple[ClientIdentity, Dict[str, str]]:
+    """Resolve and validate one complete customer and TradingBot identity."""
+    if isinstance(identity, ClientIdentity):
+        resolved = identity
+    else:
+        if callable(getattr(identity, "as_dict", None)):
+            raw = identity.as_dict()
+        elif isinstance(identity, Mapping):
+            raw = dict(identity)
+        else:
+            raw = {
+                "user_id": getattr(identity, "user_id", None),
+                "market": getattr(identity, "market", None),
+                "strategy_id": getattr(identity, "strategy_id", None),
+                "tradingbot_id": getattr(identity, "tradingbot_id", None),
+            }
+
+        required_fields = ("user_id", "market", "strategy_id", "tradingbot_id")
+        missing = [
+            name
+            for name in required_fields
+            if raw.get(name) is None or not str(raw.get(name)).strip()
+        ]
+        if missing:
+            raise StorageValidationError(
+                "Timeline identity is missing: " + ", ".join(missing) + "."
+            )
+        try:
+            resolved = ClientIdentity(
+                user_id=str(raw["user_id"]).strip(),
+                market=str(raw["market"]).strip(),
+                strategy_id=str(raw["strategy_id"]).strip(),
+                tradingbot_id=str(raw["tradingbot_id"]).strip(),
+            )
+        except Exception as error:
+            raise StorageValidationError("Timeline identity is invalid.") from error
+
+    payload = {
+        "user_id": str(resolved.user_id),
+        "market": _normalize_market(str(resolved.market)),
+        "strategy_id": _safe_component(resolved.strategy_id, "strategy_id"),
+        "tradingbot_id": _safe_component(resolved.tradingbot_id, "tradingbot_id"),
+    }
+    return resolved, payload
+
+
+def _validate_timeline_event(
+    identity_payload: Mapping[str, str],
+    record: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Validate one customer-scoped chronological timeline event."""
+    if not isinstance(record, Mapping):
+        raise StorageValidationError("Timeline event must be a mapping.")
+
+    normalized = dict(record)
+    event_type = str(normalized.get("event_type", "")).strip().upper()
+    if not event_type or len(event_type) > 128:
+        raise StorageValidationError(
+            "event_type must be a non-empty string of at most 128 characters."
+        )
+
+    event_time = _timestamp(normalized.get("event_time"), "event_time")
+    available_at = _timestamp(
+        normalized.get("available_at", event_time),
+        "available_at",
+    )
+    if available_at < event_time:
+        raise StorageValidationError("available_at cannot precede event_time.")
+
+    event_market = _normalize_market(
+        str(normalized.get("market") or identity_payload["market"])
+    )
+    if event_market != identity_payload["market"]:
+        raise StorageValidationError(
+            "Timeline event market does not match the supplied TradingBot identity."
+        )
+
+    timeframe_value = normalized.get("timeframe")
+    timeframe = (
+        _normalize_timeframe(str(timeframe_value))
+        if timeframe_value is not None and str(timeframe_value).strip()
+        else None
+    )
+
+    source = str(normalized.get("source") or "ENGINE").strip().upper()
+    if not source or len(source) > 128:
+        raise StorageValidationError(
+            "source must be a non-empty string of at most 128 characters."
+        )
+
+    payload = normalized.get("payload")
+    if payload is not None and not isinstance(payload, Mapping):
+        raise StorageValidationError(
+            "Timeline event payload must be a mapping when supplied."
+        )
+
+    normalized.update(
+        {
+            "timeline_schema_version": TIMELINE_STORAGE_SCHEMA_VERSION,
+            "event_type": event_type,
+            "event_time": event_time,
+            "available_at": available_at,
+            "market": event_market,
+            "timeframe": timeframe,
+            "source": source,
+            "identity": dict(identity_payload),
+            "user_id": identity_payload["user_id"],
+            "strategy_id": identity_payload["strategy_id"],
+            "tradingbot_id": identity_payload["tradingbot_id"],
+        }
+    )
+    if payload is not None:
+        normalized["payload"] = dict(payload)
+
+    supplied_event_id = normalized.get("event_id")
+    if supplied_event_id is None or not str(supplied_event_id).strip():
+        identity_material = dict(normalized)
+        identity_material.pop("event_id", None)
+        normalized["event_id"] = "timeline_" + _sha256(
+            _canonical_json(identity_material)
+        )[:32]
+    else:
+        normalized["event_id"] = _safe_component(
+            supplied_event_id,
+            "timeline event identifier",
+        )
+
+    return normalized
+
 # ============================================================================
 # HISTORICAL STORAGE SERVICE
 # ============================================================================
 
 class HistoricalStorage:
-    """Store shared market-wide pattern occurrences, market events, and catalog snapshots."""
+    """Store market memory, immutable catalogs and customer timeline events."""
 
     def __init__(
         self,
         market_pattern_root: Optional[Union[str, Path]] = None,
         market_event_root: Optional[Union[str, Path]] = None,
         pattern_catalog_root: Optional[Union[str, Path]] = None,
+        timeline_root: Optional[Union[str, Path]] = None,
     ) -> None:
         self.market_pattern_root = Path(
             market_pattern_root if market_pattern_root is not None else MARKET_PATTERN_ROOT
@@ -502,6 +637,11 @@ class HistoricalStorage:
         self.pattern_catalog_root = Path(
             pattern_catalog_root if pattern_catalog_root is not None else PATTERN_CATALOG_ROOT
         ).expanduser().resolve()
+        self.timeline_root = (
+            Path(timeline_root).expanduser().resolve()
+            if timeline_root is not None
+            else None
+        )
 
     def pattern_occurrence_path(
         self,
@@ -762,6 +902,55 @@ class HistoricalStorage:
         )
         yield from records
 
+    def timeline_event_path(self, identity: Any, year: int) -> Path:
+        """Return the annual event archive inside the market AI SETUP runtime."""
+        resolved_identity, identity_payload = _client_identity_payload(identity)
+        resolved_year = int(year)
+
+        if resolved_year < 1970 or resolved_year > 9999:
+            raise StorageValidationError("year is outside the supported range.")
+
+        if self.timeline_root is not None:
+            timeline_directory = self.timeline_root
+        else:
+            try:
+                client_paths = get_client_paths(resolved_identity)
+
+                timeline_directory = (
+                    Path(client_paths.ai_setup_root).expanduser().resolve()
+                    / identity_payload["market"]
+                    / CUSTOMER_RUNTIME_DIRECTORY_NAME
+                    / CUSTOMER_TIMELINE_DIRECTORY_NAME
+                )
+            except Exception as error:
+                raise StorageError(
+                    "Could not resolve the AI setup timeline directory for this identity."
+                ) from error
+
+        return timeline_directory / f"{resolved_year:04d}{JSONL_SUFFIX}"
+
+    def append_timeline_event(
+        self,
+        identity: Any,
+        record: Mapping[str, Any],
+    ) -> StorageWriteResult:
+        """Append one immutable customer-scoped timeline event."""
+        resolved_identity, identity_payload = _client_identity_payload(identity)
+        if not isinstance(record, Mapping):
+            raise StorageValidationError("Timeline event must be a mapping.")
+        normalized = _validate_timeline_event(identity_payload, record)
+        year = datetime.fromtimestamp(
+            normalized["event_time"],
+            tz=timezone.utc,
+        ).year
+        path = self.timeline_event_path(resolved_identity, year)
+        return _append_immutable_jsonl(
+            path,
+            normalized,
+            record_kind="timeline_event",
+            supplied_id_field="event_id",
+        )
+
     def inspect_archive(self, path: Union[str, Path], timestamp_field: str) -> StorageArchiveInfo:
         """Return count and chronological bounds for one JSONL archive."""
         archive_path = Path(path).expanduser().resolve()
@@ -852,6 +1041,11 @@ def append_market_event(market: str, record: Mapping[str, Any]) -> StorageWriteR
     return _default_storage.append_market_event(market, record)
 
 
+def append_timeline_event(identity: Any, record: Mapping[str, Any]) -> StorageWriteResult:
+    """Append one customer-scoped timeline event using the default storage."""
+    return _default_storage.append_timeline_event(identity, record)
+
+
 def iter_market_events(
     market: str,
     timeframe: Optional[str] = None,
@@ -901,6 +1095,7 @@ __all__ = [
     "append_pattern_occurrence",
     "iter_pattern_occurrences",
     "append_market_event",
+    "append_timeline_event",
     "iter_market_events",
     "save_pattern_catalog",
     "load_pattern_catalog",
