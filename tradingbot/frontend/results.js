@@ -139,30 +139,6 @@ function filterCompletedAiTrades(trades = []) {
     });
 }
 
-function clearLegacyTradeOverlays() {
-    const overlay = getOverlay();
-
-    if (!overlay) {
-        return;
-    }
-
-    overlay.querySelectorAll(
-        ".trade-box, .setup-line, .setup-point, .setup-label, .setup-level-highlight"
-    ).forEach(element => element.remove());
-}
-
-function clearLegacyTradeDetailPanel() {
-    const panel = getElement("tradeDetailPanel");
-
-    if (!panel) {
-        return;
-    }
-
-    panel.classList.remove("visible");
-    panel.innerHTML = "";
-}
-
-
 // ============================================================================
 // MODULE INITIALIZATION
 // ============================================================================
@@ -526,47 +502,6 @@ export function updateResultSummary(data = {}) {
     return resultTrades;
 }
 
-
-// ============================================================================
-// LEGACY TRADE DETAIL COMPATIBILITY
-// ============================================================================
-
-export function setTradeDetailRequestHandler() {
-    return false;
-}
-
-export function renderTradeDetailPanel() {
-    clearLegacyTradeDetailPanel();
-    return false;
-}
-
-export function setSelectedTradeDetail() {
-    if (state.results) {
-        state.results.selectedTradeId = null;
-        state.results.selectedTradeDetail = null;
-    }
-
-    clearLegacyTradeDetailPanel();
-    clearLegacyTradeOverlays();
-    return false;
-}
-
-export function renderSelectedTradeSetup() {
-    clearLegacyTradeOverlays();
-    return false;
-}
-
-export function closeTradeDetail() {
-    if (state.results) {
-        state.results.selectedTradeId = null;
-        state.results.selectedTradeDetail = null;
-    }
-
-    clearLegacyTradeDetailPanel();
-    clearLegacyTradeOverlays();
-}
-
-
 // ============================================================================
 // RESULTS OVERLAY
 // ============================================================================
@@ -624,7 +559,6 @@ export function renderResultsOverlay(data = state.chart.lastData, {
         return false;
     }
 
-    clearLegacyTradeOverlays();
     overlay.querySelectorAll(".sr-zone").forEach(element => element.remove());
 
     if (!data?.ready) {

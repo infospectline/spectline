@@ -100,7 +100,7 @@
     "right": {
       "title": "CORE",
       "tagline": "Your trading logic translated into neural network weights.",
-      "description": "From trade history to a validated .pth model, all in one place.",
+      "description": "The whole model-building process in simple steps, all in one place.",
       "cta": "How it works"
     }
   }, 

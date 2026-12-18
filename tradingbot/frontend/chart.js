@@ -8,19 +8,12 @@ import { state } from "./state.js";
 
 const VIEWPORT_UPDATE_DELAY = 1000;
 
-const OVERLAY_ZOOM_SELECTOR = [
-    "#overlay .trade-box",
-    "#overlay .learning-geometry-rect",
-    "#overlay .learning-geometry-resize-handle",
-    "#overlay .learning-trade-setup-edge",
-    "#overlay .learning-setup-level",
-    "#overlay .learning-zone-rect"
-].join(", ");
-
 let chartContainer = null;
 let overlayElement = null;
+let wheelZoomRoot = null;
 let viewUpdateFrame = null;
 let pendingViewRange = null;
+let lastReportedBarSpacing = null;
 
 let callbacks = {
     onViewChange: null,
@@ -70,6 +63,33 @@ function queueViewUpdate(range = null) {
     });
 }
 
+function logCurrentBarSpacing() {
+    const chart = getChartInstance();
+
+    if (!chart) {
+        return;
+    }
+
+    const spacing = Number(
+        chart.timeScale().options().barSpacing
+    );
+
+    if (!Number.isFinite(spacing)) {
+        return;
+    }
+
+    if (
+        lastReportedBarSpacing !== null &&
+        Math.abs(spacing - lastReportedBarSpacing) < 0.001
+    ) {
+        return;
+    }
+
+    lastReportedBarSpacing = spacing;
+
+    console.log(`[CHART BAR SPACING] ${spacing.toFixed(3)} px`);
+}
+
 function scheduleViewportUpdate(range) {
     if (
         !range ||
@@ -102,11 +122,13 @@ function handleOverlayWheelZoom(event) {
         return;
     }
 
-    const interactiveObject = event.target.closest(
-        OVERLAY_ZOOM_SELECTOR
-    );
+    // Accept wheel events only inside the chart or its overlay.
+    const target = event.target;
 
-    if (!interactiveObject) {
+    const isInsideChart = chartContainer?.contains(target);
+    const isInsideOverlay = overlayElement?.contains(target);
+
+    if (!isInsideChart && !isInsideOverlay) {
         return;
     }
 
@@ -124,12 +146,14 @@ function handleOverlayWheelZoom(event) {
     }
 
     const currentSpan =
-        Number(visibleRange.to) - Number(visibleRange.from);
+        Number(visibleRange.to) -
+        Number(visibleRange.from);
 
     if (!Number.isFinite(currentSpan) || currentSpan <= 0) {
         return;
     }
 
+    // Get the mouse position relative to the chart plot.
     const containerRect = chartContainer.getBoundingClientRect();
 
     const localX =
@@ -142,12 +166,14 @@ function handleOverlayWheelZoom(event) {
         Math.min(timeScale.width(), localX)
     );
 
+    // Preserve the candle directly beneath the mouse cursor.
     const logicalAtCursor = timeScale.coordinateToLogical(x);
 
     if (!isFiniteNumber(logicalAtCursor)) {
         return;
     }
 
+    // Calculate zoom speed.
     const zoomFactor = Math.exp(
         Math.max(
             -0.5,
@@ -160,11 +186,13 @@ function handleOverlayWheelZoom(event) {
         Number(state.chart.lastData?.h1?.length ?? 50000)
     );
 
+    // Keep the existing zoom limits.
     const newSpan = Math.max(
         5,
         Math.min(totalBars, currentSpan * zoomFactor)
     );
 
+    // Preserve the mouse cursor position during zoom.
     const cursorRatio = Math.max(
         0,
         Math.min(
@@ -185,21 +213,42 @@ function handleOverlayWheelZoom(event) {
 }
 
 function attachOverlayWheelZoom(element) {
-    if (overlayElement === element) {
+    const nextOverlay = element || null;
+
+    // Find the closest common parent of chart and overlay.
+    let nextRoot = chartContainer;
+
+    while (
+        nextRoot &&
+        nextOverlay &&
+        !nextRoot.contains(nextOverlay)
+    ) {
+        nextRoot = nextRoot.parentElement;
+    }
+
+    nextRoot = nextRoot || chartContainer;
+
+    if (
+        overlayElement === nextOverlay &&
+        wheelZoomRoot === nextRoot
+    ) {
         return;
     }
 
-    if (overlayElement) {
-        overlayElement.removeEventListener(
+    // Remove the previous shared listener.
+    if (wheelZoomRoot) {
+        wheelZoomRoot.removeEventListener(
             "wheel",
             handleOverlayWheelZoom
         );
     }
 
-    overlayElement = element || null;
+    overlayElement = nextOverlay;
+    wheelZoomRoot = nextRoot;
 
-    if (overlayElement) {
-        overlayElement.addEventListener(
+    // Register one wheel handler for both chart and overlay.
+    if (wheelZoomRoot) {
+        wheelZoomRoot.addEventListener(
             "wheel",
             handleOverlayWheelZoom,
             { passive: false }
@@ -294,14 +343,14 @@ export function initializeChart({
         },
 
         handleScroll: {
-            mouseWheel: true,
+            mouseWheel: false,
             pressedMouseMove: true,
             horzTouchDrag: true,
             vertTouchDrag: true
         },
 
         handleScale: {
-            mouseWheel: true,
+            mouseWheel: false,
             pinch: true,
             axisPressedMouseMove: true
         }
@@ -353,6 +402,10 @@ export function initializeChart({
         scheduleViewportUpdate(range);
     });
 
+    chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
+        logCurrentBarSpacing();
+    });
+
     if (!resizeListenerRegistered) {
         window.addEventListener("resize", handleWindowResize, {
             passive: true
@@ -400,6 +453,8 @@ export function setChartCandles(candles, { fitContent = true } = {}) {
             getChartInstance().timeScale().fitContent();
         }
 
+        logCurrentBarSpacing();
+
         return true;
 
     } catch (error) {
@@ -421,19 +476,6 @@ export function resetChartData() {
         series.setData([]);
     }
 }
-
-export function fitChartContent() {
-    const chart = getChartInstance();
-
-    if (!chart || !state.chart.dataLoaded) {
-        return false;
-    }
-
-    chart.timeScale().fitContent();
-
-    return true;
-}
-
 
 // ============================================================================
 // CHART SIZE AND VIEWPORT

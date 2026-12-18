@@ -22,8 +22,6 @@ import {
     pickPriceFromChart,
     pickAnchorFromChart
 } from "./learning.js";
-import { closeTradeDetail } from "./results.js";
-
 
 // ============================================================================
 // MODULE STATE
@@ -163,54 +161,6 @@ function shouldSuppressClick(event) {
     return true;
 }
 
-function findOverlayElementAtPoint(selector, clientX, clientY) {
-    if (!overlayElement) {
-        return null;
-    }
-
-    let bestElement = null;
-    let bestZIndex = -Infinity;
-
-    for (const element of overlayElement.querySelectorAll(selector)) {
-        const rect = element.getBoundingClientRect();
-
-        if (
-            clientX < rect.left ||
-            clientX > rect.right ||
-            clientY < rect.top ||
-            clientY > rect.bottom
-        ) {
-            continue;
-        }
-
-        const parsedZIndex = Number.parseInt(
-            getComputedStyle(element).zIndex,
-            10
-        );
-
-        const zIndex = Number.isFinite(parsedZIndex)
-            ? parsedZIndex
-            : 0;
-
-        if (zIndex >= bestZIndex) {
-            bestElement = element;
-            bestZIndex = zIndex;
-        }
-    }
-
-    return bestElement;
-}
-
-function requestOverlayRender() {
-    if (typeof callbacks.onRenderOverlay !== "function") {
-        return;
-    }
-
-    requestAnimationFrame(() => {
-        callbacks.onRenderOverlay();
-    });
-}
-
 function setPointerCapture(event) {
     if (
         chartPanel &&
@@ -254,11 +204,6 @@ function resetPointerState() {
     releasePointerCapture(pointerId);
     document.body.style.userSelect = "";
     document.body.style.cursor = "";
-}
-
-function clearMobileGesture() {
-    clearLongPressTimer();
-    state.mobile.gesture = null;
 }
 
 function cancelActiveGeometry({ restore = true } = {}) {
@@ -843,32 +788,6 @@ function handleChartClick(event) {
         pickPriceFromChart(event);
         return;
     }
-
-    const target = getEventTarget(event);
-
-    if (target?.closest(".trade-box")) {
-        return;
-    }
-
-    if (isMobileTouchDevice()) {
-        const touchedTrade = findOverlayElementAtPoint(
-            ".trade-box",
-            event.clientX,
-            event.clientY
-        );
-
-        if (touchedTrade) {
-            touchedTrade.click();
-            return;
-        }
-    }
-
-    if (state.results.selectedTradeId === null) {
-        return;
-    }
-
-    closeTradeDetail();
-    requestOverlayRender();
 }
 
 function handleChartWheel() {

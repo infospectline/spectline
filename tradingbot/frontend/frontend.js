@@ -16,8 +16,6 @@ import {
     updateResultsContext,
     updateResultSummary,
     renderResultsOverlay,
-    setSelectedTradeDetail,
-    closeTradeDetail
 } from "./results.js";
 import {
     initializeLearning,
@@ -57,6 +55,7 @@ import {
 // ============================================================================
 
 const elements = {};
+const SETUP_LABEL_MIN_BAR_SPACING = 2.599;
 
 let displayFiltersHomeAnchor = null;
 let displayFiltersObserver = null;
@@ -369,6 +368,19 @@ function formatChartTime(timestamp) {
         .replace(".000Z", " UTC");
 }
 
+function shouldShowSetupLabels() {
+    const timeScale = state.chart.instance?.timeScale?.();
+
+    const barSpacing = Number(
+        timeScale?.options?.().barSpacing
+    );
+
+    return (
+        Number.isFinite(barSpacing) &&
+        barSpacing >= SETUP_LABEL_MIN_BAR_SPACING
+    );
+}
+
 function clearManualSetupOverlays() {
     elements.overlay?.querySelectorAll(
         ".manual-setup-view-only"
@@ -485,6 +497,8 @@ function renderManualSetupOverlay(trade, index, titlePrefix = "MANUAL SETUP") {
         ["tp", "TP", "learning-setup-tp"]
     ];
 
+    const showSetupLabels = shouldShowSetupLabels();
+
     for (const [key, label, className] of levels) {
         const point = geometry[key];
 
@@ -507,14 +521,16 @@ function renderManualSetupOverlay(trade, index, titlePrefix = "MANUAL SETUP") {
             }
         ).title = `${label} ${formatPrice(point.price)}`;
 
-        appendManualSetupElement(
-            "learning-setup-label",
-            {
-                left: `${left + 6}px`,
-                top: `${y - 18}px`
-            },
-            `${label} ${formatPrice(point.price)} | ${formatChartTime(point.time)}`
-        );
+        if (showSetupLabels) {
+            appendManualSetupElement(
+                "learning-setup-label",
+                {
+                    left: `${left + 6}px`,
+                    top: `${y - 18}px`
+                },
+                `${label} ${formatPrice(point.price)} | ${formatChartTime(point.time)}`
+            );
+        }
     }
 
     return true;
@@ -1082,9 +1098,6 @@ function handleTradeSourceToggle() {
     syncTradeSourceControl();
     syncTradeSourceContext();
 
-    // Clear trade details belonging to the previous source.
-    closeTradeDetail();
-
     // Redraw chart trades immediately. The backend snapshot refreshes RESULT BAR values.
     requestOverlayRender();
 }
@@ -1168,7 +1181,6 @@ function renderOverlay() {
 
 function resetChartView() {
     resetChartData();
-    closeTradeDetail();
 
     if (elements.overlay) {
         elements.overlay.replaceChildren();
@@ -2221,12 +2233,7 @@ function initializeChartModule() {
 
 function initializeResultsModule() {
     initializeResults({
-        overlay: elements.overlay,
-        onTradeDetailRequest: tradeId => {
-            sendSocketAction("trade_detail", {
-                trade_id: tradeId
-            });
-        }
+        overlay: elements.overlay
     });
 }
 
@@ -2253,11 +2260,7 @@ function initializeLearningModule() {
         onSetGeometryTool: (tool, zoneType) => {
             setGeometryTool(tool, zoneType);
         },
-        onClearTradeSetup: () => {
-            elements.overlay?.querySelectorAll(
-                ".setup-line, .setup-point, .setup-label, .setup-level-highlight"
-            ).forEach(node => node.remove());
-        },
+
         onCancelInteraction: cancelActiveGesture
     });
 }
@@ -2314,17 +2317,7 @@ function initializeSocketModule() {
             onData: processBackendData,
             onManualAnalysisUpdate: updateManualAnalysisButton,
             onAnalysisFinished: handleAnalysisFinished,
-            onTradeDetail: data => {
-                setSelectedTradeDetail(
-                    Number(data.trade_id),
-                    data.trade
-                );
-                requestOverlayRender();
-            },
-            onTradeDetailError: (data, error) => {
-                console.error("Trade detail error:", error, data);
-                setStatus("Trade details could not be loaded.");
-            },
+
             onLearningTrades: trades => {
 
                 const updated = setLearningTrades(trades);
