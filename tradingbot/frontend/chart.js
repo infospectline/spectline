@@ -13,7 +13,8 @@ let overlayElement = null;
 let wheelZoomRoot = null;
 let viewUpdateFrame = null;
 let pendingViewRange = null;
-let lastReportedBarSpacing = null;
+let chartDataCount = 0;
+let isCorrectingVisibleRange = false;
 
 let callbacks = {
     onViewChange: null,
@@ -44,6 +45,67 @@ function isFiniteNumber(value) {
     );
 }
 
+function constrainVisibleLogicalRange(range) {
+    const chart = getChartInstance();
+
+    if (
+        !chart ||
+        !range ||
+        chartDataCount <= 0 ||
+        isCorrectingVisibleRange
+    ) {
+        return;
+    }
+
+    const from = Number(range.from);
+    const to = Number(range.to);
+    const span = to - from;
+
+    if (
+        !Number.isFinite(from) ||
+        !Number.isFinite(to) ||
+        !Number.isFinite(span) ||
+        span <= 0
+    ) {
+        return;
+    }
+
+    // Left boundary: first candle stays at the center.
+    const minFrom = -(span / 2);
+
+    // Right boundary: last candle stays at the center.
+    const maxTo = (chartDataCount - 1) + (span / 2);
+
+    let correctedFrom = from;
+    let correctedTo = to;
+
+    if (from < minFrom) {
+        correctedFrom = minFrom;
+        correctedTo = minFrom + span;
+    } else if (to > maxTo) {
+        correctedTo = maxTo;
+        correctedFrom = maxTo - span;
+    }
+
+    if (
+        Math.abs(correctedFrom - from) < 0.0001 &&
+        Math.abs(correctedTo - to) < 0.0001
+    ) {
+        return;
+    }
+
+    isCorrectingVisibleRange = true;
+
+    try {
+        chart.timeScale().setVisibleLogicalRange({
+            from: correctedFrom,
+            to: correctedTo
+        });
+    } finally {
+        isCorrectingVisibleRange = false;
+    }
+}
+
 function queueViewUpdate(range = null) {
     pendingViewRange = range;
 
@@ -61,33 +123,6 @@ function queueViewUpdate(range = null) {
             callbacks.onViewChange(latestRange);
         }
     });
-}
-
-function logCurrentBarSpacing() {
-    const chart = getChartInstance();
-
-    if (!chart) {
-        return;
-    }
-
-    const spacing = Number(
-        chart.timeScale().options().barSpacing
-    );
-
-    if (!Number.isFinite(spacing)) {
-        return;
-    }
-
-    if (
-        lastReportedBarSpacing !== null &&
-        Math.abs(spacing - lastReportedBarSpacing) < 0.001
-    ) {
-        return;
-    }
-
-    lastReportedBarSpacing = spacing;
-
-    console.log(`[CHART BAR SPACING] ${spacing.toFixed(3)} px`);
 }
 
 function scheduleViewportUpdate(range) {
@@ -402,8 +437,8 @@ export function initializeChart({
         scheduleViewportUpdate(range);
     });
 
-    chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
-        logCurrentBarSpacing();
+    chart.timeScale().subscribeVisibleLogicalRangeChange(range => {
+        constrainVisibleLogicalRange(range);
     });
 
     if (!resizeListenerRegistered) {
@@ -446,6 +481,8 @@ export function setChartCandles(candles, { fitContent = true } = {}) {
             };
         });
 
+        chartDataCount = chartData.length;
+
         series.setData(chartData);
         state.chart.dataLoaded = true;
 
@@ -453,7 +490,13 @@ export function setChartCandles(candles, { fitContent = true } = {}) {
             getChartInstance().timeScale().fitContent();
         }
 
-        logCurrentBarSpacing();
+        const chart = getChartInstance();
+
+        if (chart) {
+            constrainVisibleLogicalRange(
+                chart.timeScale().getVisibleLogicalRange()
+            );
+        }
 
         return true;
 
@@ -469,6 +512,7 @@ export function resetChartData() {
 
     state.chart.dataLoaded = false;
     state.chart.lastData = null;
+    chartDataCount = 0;
 
     const series = getCandlestickSeries();
 

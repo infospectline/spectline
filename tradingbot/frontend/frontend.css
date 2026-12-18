@@ -61,7 +61,382 @@ html, body {
         box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.2);
     }
 
-    
+    /* =========================================================
+    CHART HISTORY NAVIGATION PANEL
+    ========================================================= */
+
+    .chart-navigation-panel {
+        position: absolute;
+
+        left: 50%;
+        bottom: 40px;
+        transform: translateX(-50%);
+
+        width: min(560px, calc(100% - 48px));
+        min-height: 58px;
+
+        display: flex;
+        align-items: center;
+
+        box-sizing: border-box;
+        padding: 13px 20px;
+
+        /* Same visual style as the sidebar */
+        background: #181818;
+        border: 1px solid #303030;
+        border-radius: 14px;
+
+        box-shadow:
+            0 6px 24px rgba(0, 0, 0, 0.35),
+            inset 0 1px 0 rgba(255, 255, 255, 0.04);
+
+        z-index: 300;
+        pointer-events: auto;
+    }
+
+
+    /* =========================================================
+    SLIDER CONTROL
+    ========================================================= */
+
+    .chart-navigation-control {
+        position: relative;
+
+        width: 100%;
+        height: 28px;
+
+        min-width: 0;
+    }
+
+
+    /* =========================================================
+    SLIDER TICK MARKS
+    ========================================================= */
+
+    .chart-navigation-ticks {
+        position: absolute;
+
+        left: 8px;
+        right: 8px;
+        top: 0;
+        bottom: 0;
+
+        pointer-events: none;
+        z-index: 1;
+    }
+
+    .chart-navigation-tick {
+        position: absolute;
+
+        top: 50%;
+
+        width: 1px;
+        height: 7px;
+
+        transform: translate(-50%, -50%);
+
+        background: #777;
+        opacity: 0.9;
+    }
+
+    .chart-navigation-tick:first-child,
+    .chart-navigation-tick:last-child {
+        height: 11px;
+        background: #aaa;
+    }
+
+
+    /* =========================================================
+    MAIN RANGE SLIDER
+    ========================================================= */
+
+    .chart-navigation-slider {
+        position: absolute;
+        inset: 0;
+
+        width: 100%;
+        height: 28px;
+
+        margin: 0;
+        padding: 0;
+
+        appearance: none;
+        -webkit-appearance: none;
+
+        background: transparent;
+
+        cursor: pointer;
+
+        z-index: 2;
+    }
+
+
+    /* CHROME / EDGE / SAFARI TRACK */
+
+    .chart-navigation-slider::-webkit-slider-runnable-track {
+        width: 100%;
+        height: 4px;
+
+        background: #393939;
+
+        border: 1px solid #505050;
+        border-radius: 20px;
+
+        box-shadow:
+            inset 0 1px 2px rgba(0, 0, 0, 0.4);
+    }
+
+
+    /* CHROME / EDGE / SAFARI THUMB */
+
+    .chart-navigation-slider::-webkit-slider-thumb {
+        appearance: none;
+        -webkit-appearance: none;
+
+        width: 16px;
+        height: 16px;
+
+        margin-top: -7px;
+
+        border: 3px solid #777;
+        border-radius: 50%;
+
+        background: #e5e5e5;
+
+        box-shadow:
+            0 1px 5px rgba(0, 0, 0, 0.55);
+
+        cursor: grab;
+    }
+
+
+    /* FIREFOX TRACK */
+
+    .chart-navigation-slider::-moz-range-track {
+        height: 4px;
+
+        background: #393939;
+
+        border: 1px solid #505050;
+        border-radius: 20px;
+
+        box-shadow:
+            inset 0 1px 2px rgba(0, 0, 0, 0.4);
+    }
+
+
+    /* FIREFOX THUMB */
+
+    .chart-navigation-slider::-moz-range-thumb {
+        width: 16px;
+        height: 16px;
+
+        box-sizing: border-box;
+
+        border: 3px solid #777;
+        border-radius: 50%;
+
+        background: #e5e5e5;
+
+        box-shadow:
+            0 1px 5px rgba(0, 0, 0, 0.55);
+
+        cursor: grab;
+    }
+
+
+    /* =========================================================
+    SLIDER HOVER / ACTIVE
+    ========================================================= */
+
+    .chart-navigation-slider:hover::-webkit-slider-thumb {
+        background: #ffffff;
+        border-color: #aaa;
+    }
+
+    .chart-navigation-slider:hover::-moz-range-thumb {
+        background: #ffffff;
+        border-color: #aaa;
+    }
+
+    .chart-navigation-slider:active::-webkit-slider-thumb {
+        cursor: grabbing;
+        transform: scale(1.12);
+    }
+
+    .chart-navigation-slider:active::-moz-range-thumb {
+        cursor: grabbing;
+        transform: scale(1.12);
+    }
+
+    .chart-navigation-slider:focus-visible {
+        outline: none;
+    }
+
+    .chart-navigation-slider:focus-visible::-webkit-slider-thumb {
+        border-color: #fff;
+        box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.15);
+    }
+
+
+    /* =========================================================
+    PERCENTAGE VALUE BUBBLE
+    ========================================================= */
+
+    .chart-navigation-value {
+        position: absolute;
+
+        left: 0%;
+        bottom: calc(100% + 9px);
+
+        transform: translateX(-50%);
+
+        min-width: 42px;
+        padding: 6px 9px;
+
+        box-sizing: border-box;
+
+        color: #fff;
+        background: #252525;
+
+        border: 1px solid #505050;
+        border-radius: 7px;
+
+        font-size: 12px;
+        font-weight: 700;
+        text-align: center;
+        white-space: nowrap;
+
+        box-shadow:
+            0 3px 8px rgba(0, 0, 0, 0.4);
+
+        pointer-events: none;
+
+        z-index: 5;
+    }
+
+    .chart-navigation-value::after {
+        content: "";
+
+        position: absolute;
+
+        left: 50%;
+        bottom: -6px;
+
+        width: 10px;
+        height: 10px;
+
+        background: #252525;
+
+        border-right: 1px solid #505050;
+        border-bottom: 1px solid #505050;
+
+        transform: translateX(-50%) rotate(45deg);
+    }
+
+
+    /* Keep the bubble hidden until JavaScript activates it. */
+
+    #chartNavigationValue[hidden] {
+        display: none !important;
+    }
+
+
+    /* =========================================================
+    MOBILE RESPONSIVE
+    ========================================================= */
+
+    @media (max-width: 900px) {
+
+        .chart-navigation-panel {
+            width: calc(100% - 32px);
+
+            bottom: 18px;
+
+            padding: 11px 15px;
+        }
+
+    }
+
+    /* =========================================================
+    CHART NAVIGATION PANEL - COMPACT MOBILE VERSION
+    ========================================================= */
+
+    @media (max-width: 600px) {
+
+        .chart-navigation-panel {
+            width: min(220px, calc(100% - 24px));
+
+            min-height: 44px;
+
+            bottom: 40px;
+
+            padding: 8px 12px;
+
+            border-radius: 12px;
+        }
+
+        .chart-navigation-control {
+            height: 22px;
+        }
+
+        .chart-navigation-ticks {
+            left: 7px;
+            right: 7px;
+        }
+
+        .chart-navigation-tick {
+            height: 5px;
+        }
+
+        .chart-navigation-tick:first-child,
+        .chart-navigation-tick:last-child {
+            height: 8px;
+        }
+
+        .chart-navigation-slider {
+            height: 22px;
+        }
+
+        /* Chrome / Edge / Safari */
+
+        .chart-navigation-slider::-webkit-slider-runnable-track {
+            height: 3px;
+        }
+
+        .chart-navigation-slider::-webkit-slider-thumb {
+            width: 13px;
+            height: 13px;
+
+            margin-top: -5px;
+        }
+
+        /* Firefox */
+
+        .chart-navigation-slider::-moz-range-track {
+            height: 3px;
+        }
+
+        .chart-navigation-slider::-moz-range-thumb {
+            width: 13px;
+            height: 13px;
+        }
+
+        /* Smaller percentage bubble */
+
+        .chart-navigation-value {
+            min-width: 36px;
+
+            padding: 4px 7px;
+
+            font-size: 10px;
+
+            bottom: calc(100% + 7px);
+
+            border-radius: 6px;
+        }
+    }
+
     /* =========================================================
     TRADE DISPLAY SOURCE
     ========================================================= */

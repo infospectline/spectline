@@ -64,6 +64,8 @@ let uiController = null;
 let initialized = false;
 let initializationPromise = null;
 let overlayFrame = null;
+let chartNavigationSyncBound = false;
+let chartNavigationBubbleActive = false;
 let updateDataRequestPending = false;
 let updateDataRequestId = null;
 let updateDataLastTerminalRequestId = null;
@@ -89,6 +91,11 @@ function cacheElements() {
         "chart",
         "overlay",
         "chart-panel",
+
+        // Chart history navigation
+        "chartNavigationPanel",
+        "chartNavigationSlider",
+        "chartNavigationValue",
         "status",
         "loading-screen",
         "loading-bar",
@@ -345,6 +352,158 @@ function requestOverlayRender() {
         overlayFrame = null;
         renderOverlay();
     });
+}
+
+// ============================================================================
+// CHART HISTORY NAVIGATION
+// ============================================================================
+
+function getChartNavigationMetrics() {
+    const chart = state.chart.instance;
+    const timeScale = chart?.timeScale?.();
+
+    const candles = state.chart.lastData?.h1;
+
+    if (
+        !timeScale ||
+        !Array.isArray(candles) ||
+        candles.length < 2
+    ) {
+        return null;
+    }
+
+    const range = timeScale.getVisibleLogicalRange();
+
+    if (!range) {
+        return null;
+    }
+
+    const from = Number(range.from);
+    const to = Number(range.to);
+    const span = to - from;
+
+    if (
+        !Number.isFinite(from) ||
+        !Number.isFinite(to) ||
+        !Number.isFinite(span) ||
+        span <= 0
+    ) {
+        return null;
+    }
+
+    return {
+        timeScale,
+        candleCount: candles.length,
+        span,
+        from,
+        to
+    };
+}
+
+
+function updateChartNavigationDisplay(percent) {
+    const slider = elements.chartNavigationSlider;
+    const bubble = elements.chartNavigationValue;
+
+    const safePercent = Math.max(
+        0,
+        Math.min(100, Number(percent))
+    );
+
+    if (slider) {
+        slider.value = String(Math.round(safePercent));
+    }
+
+    if (bubble) {
+        bubble.textContent = `${Math.round(safePercent)}%`;
+        bubble.style.left = `${safePercent}%`;
+        bubble.hidden = !chartNavigationBubbleActive;
+    }
+}
+
+
+function syncChartNavigationFromChart() {
+    const slider = elements.chartNavigationSlider;
+    const bubble = elements.chartNavigationValue;
+
+    if (!slider) {
+        return;
+    }
+
+    const metrics = getChartNavigationMetrics();
+
+    if (!metrics) {
+        slider.disabled = true;
+
+        if (bubble) {
+            bubble.hidden = true;
+        }
+
+        return;
+    }
+
+    slider.disabled = false;
+
+    const center = (metrics.from + metrics.to) / 2;
+
+    const percent = (
+        center / (metrics.candleCount - 1)
+    ) * 100;
+
+    updateChartNavigationDisplay(percent);
+}
+
+
+function moveChartToNavigationPercent(value) {
+    const metrics = getChartNavigationMetrics();
+
+    if (!metrics) {
+        return false;
+    }
+
+    const percent = Number(value);
+
+    if (!Number.isFinite(percent)) {
+        return false;
+    }
+
+    const safePercent = Math.max(
+        0,
+        Math.min(100, percent)
+    );
+
+    // Keep the current zoom level unchanged.
+    const targetCenter =
+        (safePercent / 100) *
+        (metrics.candleCount - 1);
+
+    const newFrom = targetCenter - metrics.span / 2;
+    const newTo = targetCenter + metrics.span / 2;
+
+    // Move the chart horizontally without changing its zoom.
+    metrics.timeScale.setVisibleLogicalRange({
+        from: newFrom,
+        to: newTo
+    });
+
+    syncChartNavigationFromChart();
+
+    return true;
+}
+
+
+function showChartNavigationBubble() {
+    chartNavigationBubbleActive = true;
+    syncChartNavigationFromChart();
+}
+
+
+function hideChartNavigationBubble() {
+    chartNavigationBubbleActive = false;
+
+    if (elements.chartNavigationValue) {
+        elements.chartNavigationValue.hidden = true;
+    }
 }
 
 function formatPrice(price) {
@@ -1996,6 +2155,52 @@ function initializeUIEvents() {
 
     uiController = new AbortController();
 
+    // =====================================================
+    // CHART HISTORY SLIDER EVENTS
+    // =====================================================
+
+    bindEvent(
+        elements.chartNavigationSlider,
+        "pointerdown",
+        showChartNavigationBubble
+    );
+
+    bindEvent(
+        elements.chartNavigationSlider,
+        "focus",
+        showChartNavigationBubble
+    );
+
+    bindEvent(
+        elements.chartNavigationSlider,
+        "input",
+        event => {
+            chartNavigationBubbleActive = true;
+
+            moveChartToNavigationPercent(
+                event.target.value
+            );
+        }
+    );
+
+    bindEvent(
+        elements.chartNavigationSlider,
+        "blur",
+        hideChartNavigationBubble
+    );
+
+    bindEvent(
+        window,
+        "pointerup",
+        hideChartNavigationBubble
+    );
+
+    bindEvent(
+        window,
+        "pointercancel",
+        hideChartNavigationBubble
+    );
+
     bindEvent(elements.trainingButton, "click", handleTraining);
     bindEvent(
         elements.tradeSourceToggle,
@@ -2222,13 +2427,28 @@ async function initializeExportModule() {
 // ============================================================================
 
 function initializeChartModule() {
-    initializeChart({
+    const chart = initializeChart({
         overlay: elements.overlay,
         onViewChange: requestOverlayRender,
         onViewportChange: range => {
             sendSocketAction("viewport", range);
         }
     });
+
+    // Synchronize the slider whenever the chart moves.
+    if (
+        chart &&
+        !chartNavigationSyncBound
+    ) {
+        chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
+            syncChartNavigationFromChart();
+        });
+
+        chartNavigationSyncBound = true;
+    }
+
+    // Set the initial slider position.
+    syncChartNavigationFromChart();
 }
 
 function initializeResultsModule() {

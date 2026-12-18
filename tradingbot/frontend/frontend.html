@@ -14,6 +14,60 @@
             <div id="chart"></div>
             <div id="overlay"></div>
 
+            <!-- CHART HISTORY NAVIGATION -->
+            <div
+                id="chartNavigationPanel"
+                class="chart-navigation-panel"
+                role="group"
+                aria-label="Chart history navigation"
+            >
+                <div class="chart-navigation-control">
+
+                    <!-- Current percentage bubble -->
+                    <output
+                        id="chartNavigationValue"
+                        class="chart-navigation-value"
+                        for="chartNavigationSlider"
+                        aria-live="polite"
+                        hidden
+                    >
+                        0%
+                    </output>
+
+                    <!-- Slider tick marks -->
+                    <div
+                        class="chart-navigation-ticks"
+                        aria-hidden="true"
+                    >
+                        <span class="chart-navigation-tick" style="left: 0%;"></span>
+                        <span class="chart-navigation-tick" style="left: 10%;"></span>
+                        <span class="chart-navigation-tick" style="left: 20%;"></span>
+                        <span class="chart-navigation-tick" style="left: 30%;"></span>
+                        <span class="chart-navigation-tick" style="left: 40%;"></span>
+                        <span class="chart-navigation-tick" style="left: 50%;"></span>
+                        <span class="chart-navigation-tick" style="left: 60%;"></span>
+                        <span class="chart-navigation-tick" style="left: 70%;"></span>
+                        <span class="chart-navigation-tick" style="left: 80%;"></span>
+                        <span class="chart-navigation-tick" style="left: 90%;"></span>
+                        <span class="chart-navigation-tick" style="left: 100%;"></span>
+                    </div>
+
+                    <!-- Main navigation slider -->
+                    <input
+                        id="chartNavigationSlider"
+                        class="chart-navigation-slider"
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="1"
+                        value="0"
+                        aria-label="Chart history position"
+                    >
+
+                </div>
+            </div>
+            <!-- END CHART HISTORY NAVIGATION -->
+
             <div id="mt5-offline-popup">
                 <div class="mt5-offline-popup-title">
                     MT5 OFFLINE
